@@ -2,6 +2,8 @@
 import torch
 from transformers import NemotronHConfig, NemotronHForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
 
+from blammoe.models.kernels import route_mamba_kernels
+
 VOCAB = 97
 
 
@@ -28,6 +30,7 @@ MAKERS = {"qwen3_moe": tiny_qwen, "nemotron_h": tiny_nemotron}
 
 
 def build(kind: str, hidden: int = 32, seed: int = 0):
+    route_mamba_kernels()  # float64 CPU runs need the PyTorch Mamba reference
     torch.manual_seed(seed)
     m = MAKERS[kind](hidden).double().eval()
     with torch.no_grad():  # random correction bias so nemotron routing isn't degenerate

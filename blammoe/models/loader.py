@@ -18,10 +18,12 @@ import torch
 from torch import nn
 from transformers import AutoConfig, AutoModelForCausalLM
 
+from blammoe.models.kernels import route_mamba_kernels
 from blammoe.models.moe_record import RecordingMoE, install_recording
 from blammoe.models.quant import Packed4
 
 FORMAT = 1
+route_mamba_kernels()  # Nemotron Mamba ops: kernels on CUDA, PyTorch reference on CPU / float64
 
 
 def load_frozen(hf_id: str, dtype: torch.dtype = torch.bfloat16, device: str | torch.device = "cpu",

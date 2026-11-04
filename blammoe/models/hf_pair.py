@@ -24,6 +24,7 @@ import sys
 import torch
 from torch import nn
 
+from blammoe.models.kernels import route_mamba_kernels
 from blammoe.models.moe_record import RecordingMoE, install_recording
 from blammoe.toy.fused import NO_ABLATION, REL_BUCKETS, BusAblation, Link, char_distance_buckets, read_mask
 
@@ -38,6 +39,8 @@ class HFStack:
         if self.kind not in SUPPORTED:
             raise ValueError(f"unsupported model type {self.kind}; known: {SUPPORTED}")
         self.base = lm.model
+        if self.kind == "nemotron_h":
+            route_mamba_kernels()
         found = [m for m in lm.modules() if isinstance(m, RecordingMoE)]
         self.moe: dict[int, RecordingMoE] = (
             install_recording(lm) if not found else
