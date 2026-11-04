@@ -1,0 +1,111 @@
+"""Pilot text windows as batches for an ``HFFusedPair`` (docs/pilot-plan.md, P4-P5).
+
+Each window of text is tokenized by each model's own tokenizer (``TokView``), with the measured
+closed ends from ``blammoe/data/closed_ends.py`` (CLAUDE.md rule 7: a partner may read a token
+only once its boundaries are final). Closed ends cost one tokenizer call over every prefix, so
+they are computed once per data file (``scripts/pilot_tokenize.py``) and stored with the ids.
+
+A ``PilotBatch`` is the HF analogue of the toy ``Batch``: inputs are tokens 0..n-2 and targets
+tokens 1..n-1 of each window, right-padded (pads: target -100, ends NEVER, so a pad never reads
+or is read). ``ends`` = chars each input position has read (its token's end; a zero-width
+special token such as BOS has read 0), ``closed`` = chars to read before it is final.
+Bits/char use the solo scoring rule (``blammoe/models/bpc.py``): tokens starting at or after
+``skip_chars`` are scored, divided by the chars from the first scored token to the window end,
+so two tokenizers are scored on the same text.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import torch
+import torch.nn.functional as F
+
+from blammoe.data.closed_ends import closed_ends
+from blammoe.models.bpc import scored_positions
+from blammoe.toy.fused import NEVER
+
+
+@dataclass
+class TokView:
+    """One window as one tokenizer sees it: ids, (start, end) char offsets, closed ends."""
+
+    ids: list[int]
+    offsets: list[tuple[int, int]]
+    closed: list[int]
+    text_len: int
+
+
+def tokenize(tokenizer, text: str) -> TokView:
+    enc = tokenizer(text, return_offsets_mapping=True, add_special_tokens=True, split_special_tokens=True)
+    off = [tuple(o) for o in enc["offset_mapping"]]
+    closed = closed_ends(tokenizer, text, add_special_tokens=True)
+    if len(closed) != len(off):
+        raise ValueError("closed ends and tokenization disagree")
+    return TokView(list(enc["input_ids"]), off, closed, len(text))
+
+
+def pad_id(tokenizer) -> int:
+    for t in (tokenizer.pad_token_id, tokenizer.eos_token_id, 0):
+        if t is not None:
+            return int(t)
+    return 0
+
+
+@dataclass
+class PilotBatch:
+    ids: torch.Tensor  # [B, T] input ids, right-padded
+    targets: torch.Tensor  # [B, T] next-token ids, -100 = ignore
+    ends: torch.Tensor  # [B, T] chars read by each input position (pads NEVER)
+    closed: torch.Tensor  # [B, T] chars to read before each input token is final (pads NEVER)
+    views: list[TokView]
+
+    def to(self, device) -> "PilotBatch":
+        return PilotBatch(self.ids.to(device), self.targets.to(device), self.ends.to(device),
+                          self.closed.to(device), self.views)
+
+
+def make_batch(views: list[TokView], pad: int, device=None) -> PilotBatch:
+    T = max(len(v.ids) for v in views) - 1
+    B = len(views)
+    ids = torch.full((B, T), pad, dtype=torch.long)
+    tgt = torch.full((B, T), -100, dtype=torch.long)
+    ends = torch.full((B, T), NEVER, dtype=torch.long)
+    closed = torch.full((B, T), NEVER, dtype=torch.long)
+    for i, v in enumerate(views):
+        n = len(v.ids) - 1
+        ids[i, :n] = torch.tensor(v.ids[:-1])
+        tgt[i, :n] = torch.tensor(v.ids[1:])
+        ends[i, :n] = torch.tensor([e for _, e in v.offsets[:-1]])
+        closed[i, :n] = torch.tensor(v.closed[:-1])
+    b = PilotBatch(ids, tgt, ends, closed, views)
+    return b if device is None else b.to(device)
+
+
+def run(pair, a: PilotBatch, b: PilotBatch, **kw):
+    """Forward a pair on two batches of the same windows with leak-proof writer ends."""
+    return pair(a.ids, b.ids, a.ends, b.ends, write_ends_a=a.closed, write_ends_b=b.closed, **kw)
+
+
+def lm_loss(logits: torch.Tensor, batch: PilotBatch) -> torch.Tensor:
+    """Mean next-token CE over every real target."""
+    return F.cross_entropy(logits.flatten(0, 1).float(), batch.targets.flatten(), ignore_index=-100)
+
+
+def doc_bits(logits: torch.Tensor, batch: PilotBatch, skip_chars: int = 64) -> list[list[float]]:
+    """Per window [bits, chars] over the scored span (float64 on CPU, scored rows only)."""
+    out = []
+    for i, v in enumerate(batch.views):
+        ts, start = scored_positions(v.offsets, skip_chars)
+        t = torch.tensor(ts)
+        rows = logits[i, (t - 1).to(logits.device)].cpu().double()
+        lp = torch.log_softmax(rows, dim=-1)
+        nats = -lp[torch.arange(len(ts)), torch.tensor(v.ids)[t]].sum().item()
+        out.append([nats / math.log(2), v.text_len - start])
+    return out
+
+
+def load_views(path) -> list[TokView]:
+    """Views saved by ``scripts/pilot_tokenize.py``."""
+    d = torch.load(path, weights_only=False)
+    return [TokView(v["ids"], [tuple(o) for o in v["offsets"]], v["closed"], v["text_len"]) for v in d["views"]]

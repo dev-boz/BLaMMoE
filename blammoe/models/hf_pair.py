@@ -90,6 +90,21 @@ class HFStack:
         return logits if logits.dtype == torch.float64 else logits.float()
 
 
+def links_at_depths(A: HFStack, B: HFStack, depths: list[float]) -> list[tuple[int, int]]:
+    """For each relative depth, the MoE block nearest to it in A and in B (ties: the earlier
+    block). Refuses depths that land two links on the same block."""
+    def nearest(stack: HFStack, d: float) -> int:
+        dep = stack.moe_depths()
+        return min(dep, key=lambda i: (abs(dep[i] - d), i))
+
+    links = [(nearest(A, d), nearest(B, d)) for d in depths]
+    for side in (0, 1):
+        layers = [l[side] for l in links]
+        if layers != sorted(set(layers)):
+            raise ValueError(f"depths {depths} give non-increasing links on model {'AB'[side]}: {links}")
+    return links
+
+
 class HFFusedPair(nn.Module):
     """Two frozen HF MoEs exchanging routed expert outputs at ``links`` [(layer_a, layer_b), ...]."""
 

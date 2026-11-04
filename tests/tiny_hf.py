@@ -7,16 +7,16 @@ from blammoe.models.kernels import route_mamba_kernels
 VOCAB = 97
 
 
-def tiny_qwen(hidden: int = 32):
-    cfg = Qwen3MoeConfig(vocab_size=VOCAB, hidden_size=hidden, intermediate_size=64, moe_intermediate_size=16,
+def tiny_qwen(hidden: int = 32, vocab: int = VOCAB):
+    cfg = Qwen3MoeConfig(vocab_size=vocab, hidden_size=hidden, intermediate_size=64, moe_intermediate_size=16,
                          num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, head_dim=8,
                          num_experts=8, num_experts_per_tok=2, norm_topk_prob=True, max_position_embeddings=64,
                          experts_implementation="eager")
     return Qwen3MoeForCausalLM(cfg)
 
 
-def tiny_nemotron(hidden: int = 32):
-    cfg = NemotronHConfig(vocab_size=VOCAB, hidden_size=hidden,
+def tiny_nemotron(hidden: int = 32, vocab: int = VOCAB):
+    cfg = NemotronHConfig(vocab_size=vocab, hidden_size=hidden,
                           layers_block_type=["linear_attention", "moe", "full_attention", "moe"],
                           num_attention_heads=4, num_key_value_heads=2, head_dim=8, intermediate_size=64,
                           mamba_num_heads=4, mamba_head_dim=16, n_groups=2, ssm_state_size=8, chunk_size=8,
@@ -29,10 +29,10 @@ def tiny_nemotron(hidden: int = 32):
 MAKERS = {"qwen3_moe": tiny_qwen, "nemotron_h": tiny_nemotron}
 
 
-def build(kind: str, hidden: int = 32, seed: int = 0):
+def build(kind: str, hidden: int = 32, seed: int = 0, vocab: int = VOCAB):
     route_mamba_kernels()  # float64 CPU runs need the PyTorch Mamba reference
     torch.manual_seed(seed)
-    m = MAKERS[kind](hidden).double().eval()
+    m = MAKERS[kind](hidden, vocab).double().eval()
     with torch.no_grad():  # random correction bias so nemotron routing isn't degenerate
         for mod in m.modules():
             if hasattr(mod, "e_score_correction_bias"):

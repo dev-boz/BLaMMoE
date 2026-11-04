@@ -1,0 +1,95 @@
+"""Prefix-honest leak audit for an ``HFFusedPair`` with real tokenizers (pilot P6; CLAUDE.md rule 7).
+
+The toy audit (``blammoe/toy/audit.py``) for any two HF tokenizers. For every scored input
+position t of each model (the reader), the pair is re-run on only what t has read: the reader
+keeps its own full-text tokens 0..t (with their full-text closed ends), and the partner is
+re-tokenized on ``text[:e_t]`` (e_t = chars read by t), with closed ends measured on that prefix.
+Partner tokens ending past ``cover`` (the end of the partner's last full-text input token) are
+dropped, since in the full run its final token is only a target. The reader's log-probs at t
+must equal the full-text run's at every position, both models, or the reader learned about
+characters it had not read. Run it in float64: float32 / bf16 rounding flips near-tied routing
+and looks like a leak.
+
+``safe=False`` audits the unsafe variant (partner writer ends = token ends, not closed ends), so a
+test can show the audit catches the boundary leak it exists for.
+"""
+from __future__ import annotations
+
+import torch
+
+from blammoe.pilot.data import TokView, make_batch, tokenize
+from blammoe.toy.fused import NEVER
+
+
+def _fill(rows: list[list[int]], fill: int) -> torch.Tensor:
+    out = torch.full((len(rows), max(len(r) for r in rows)), fill, dtype=torch.long)
+    for i, r in enumerate(rows):
+        out[i, : len(r)] = torch.tensor(r, dtype=torch.long)
+    return out
+
+
+@torch.no_grad()
+def honest_logprobs(pair, side: str, text: str, tok_a, tok_b, pad_a: int, pad_b: int, positions: list[int],
+                    view_a: TokView, view_b: TokView, batch: int = 8, safe: bool = True) -> torch.Tensor:
+    """[P, V] log-probs of model ``side`` at its input ``positions``, each re-run prefix-honestly."""
+    own_view, p_tok, own_pad, p_pad = ((view_a, tok_b, pad_a, pad_b) if side == "a" else (view_b, tok_a, pad_b, pad_a))
+    p_view = view_b if side == "a" else view_a
+    cover = p_view.offsets[-2][1] if len(p_view.ids) > 1 else 0
+    own_ends = [e for _, e in own_view.offsets]
+    own_write = own_view.closed if safe else own_ends
+    dev = next(pair.parameters()).device
+    out = []
+    for k in range(0, len(positions), batch):
+        chunk = positions[k:k + batch]
+        o_ids, o_end, o_w, p_ids, p_end, p_w = [], [], [], [], [], []
+        for t in chunk:
+            e = own_ends[t]
+            o_ids.append(own_view.ids[: t + 1])
+            o_end.append(own_ends[: t + 1])
+            o_w.append(own_write[: t + 1])
+            pv = tokenize(p_tok, text[:e])
+            keep = [j for j, (_, x) in enumerate(pv.offsets) if x <= cover]
+            if keep:
+                p_ids.append([pv.ids[j] for j in keep])
+                p_end.append([pv.offsets[j][1] for j in keep])
+                p_w.append([(pv.closed if safe else [x for _, x in pv.offsets])[j] for j in keep])
+            else:  # nothing to read yet: one unreadable pad
+                p_ids.append([p_pad])
+                p_end.append([NEVER])
+                p_w.append([NEVER])
+        own = (_fill(o_ids, own_pad), _fill(o_end, NEVER), _fill(o_w, NEVER))
+        par = (_fill(p_ids, p_pad), _fill(p_end, NEVER), _fill(p_w, NEVER))
+        (ia, ea, wa), (ib, eb, wb) = (own, par) if side == "a" else (par, own)
+        la, lb = pair(ia.to(dev), ib.to(dev), ea.to(dev), eb.to(dev), write_ends_a=wa.to(dev), write_ends_b=wb.to(dev))
+        lo = la if side == "a" else lb
+        out.append(lo[torch.arange(len(chunk), device=dev), torch.tensor(chunk, device=dev)].log_softmax(-1).cpu())
+    return torch.cat(out)
+
+
+@torch.no_grad()
+def causality_gate(pair, texts: list[str], tok_a, tok_b, pad_a: int, pad_b: int, tol: float = 1e-4,
+                   batch: int = 8, safe: bool = True) -> dict:
+    """Full-text vs prefix-honest log-probs at every input position of every text, both models.
+    ``ok`` is False if any position differs by more than ``tol`` (or is not finite)."""
+    dev = next(pair.parameters()).device
+    res = {s: {"max_diff": 0.0, "n_positions": 0, "n_bad": 0, "worst": None} for s in ("a", "b")}
+    for d, text in enumerate(texts):
+        va, vb = tokenize(tok_a, text), tokenize(tok_b, text)
+        ba, bb = make_batch([va], pad_a, dev), make_batch([vb], pad_b, dev)
+        wa, wb = (ba.closed, bb.closed) if safe else (ba.ends, bb.ends)
+        la, lb = pair(ba.ids, bb.ids, ba.ends, bb.ends, write_ends_a=wa, write_ends_b=wb)
+        for side, logits, v in (("a", la, va), ("b", lb, vb)):
+            pos = list(range(len(v.ids) - 1))
+            full = logits[0, pos].log_softmax(-1).cpu()
+            honest = honest_logprobs(pair, side, text, tok_a, tok_b, pad_a, pad_b, pos, va, vb, batch, safe)
+            diff = (full - honest).abs().amax(-1)
+            diff = torch.where(diff.isfinite(), diff, torch.full_like(diff, float("inf")))  # NaN fails
+            r = res[side]
+            r["n_positions"] += len(pos)
+            r["n_bad"] += int((diff > tol).sum())
+            if float(diff.max()) > r["max_diff"]:
+                j = int(diff.argmax())
+                r["max_diff"], r["worst"] = float(diff[j]), {"doc": d, "position": pos[j]}
+    res["tol"] = tol
+    res["ok"] = res["a"]["n_bad"] == 0 and res["b"]["n_bad"] == 0
+    return res

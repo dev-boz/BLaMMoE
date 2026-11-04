@@ -1,0 +1,182 @@
+"""Pilot P5/P6 on tiny random HF MoEs (float64, CPU):
+
+- batches: inputs/targets/ends/closed line up with each tokenizer's offsets, pads never read;
+  bits/char rows equal the solo scorer's;
+- links by relative depth;
+- training: only the links change, from a seed the run is reproducible, link dropout runs;
+- eval: ``solo`` equals each model run alone, gates at 0 make fused == solo and attraction 0;
+- leak audit with the real Qwen3 / Nemotron-3 tokenizers (skipped if not cached): the safe pair
+  passes at every position, the unsafe one (token ends as writer ends) is caught.
+"""
+import math
+
+import pytest
+import torch
+
+from blammoe.models import bpc
+from blammoe.models.hf_pair import HFFusedPair, HFStack, links_at_depths
+from blammoe.pilot import audit, data, evaluate, train
+from blammoe.toy.fused import NEVER
+from test_bpc import char_tokenizer
+from test_closed_ends import real_tokenizer
+from tiny_hf import build
+
+QWEN, NEMO = "Qwen/Qwen3-30B-A3B-Base", "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-Base-BF16"
+TEXTS = [
+    "The cat sat.  Then it  ran off,\n\n  quickly!   def f(x):\n    return x  # ok\n",
+    "Zahlen: 12,5 cm  und  3.14  ...  数学 很 好。  end   ",
+    "if (a != b) {\n\ty = a  +  b;\n}\n\n// two  spaces   here    ",
+    "Short one.   With   gaps and\ttabs\t\tand a long-ish tail of words.",
+]
+
+
+def tiny_pair(vocab_a=97, vocab_b=97, gate=0.0, links=((0, 1), (1, 3))):
+    qa = build("qwen3_moe", hidden=32, seed=0, vocab=vocab_a)
+    nb = build("nemotron_h", hidden=48, seed=1, vocab=vocab_b)
+    pair = HFFusedPair(HFStack(qa), HFStack(nb), list(links), d_bus=16, n_heads=4).double()
+    if gate:
+        pair.start_gates(gate, gate)
+        torch.manual_seed(5)
+        with torch.no_grad():  # move the links off their init so the bus carries something
+            for p in pair.links.parameters():
+                if p.dim() > 1:
+                    p.add_(0.3 * torch.randn_like(p))
+    return qa, nb, pair
+
+
+@pytest.fixture(scope="module")
+def toks():
+    return real_tokenizer(QWEN), real_tokenizer(NEMO)
+
+
+@pytest.fixture(scope="module")
+def real_pair(toks):
+    ta, tb = toks
+    return tiny_pair(vocab_a=len(ta), vocab_b=len(tb), gate=0.6)
+
+
+# --------------------------------------------------------------------------- data
+def test_batch_lines_up_with_offsets_and_pads():
+    tk = char_tokenizer(bos=True)
+    views = [data.tokenize(tk, "abc def"), data.tokenize(tk, "ab")]
+    b = data.make_batch(views, pad=0)
+    assert b.ids.shape == (2, 7)  # BOS + 7 chars -> 7 inputs
+    assert b.ends[0].tolist() == [0, 1, 2, 3, 4, 5, 6]  # BOS has read 0 chars
+    assert b.closed[0].tolist() == [0, 1, 2, 3, 4, 5, 6]  # char tokens are final when read
+    assert b.targets[1].tolist()[:2] == views[1].ids[1:] and (b.targets[1, 2:] == -100).all()
+    assert (b.ends[1, 2:] == NEVER).all() and (b.closed[1, 2:] == NEVER).all()
+
+
+def test_doc_bits_match_the_solo_scorer():
+    tk = char_tokenizer(bos=False)
+    texts = ["abc defgh abc abc", "hgf edc ba"]
+    views = [data.tokenize(tk, t) for t in texts]
+    b = data.make_batch(views, pad=0)
+    logits = torch.randn(*b.ids.shape, 10, generator=torch.Generator().manual_seed(0))
+    rows = data.doc_bits(logits, b, skip_chars=3)
+    for i, (t, v) in enumerate(zip(texts, views)):
+        n = len(v.ids) - 1
+        want = bpc.doc_bits(torch.cat([logits[i, :n], torch.zeros(1, 10)]), torch.tensor(v.ids), v.offsets, len(t), 3)
+        assert rows[i] == pytest.approx(list(want))
+
+
+def test_links_at_depths():
+    qa, nb, pair = tiny_pair()
+    A, B = pair.A, pair.B
+    assert links_at_depths(A, B, [0.5, 1.0]) == [(0, 1), (1, 3)]
+    with pytest.raises(ValueError):
+        links_at_depths(A, B, [0.9, 1.0])  # both land on A's last block
+
+
+# --------------------------------------------------------------------------- training
+def char_views(texts):
+    tk = char_tokenizer(bos=False)
+    return [data.tokenize(tk, t) for t in texts]
+
+
+def test_training_moves_only_the_links_and_is_reproducible():
+    texts = ["abc defgh abc", "hgf edc ba ab", "aa bb cc dd ee", "fed cba hg"] * 2
+    va = char_views(texts)
+    hist = []
+    for _ in range(2):
+        qa, nb, pair = tiny_pair(gate=0.3)
+        frozen = [p.clone() for p in list(qa.parameters()) + list(nb.parameters())]
+        before = {k: v.clone() for k, v in pair.state_dict().items()}
+        h = train.train(pair, va, va, 0, 0, steps=4, batch_size=2, lr=1e-2, warmup=1, seed=3, log=lambda s: None,
+                        log_every=1)
+        assert all(torch.equal(p, q) for p, q in zip(frozen, list(qa.parameters()) + list(nb.parameters())))
+        assert any(not torch.equal(before[k], v) for k, v in pair.state_dict().items())
+        assert all(math.isfinite(r["loss_a"]) and math.isfinite(r["loss_b"]) for r in h)
+        hist.append([(r["loss_a"], r["loss_b"]) for r in h])
+    assert hist[0] == hist[1]
+
+
+def test_link_dropout_runs_and_logs():
+    va = char_views(["abc defgh abc", "hgf edc ba ab", "aa bb cc dd ee"])
+    _, _, pair = tiny_pair(gate=0.3)
+    h = train.train(pair, va, va, 0, 0, steps=3, batch_size=2, lr=1e-3, warmup=1, link_drop=0.5, log=lambda s: None,
+                    log_every=1)
+    assert all("dropped" in r for r in h)
+
+
+# --------------------------------------------------------------------------- eval
+def test_eval_solo_is_each_model_alone_and_zero_gates_change_nothing(toks):
+    ta, tb = toks
+    qa, nb, pair = tiny_pair(vocab_a=len(ta), vocab_b=len(tb))
+    va = [data.tokenize(ta, t) for t in TEXTS]
+    vb = [data.tokenize(tb, t) for t in TEXTS]
+    fcs, n_cols = evaluate.first_char_columns([ta, tb], [len(ta), len(tb)])
+    pa, pb = data.pad_id(ta), data.pad_id(tb)
+    res = evaluate.evaluate_domain(pair, va, vb, pa, pb, batch_size=2, skip_chars=8, fcs=fcs, n_cols=n_cols)
+    with torch.no_grad():
+        for i, (t, v) in enumerate(zip(TEXTS, va)):
+            want = bpc.doc_bits(qa(torch.tensor([v.ids])).logits[0], torch.tensor(v.ids), v.offsets, len(t), 8)
+            assert res["bits"]["solo"]["a"][i] == pytest.approx(list(want), rel=1e-12)
+    for c in res["bits"]:
+        assert res["bits"][c] == res["bits"]["solo"]
+    att = evaluate.summarize(res)
+    for side in ("a", "b"):
+        assert att[side]["attraction"]["positions"] > 0
+        for k in evaluate.ATT_KEYS:
+            assert abs(att[side]["attraction"][k]) < 1e-9
+
+
+def test_eval_open_gates_shift_the_models(toks, real_pair):
+    ta, tb = toks
+    _, _, pair = real_pair
+    va = [data.tokenize(ta, t) for t in TEXTS]
+    vb = [data.tokenize(tb, t) for t in TEXTS]
+    fcs, n_cols = evaluate.first_char_columns([ta, tb], [len(ta), len(tb)])
+    res = evaluate.evaluate_domain(pair, va, vb, data.pad_id(ta), data.pad_id(tb), batch_size=2, skip_chars=8,
+                                   fcs=fcs, n_cols=n_cols)
+    s = evaluate.summarize(res)
+    for side in ("a", "b"):
+        assert s[side]["attraction"]["shift"] > 0 and s[side]["attraction"]["dependence"] > 0
+        assert set(s[side]["minus_solo"]) == {"fused", "wrong", "drop0", "drop1"}
+
+
+def test_shared_boundaries_and_first_chars(toks):
+    ta, tb = toks
+    text = "Hello  world, 数学 test."
+    va, vb = data.tokenize(ta, text), data.tokenize(tb, text)
+    pos = evaluate.shared_boundaries(va, vb, skip_chars=0)
+    assert pos
+    for a, b in pos:
+        assert va.offsets[a][1] == vb.offsets[b][1]
+        assert va.offsets[a + 1][0] == va.offsets[a][1] and vb.offsets[b + 1][0] == vb.offsets[b][1]
+    fcs, n_cols = evaluate.first_char_columns([ta, tb], [len(ta) + 5, len(tb)])
+    assert fcs[0].shape == (len(ta) + 5,) and (fcs[0][len(ta):] == 0).all()  # padded logits -> "other"
+    hello = ta("Hello")["input_ids"][0]
+    assert fcs[0][hello] == fcs[1][tb("Hello")["input_ids"][0]] != 0  # same 'H' column in both
+
+
+# --------------------------------------------------------------------------- leak audit
+def test_audit_passes_safe_pair_and_catches_unsafe_writer_ends(toks, real_pair):
+    ta, tb = toks
+    _, _, pair = real_pair
+    pa, pb = data.pad_id(ta), data.pad_id(tb)
+    ok = audit.causality_gate(pair, TEXTS, ta, tb, pa, pb, tol=1e-10, batch=16)
+    assert ok["ok"], ok
+    assert ok["a"]["n_positions"] > 0 and ok["b"]["n_positions"] > 0
+    bad = audit.causality_gate(pair, TEXTS, ta, tb, pa, pb, tol=1e-10, batch=16, safe=False)
+    assert not bad["ok"] and bad["a"]["n_bad"] + bad["b"]["n_bad"] > 0, bad

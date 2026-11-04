@@ -1,0 +1,32 @@
+# Small real-MoE pilot (docs/pilot-plan.md, P5): Qwen3-30B-A3B-Base (q) + Nemotron-3-Nano-30B-A3B-Base (n),
+# both with our true 4-bit experts, on one CMP. Both readers start at 0.3 (the toys' best shape).
+#   qn_mid  = links at 25/50/75% depth (the toy "links 0-2" analogue)
+#   qn_all  = the same + 95% (the toy "all links" analogue)
+#   qq_mid / nn_mid = same-model controls (two copies of one model)
+# Solo strengths (docs/pilot-solo-results.md): q >> n on zh and maths, n a little better on de and prose,
+# code a tie. So: n reading q should gain on zh/maths; q reading n a little on de/prose; code_repo = no gain.
+# Steps / batch are placeholders until GPU job 2 measures speed and memory.
+out_dir: results/pilot_qn            # symlink to the Data drive
+models:
+  q: /media/boz/Data/blammoe/quant/qwen3-30b-a3b-base-g64
+  n: /media/boz/Data/blammoe/quant/nemotron3-nano-30b-a3b-base-g64
+train_dir: /media/boz/Data/blammoe/pilot_data/train
+eval_dir: /media/boz/Data/blammoe/pilot_data/eval
+eval_domains: [zh, maths, de, prose_2026, code_repo]
+eval_n: 64
+eval_batch: 4
+steps: 2000
+batch_size: 8
+lr: 1.0e-3
+warmup: 100
+d_bus: 256
+n_heads: 8
+gate_start_a: 0.3
+gate_start_b: 0.3
+units:
+  - {name: qn_mid, a: q, b: n, depths: [0.25, 0.5, 0.75]}
+  - {name: qn_all, a: q, b: n, depths: [0.25, 0.5, 0.75, 0.95]}
+  - {name: qq_mid, a: q, b: q, depths: [0.25, 0.5, 0.75]}
+  - {name: nn_mid, a: n, b: n, depths: [0.25, 0.5, 0.75]}
+  - {name: qn_mid_s1, a: q, b: n, depths: [0.25, 0.5, 0.75], seed: 1}
+  - {name: qn_mid_s2, a: q, b: n, depths: [0.25, 0.5, 0.75], seed: 2}
