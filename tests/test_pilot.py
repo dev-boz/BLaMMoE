@@ -219,6 +219,23 @@ def test_float64_mode_leaves_no_narrow_op_in_the_fused_pair():
     assert 0 < float((la0 - la1).abs().max()) < 1e-5  # only float32 rounding changed
 
 
+def test_padded_batch_equals_each_window_alone_fused():
+    """Pads skip the routed experts, but nothing real reads a pad, so each window's fused
+    logits in a padded batch equal that window run alone."""
+    _, _, pair = tiny_pair(gate=0.6)
+    tk = char_tokenizer(bos=True)
+    va = [data.tokenize(tk, t) for t in TEXTS]
+    vb = [data.tokenize(tk, t) for t in TEXTS]
+    with torch.no_grad():
+        la, lb = data.run(pair, data.make_batch(va, 0), data.make_batch(vb, 0))
+        for i in range(len(TEXTS)):
+            a1, b1 = data.run(pair, data.make_batch([va[i]], 0), data.make_batch([vb[i]], 0))
+            n_a, n_b = a1.shape[1], b1.shape[1]
+            assert n_a < la.shape[1] or n_b < lb.shape[1] or i == 0  # most windows are padded
+            assert torch.allclose(la[i, :n_a], a1[0], atol=1e-10, rtol=0)
+            assert torch.allclose(lb[i, :n_b], b1[0], atol=1e-10, rtol=0)
+
+
 # --------------------------------------------------------------------------- eval sources
 def test_source_order_is_round_robin():
     src = ["d0", "d0", "d0", "d1", "d1", "d2"]

@@ -15,16 +15,33 @@ Supported (transformers 5.x, experts fused into 3-D tensors [E, out, in]):
   output but never recorded (it isn't routed). Latent projection is not supported.
 
 ``quantize(group)`` swaps the fused expert tensors for 4-bit packs (``blammoe/models/quant.py``).
-The forward unpacks the experts a batch hits in chunks (a few large unpacks per layer instead of
-two per expert), and each expert matmul keeps only the packed 4-bit view for backward and unpacks
-it again there (``_PackedLinear``). Otherwise autograd would hold every unpacked bf16 expert of
-every layer behind a link (~1.2 GB per Qwen3-30B layer) until backward.
+
+Two equal ways to run the experts (``grouped``):
+- grouped (default): the token-slot pairs are sorted by expert once (one host sync per layer, for
+  the counts), the experts are taken in chunks of consecutive ids, each chunk's weights are
+  unpacked in one call, and the chunk runs as padded batched matmuls ([experts, max tokens, d]).
+  With packed weights each chunk runs under activation checkpointing, so backward unpacks the
+  chunk again instead of autograd holding every unpacked expert of every layer behind a link
+  (~1.2 GB per Qwen3-30B layer). GPU job 3 (2026-11-04) found the loop below spent ~23 s per
+  training step mostly launching ~570k small kernels and ~15k host syncs; this path does a
+  few dozen calls per layer.
+- loop (``grouped = False``): one expert at a time in ascending id, as the HF eager loop does,
+  bit-for-bit equal to HF in float64. Each expert matmul keeps only the packed view for backward
+  and unpacks it again there (``_PackedLinear``). Kept as the reference the grouped path is
+  tested against (equal to 1e-12 in float64, forward and gradients).
+The grouped path also skips padding: ``token_valid`` (set per call by ``HFStack.block``) marks
+pad tokens, which get no routed expert (output 0 there, plus Nemotron's shared expert). Random
+pilot batches are ~2.15x padding (zh windows are 3-4x longer in tokens), and nothing real reads
+a pad. Both accumulate in the same dtype as HF (the
+hidden dtype for Qwen, the router's float32 for Nemotron) and add a token's k expert outputs
+in ascending expert id, as HF does.
 """
 from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from blammoe.models.quant import Packed4, pack4, unpack4
 
@@ -43,6 +60,22 @@ class _PackedLinear(torch.autograd.Function):
     @staticmethod
     def backward(ctx, g: torch.Tensor):
         return g @ unpack4(ctx.p, g.dtype), None, None
+
+
+class _Take(torch.autograd.Function):
+    """``x.index_select(0, idx)`` for ``idx`` without repeats; backward scatters the gradient
+    back with ``index_copy`` (no atomics, deterministic) instead of ``index_add``."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(idx)
+        ctx.n = x.shape[0]
+        return x.index_select(0, idx)
+
+    @staticmethod
+    def backward(ctx, g: torch.Tensor):
+        (idx,) = ctx.saved_tensors
+        return g.new_zeros(ctx.n, *g.shape[1:]).index_copy_(0, idx, g), None
 
 
 KINDS = {
@@ -65,6 +98,8 @@ class RecordingMoE(nn.Module):
         ):
             raise ValueError("nemotron_h latent MoE projection is not supported")
         self.packed: dict[str, Packed4] = {}
+        self.grouped = True
+        self.token_valid: torch.Tensor | None = None  # [N] bool; False = padding, no routed experts
         self.record = False
         self.last_idx: torch.Tensor | None = None
         self.last_slots: torch.Tensor | None = None
@@ -122,6 +157,60 @@ class RecordingMoE(nn.Module):
             h = act(self._linear(x, "up_proj", e, w["up_proj"]))
         return self._linear(h, "down_proj", e, w["down_proj"])
 
+    def _range_weights(self, e0: int, e1: int, dtype: torch.dtype) -> dict[str, torch.Tensor]:
+        """Weights of experts e0..e1-1 as [G, out, in] per tensor name (packed ones unpacked)."""
+        return {n: unpack4(self.packed[n][e0:e1], dtype) if n in self.packed else getattr(self.experts, n)[e0:e1]
+                for n in self.weight_names}
+
+    def _chunk_mlp(self, x: torch.Tensor, e0: int, e1: int, counts: list[int]) -> torch.Tensor:
+        """Outputs of experts e0..e1-1 on ``x`` [M, d], rows sorted by expert with ``counts[g]``
+        rows for expert e0+g, as padded batched matmuls."""
+        G, dev = e1 - e0, x.device
+        c = torch.tensor(counts, device=dev)
+        g = torch.repeat_interleave(torch.arange(G, device=dev), c)
+        r = torch.arange(x.shape[0], device=dev) - (torch.cumsum(c, 0) - c)[g]  # rank within its expert
+        cmax, d = max(counts), x.shape[-1]
+        rows = g * cmax + r  # flat row in the padded [G * cmax, d] layout
+        # index_copy / index_select, not advanced indexing: their backward is a cheap index_select /
+        # index_add, where x[i]'s backward is a sorting index_put (GPU job 3b: ~3 s a step)
+        xp = x.new_zeros(G * cmax, d).index_copy(0, rows, x).view(G, cmax, d)
+        w = self._range_weights(e0, e1, x.dtype)
+        act = self.experts.act_fn
+        if self.kind == "qwen3_moe":
+            gate, up = torch.bmm(xp, w["gate_up_proj"].transpose(1, 2)).chunk(2, dim=-1)
+            h = act(gate) * up
+        else:
+            h = act(torch.bmm(xp, w["up_proj"].transpose(1, 2)))
+        return _Take.apply(torch.bmm(h, w["down_proj"].transpose(1, 2)).reshape(G * cmax, -1), rows)
+
+    def _experts_grouped(self, flat: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+        """[N, k, d]: each routed expert's own output per (token, slot); 0 for an index equal to
+        ``num_experts`` (no expert), as in the loop."""
+        N, k = idx.shape
+        E = self.num_experts
+        order = torch.argsort(idx.reshape(-1), stable=True)  # by expert id, then token, then slot
+        counts = torch.bincount(idx.reshape(-1), minlength=E + 1).tolist()  # the one host sync
+        # each token k times (backward: a sum over k), then sorted (a permutation)
+        xs = _Take.apply(flat.unsqueeze(1).expand(N, k, flat.shape[-1]).reshape(N * k, -1), order)
+        step = self._chunk()
+        ckpt = bool(self.packed) and torch.is_grad_enabled()
+        ys, start = [], 0
+        for e0 in range(0, E, step):
+            e1 = min(E, e0 + step)
+            m = sum(counts[e0:e1])
+            if not m:
+                continue
+            x = xs[start:start + m]
+            args = (x, e0, e1, counts[e0:e1])
+            ys.append(checkpoint(self._chunk_mlp, *args, use_reentrant=False) if ckpt else self._chunk_mlp(*args))
+            start += m
+        if start < N * k:  # slots with no expert
+            ys.append(flat.new_zeros(N * k - start, flat.shape[-1]))
+        y_sorted = torch.cat(ys) if len(ys) > 1 else ys[0]
+        inv = torch.empty_like(order)
+        inv[order] = torch.arange(N * k, device=order.device)
+        return _Take.apply(y_sorted, inv).reshape(N, k, -1)
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         shape = hidden_states.shape
         flat = hidden_states.reshape(-1, shape[-1])
@@ -132,6 +221,26 @@ class RecordingMoE(nn.Module):
             _, weights, idx = self.gate(hidden_states)
             acc = torch.zeros_like(flat, dtype=weights.dtype)
         k = idx.shape[-1]
+        if self.grouped:
+            run_idx = idx  # pads go to "no expert" (y = 0); the recorded idx stays the router's
+            if self.token_valid is not None:
+                run_idx = idx.masked_fill(~self.token_valid.reshape(-1, 1), self.num_experts)
+            y = self._experts_grouped(flat, run_idx)  # [N, k, d]
+            # add a token's experts in ascending id, as HF does (Nemotron sums in float32, where the
+            # order shows); the reorder is a permutation, so _Take, not gather (whose scatter-add
+            # backward cost ~1 s a step). A slot with no expert has y = 0 and adds exactly 0.
+            contrib = (y * weights[..., None]).to(acc.dtype).reshape(-1, flat.shape[-1])
+            by_id = torch.argsort(idx, dim=1, stable=True) + torch.arange(0, idx.numel(), k, device=idx.device)[:, None]
+            contrib = _Take.apply(contrib, by_id.reshape(-1)).view(-1, k, flat.shape[-1])
+            for j in range(k):
+                acc = acc + contrib[:, j]
+            out = acc.to(flat.dtype).reshape(shape)
+            if self.shared is not None:
+                out = out + self.shared(hidden_states)
+            if self.record:
+                self.last_idx = idx.reshape(*shape[:-1], k)
+                self.last_slots = y.reshape(*shape[:-1], k, shape[-1])
+            return out
         slots = flat.new_zeros(flat.shape[0], k, flat.shape[-1]) if self.record else None
         with torch.no_grad():  # same visiting order as the HF loops: ascending expert id
             mask = F.one_hot(idx, num_classes=self.num_experts + 1).permute(2, 1, 0)

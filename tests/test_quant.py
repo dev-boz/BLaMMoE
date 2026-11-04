@@ -53,3 +53,13 @@ def test_rejects_bad_group():
         pack4(torch.randn(2, 100), group=64)
     with pytest.raises(ValueError):
         pack4(torch.randn(2, 63), group=63)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA (the Triton unpack kernel)")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_triton_unpack_is_bit_identical_to_torch(dtype):
+    from blammoe.models.quant import unpack4_torch
+    w = torch.randn(5, 96, 256, generator=torch.Generator().manual_seed(0)) * 0.05
+    p = pack4(w, 64).to("cuda")
+    for sub in (p, p[1:4], p[torch.tensor([4, 0], device="cuda")], p[2]):
+        assert torch.equal(unpack4(sub, dtype), unpack4_torch(sub, dtype))

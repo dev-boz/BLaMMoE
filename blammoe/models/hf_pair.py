@@ -28,7 +28,7 @@ from torch.utils.checkpoint import checkpoint
 
 from blammoe.models.kernels import route_mamba_kernels
 from blammoe.models.moe_record import RecordingMoE, install_recording
-from blammoe.toy.fused import NO_ABLATION, REL_BUCKETS, BusAblation, Link, char_distance_buckets, read_mask
+from blammoe.toy.fused import NEVER, NO_ABLATION, REL_BUCKETS, BusAblation, Link, char_distance_buckets, read_mask
 
 SUPPORTED = ("qwen3_moe", "nemotron_h")
 
@@ -60,7 +60,15 @@ class HFStack:
         """{MoE block index: relative depth (i + 1) / n_blocks}, for choosing links."""
         return {i: (i + 1) / self.n_blocks for i in sorted(self.moe)}
 
-    def start(self, ids: torch.Tensor) -> tuple[torch.Tensor, dict]:
+    def start(self, ids: torch.Tensor, valid: torch.Tensor | None = None) -> tuple[torch.Tensor, dict]:
+        """Embeddings and the per-batch context for ``block``. ``valid`` [B, T] (optional): False at
+        right-padding, whose MoE blocks then skip the routed experts (``RecordingMoE.token_valid``);
+        nothing real reads a pad, so only the pads' own outputs change."""
+        h, ctx = self._start(ids)
+        ctx["valid"] = None if valid is None else valid.reshape(-1)
+        return h, ctx
+
+    def _start(self, ids: torch.Tensor) -> tuple[torch.Tensor, dict]:
         pos = torch.arange(ids.shape[1], device=ids.device).unsqueeze(0)
         cfg = self.lm.config
         if self.kind == "qwen3_moe":
@@ -77,6 +85,16 @@ class HFStack:
         return h, {"masks": masks, "pos": pos}
 
     def block(self, i: int, h: torch.Tensor, ctx: dict) -> torch.Tensor:
+        moe = self.moe.get(i)
+        if moe is not None:  # set on every call, so a checkpoint recompute sees the same mask
+            moe.token_valid = ctx.get("valid")
+        try:
+            return self._layer(i, h, ctx)
+        finally:
+            if moe is not None:
+                moe.token_valid = None
+
+    def _layer(self, i: int, h: torch.Tensor, ctx: dict) -> torch.Tensor:
         layer = self.base.layers[i]
         if self.kind == "qwen3_moe":
             return layer(h, attention_mask=ctx["mask"], position_ids=ctx["pos"], past_key_values=None,
@@ -203,8 +221,8 @@ class HFFusedPair(nn.Module):
         if self.safe_mask and (write_ends_a is None or write_ends_b is None):
             raise ValueError("safe_mask pair needs closed-token writer ends (write_ends_a / write_ends_b)")
         A, B = self.A, self.B
-        ha, ctx_a = A.start(ids_a)
-        hb, ctx_b = B.start(ids_b)
+        ha, ctx_a = A.start(ids_a, valid=ends_a < NEVER)  # pads (ends NEVER) skip the routed experts
+        hb, ctx_b = B.start(ids_b, valid=ends_b < NEVER)
         wa = (ends_a if write_ends_a is None else write_ends_a).roll(partner_roll, 0)
         wb = (ends_b if write_ends_b is None else write_ends_b).roll(partner_roll, 0)
         wa, wb = wa.repeat_interleave(A.top_k, 1), wb.repeat_interleave(B.top_k, 1)

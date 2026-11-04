@@ -11,7 +11,11 @@ each weight is a 4-bit code in 0..15, two codes per uint8. At group 64 with fp16
 that is 4 + 32/64 = 4.5 bits per weight. No sub-4-bit codes anywhere (docs/pilot-plan.md).
 
 Unpacking is deterministic, so a float64 audit can rebuild exactly the weights a GPU run
-used (``unpack4(..., dtype=torch.float64)``) one expert or layer at a time.
+used (``unpack4(..., dtype=torch.float64)``) one expert or layer at a time. On CUDA (bf16 /
+fp16 / fp32 out) the unpack is one fused Triton kernel, bit-for-bit equal to the torch ops
+(``mul_rn`` then ``add_rn``: the same two roundings, no FMA): the torch version moves ~27 bytes
+per weight through memory, the kernel 2.5, and unpacking was ~4 s of a ~12 s pilot training
+step (GPU job 3c, 2026-11-04).
 """
 from __future__ import annotations
 
@@ -19,7 +23,39 @@ from dataclasses import dataclass
 
 import torch
 
+try:
+    import triton
+    import triton.language as tl
+    from triton.language.extra import libdevice
+except ImportError:  # CPU-only installs: the torch path below is used
+    triton = None
+
 LEVELS = 15  # 4-bit codes 0..15
+
+if triton is not None:
+    @triton.jit
+    def _unpack4_kernel(codes, scale, minv, out, n, IN: tl.constexpr, GROUP: tl.constexpr, BLOCK: tl.constexpr):
+        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        ok = offs < n
+        row, col = offs // IN, offs % IN
+        byte = tl.load(codes + row * (IN // 2) + col // 2, mask=ok, other=0).to(tl.int32)
+        q = ((byte >> ((col % 2) * 4)) & 0xF).to(tl.float32)
+        g = row * (IN // GROUP) + col // GROUP
+        s = tl.load(scale + g, mask=ok, other=0).to(tl.float32)
+        m = tl.load(minv + g, mask=ok, other=0).to(tl.float32)
+        tl.store(out + offs, libdevice.add_rn(libdevice.mul_rn(q, s), m).to(out.dtype.element_ty), mask=ok)
+
+
+def _unpack4_triton(p: "Packed4", dtype: torch.dtype) -> torch.Tensor:
+    out = torch.empty(p.shape, dtype=dtype, device=p.codes.device)
+    n = out.numel()
+    if n >= 2**31:
+        raise ValueError("unpack in smaller chunks (int32 offsets)")
+    if n:
+        BLOCK = 1024
+        _unpack4_kernel[(triton.cdiv(n, BLOCK),)](p.codes.contiguous(), p.scale.contiguous(), p.minv.contiguous(),
+                                                   out, n, IN=p.shape[-1], GROUP=p.group, BLOCK=BLOCK)
+    return out
 
 
 @dataclass(frozen=True)
@@ -72,10 +108,19 @@ def pack4(w: torch.Tensor, group: int = 64, meta_dtype: torch.dtype = torch.floa
 
 
 def unpack4(p: Packed4, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
-    """Rebuild the weights: ``minv + code * scale``, computed in float32 (float64 if asked)."""
+    """Rebuild the weights: ``minv + code * scale``, computed in float32 (float64 if asked).
+    On CUDA with Triton, for bf16 / fp16 / fp32, one fused kernel with the same result."""
+    if triton is not None and p.codes.is_cuda and dtype in (torch.bfloat16, torch.float16, torch.float32):
+        return _unpack4_triton(p, dtype)
+    return unpack4_torch(p, dtype)
+
+
+def unpack4_torch(p: Packed4, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+    """``unpack4`` in torch ops (any device and dtype; the reference for the Triton kernel)."""
     work = torch.float64 if dtype == torch.float64 else torch.float32
-    lo_n, hi_n = p.codes & 0xF, p.codes >> 4
-    q = torch.stack((lo_n, hi_n), dim=-1).reshape(*p.codes.shape[:-1], p.shape[-1])
-    q = q.reshape(*q.shape[:-1], p.shape[-1] // p.group, p.group).to(work)
-    w = p.minv.to(work).unsqueeze(-1) + q * p.scale.to(work).unsqueeze(-1)
-    return w.reshape(p.shape).to(dtype)
+    q = torch.empty(*p.codes.shape[:-1], p.shape[-1], dtype=work, device=p.codes.device)
+    q[..., 0::2] = p.codes & 0xF  # written straight into the float buffer: no stack, no extra copy
+    q[..., 1::2] = p.codes >> 4
+    q = q.view(*q.shape[:-1], p.shape[-1] // p.group, p.group)
+    w = q.mul_(p.scale.to(work).unsqueeze(-1)).add_(p.minv.to(work).unsqueeze(-1))  # = minv + code * scale
+    return w.view(p.shape).to(dtype)
