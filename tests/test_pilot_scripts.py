@@ -57,8 +57,8 @@ def test_scripts_end_to_end(tmp_path):
             f.write(json.dumps({"domain": "mix", "text": t}, ensure_ascii=False) + "\n")
     for d, rows in (("dx", TEXTS[:4]), ("dy", TEXTS[2:])):
         with open(eval_dir / f"{d}.jsonl", "w") as f:
-            for t in rows:
-                f.write(json.dumps({"domain": d, "text": t}, ensure_ascii=False) + "\n")
+            for i, t in enumerate(rows):  # two windows per source doc, side by side as in the real eval sets
+                f.write(json.dumps({"domain": d, "source": f"s{i // 2}", "text": t}, ensure_ascii=False) + "\n")
     cfg = tmp_path / "pilot.yaml"
     cfg.write_text(json.dumps({
         "out_dir": str(tmp_path / "out"), "models": qdirs, "train_dir": str(train_dir), "eval_dir": str(eval_dir),
@@ -78,5 +78,7 @@ def test_scripts_end_to_end(tmp_path):
         s = res["domains"][d]["summary"]
         assert set(s["a"]["minus_solo"]) == {"fused", "wrong", "drop0", "drop1"}
         assert s["a"]["attraction"]["positions"] > 0
+        assert res["domains"][d]["raw"]["sources"] == ["s0", "s1", "s0", "s1"]  # wrong partner = other doc
+        assert s["a"]["minus_solo"]["fused"]["n_docs"] == 2  # bootstrap over documents
     out = run(["scripts/pilot_audit.py", str(cfg), "tiny_qn", "2", "60"], env)
     assert "AUDIT-PASS tiny_qn" in out

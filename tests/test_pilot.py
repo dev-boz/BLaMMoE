@@ -5,13 +5,17 @@
 - links by relative depth;
 - training: only the links change, from a seed the run is reproducible, link dropout runs;
 - eval: ``solo`` equals each model run alone, gates at 0 make fused == solo and attraction 0;
+- eval windows round-robin over source documents; a wrong partner from the same document is
+  refused; the bootstrap resamples documents;
 - leak audit with the real Qwen3 / Nemotron-3 tokenizers (skipped if not cached): the safe pair
-  passes at every position, the unsafe one (token ends as writer ends) is caught.
+  passes at every position, the unsafe one (token ends as writer ends) is caught; under
+  ``float64_mode`` the fused pair runs no float32 / bf16 op at all (the HF code casts on purpose).
 """
 import math
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from blammoe.models import bpc
 from blammoe.models.hf_pair import HFFusedPair, HFStack, links_at_depths
@@ -180,6 +184,64 @@ def test_audit_passes_safe_pair_and_catches_unsafe_writer_ends(toks, real_pair):
     assert ok["a"]["n_positions"] > 0 and ok["b"]["n_positions"] > 0
     bad = audit.causality_gate(pair, TEXTS, ta, tb, pa, pb, tol=1e-10, batch=16, safe=False)
     assert not bad["ok"] and bad["a"]["n_bad"] + bad["b"]["n_bad"] > 0, bad
+
+
+class _NarrowOps(TorchDispatchMode):
+    """Records every op that produces a float32 / float16 / bfloat16 tensor."""
+
+    def __init__(self):
+        super().__init__()
+        self.ops = set()
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        for o in out if isinstance(out, (tuple, list)) else [out]:
+            if isinstance(o, torch.Tensor) and o.dtype in (torch.float32, torch.float16, torch.bfloat16):
+                self.ops.add(str(func))
+        return out
+
+
+def test_float64_mode_leaves_no_narrow_op_in_the_fused_pair():
+    _, _, pair = tiny_pair(gate=0.6)
+    tk = char_tokenizer(bos=True)
+    va = vb = [data.tokenize(tk, t) for t in TEXTS[:2]]
+    ba, bb = data.make_batch(va, 0), data.make_batch(vb, 0)
+    with torch.no_grad():
+        plain = _NarrowOps()
+        with plain:
+            la0, lb0 = data.run(pair, ba, bb)
+        wide = _NarrowOps()
+        with audit.float64_mode(), wide:
+            la1, lb1 = data.run(pair, ba, bb)
+    assert plain.ops  # positive control: the HF code does cast to float32 in a float64 model
+    assert not wide.ops, wide.ops
+    assert la1.dtype == lb1.dtype == torch.float64
+    assert 0 < float((la0 - la1).abs().max()) < 1e-5  # only float32 rounding changed
+
+
+# --------------------------------------------------------------------------- eval sources
+def test_source_order_is_round_robin():
+    src = ["d0", "d0", "d0", "d1", "d1", "d2"]
+    order = data.source_order(src)
+    assert sorted(order) == list(range(6))
+    assert [src[i] for i in order] == ["d0", "d1", "d2", "d0", "d1", "d0"]
+    assert order[:3] == [0, 3, 5]
+
+
+def test_eval_refuses_same_source_wrong_partner_and_bootstraps_documents():
+    _, _, pair = tiny_pair(gate=0.6)
+    tk = char_tokenizer(bos=True)
+    v = [data.tokenize(tk, t) for t in TEXTS]
+    with pytest.raises(ValueError, match="same source"):
+        evaluate.evaluate_domain(pair, v, v, 0, 0, batch_size=2, skip_chars=8, sources=["x", "x", "y", "z"])
+    res = evaluate.evaluate_domain(pair, v, v, 0, 0, batch_size=2, skip_chars=8, sources=["x", "y", "x", "y"])
+    assert res["sources"] == ["x", "y", "x", "y"]
+    rows = res["bits"]["fused"]["a"]
+    grouped = evaluate.by_source(rows, res["sources"])
+    assert len(grouped) == 2 and grouped[0] == pytest.approx([rows[0][0] + rows[2][0], rows[0][1] + rows[2][1]])
+    s = evaluate.summarize(res)["a"]["minus_solo"]["fused"]
+    assert s["n_docs"] == 2
+    assert s["diff"] == pytest.approx(evaluate.bpc(rows) - evaluate.bpc(res["bits"]["solo"]["a"]))
 
 
 # --------------------------------------------------------------------------- memory paths

@@ -3,10 +3,12 @@
 For every eval window, both models, under each condition:
 - ``fused``: links as trained;  ``solo``: every link off (= the model alone, exactly);
 - ``wrong``: each model hears another window's partner (``partner_roll=1`` within the batch,
-  so batches must hold 2+ windows of one domain);
+  so batches must hold 2+ windows of one domain). Given ``sources``, every wrong partner must
+  come from a different source document (order windows with ``data.source_order``);
 - ``drop<n>``: link n switched off at eval time (which links the translator leans on).
 Rows are per-window [bits, chars] (``blammoe.pilot.data.doc_bits``), so differences get paired
-bootstrap CIs (``summarize``).
+bootstrap CIs (``summarize``); with ``sources`` the bootstrap resamples whole source documents,
+since windows of one document are correlated.
 
 Attraction (``scripts/toy_partner_shift.py``, docs/toy-char-gate*-results.md): at the char
 positions where both tokenizers have a clean boundary, each model's next-token distribution is
@@ -93,10 +95,20 @@ def _attraction_rows(P: dict) -> dict:
 
 @torch.no_grad()
 def evaluate_domain(pair, views_a: list[TokView], views_b: list[TokView], pad_a: int, pad_b: int, *,
-                    batch_size: int = 4, skip_chars: int = 64, fcs=None, n_cols: int = 0) -> dict:
-    """{"bits": {cond: {"a": rows, "b": rows}}, "attraction": {side: {key: rows}} if ``fcs`` given}."""
+                    batch_size: int = 4, skip_chars: int = 64, fcs=None, n_cols: int = 0,
+                    sources: list[str] | None = None) -> dict:
+    """{"bits": {cond: {"a": rows, "b": rows}}, "attraction": {side: {key: rows}} if ``fcs`` given,
+    "sources": per scored window if ``sources`` given}."""
     if batch_size < 2:
         raise ValueError("the wrong-partner control needs 2+ windows per batch")
+    if sources is not None:
+        if len(sources) != len(views_a):
+            raise ValueError("one source per window")
+        for k in range(0, len(views_a), batch_size):
+            b = sources[k:k + batch_size]
+            same = [i for i in range(len(b)) if len(b) > 1 and b[i] == b[i - 1]]  # roll 1: i hears i-1
+            if same:
+                raise ValueError(f"wrong partner from the same source in batch at {k}: {b}")
     dev = next(pair.parameters()).device
     conds = {"fused": {}, "solo": {"disabled": frozenset(range(len(pair.links)))}, "wrong": {"partner_roll": 1},
              **{f"drop{n}": {"disabled": frozenset({n})} for n in range(len(pair.links))}}
@@ -128,6 +140,8 @@ def evaluate_domain(pair, views_a: list[TokView], views_b: list[TokView], pad_a:
                     for key, v in r[s].items():
                         attraction[s][key].append(v)
     out = {"bits": bits}
+    if sources is not None:
+        out["sources"] = list(sources[:len(bits["solo"]["a"])])
     if attraction is not None:
         out["attraction"] = attraction
     return out
@@ -137,14 +151,28 @@ def bpc(rows: list[list[float]]) -> float:
     return sum(b for b, _ in rows) / sum(c for _, c in rows)
 
 
+def by_source(rows: list[list[float]], sources: list[str] | None) -> list[list[float]]:
+    """Rows summed per source document (first-seen order); unchanged without sources. Pooled
+    bits/char is the same, and a bootstrap over the result resamples whole documents."""
+    if sources is None:
+        return rows
+    acc: dict[str, list[float]] = {}
+    for (b, c), src in zip(rows, sources, strict=True):
+        a = acc.setdefault(src, [0.0, 0.0])
+        a[0] += b
+        a[1] += c
+    return list(acc.values())
+
+
 def summarize(res: dict) -> dict:
     """Per side: bits/char per condition, and fused / wrong / each drop minus solo with paired
-    bootstrap CIs; attraction means."""
+    bootstrap CIs (over source documents if ``res`` has them); attraction means."""
     out = {}
+    src = res.get("sources")
     for side in ("a", "b"):
         bits = res["bits"]
         r = {"bpc": {c: bpc(bits[c][side]) for c in bits}}
-        r["minus_solo"] = {c: paired_bootstrap_diff(bits[c][side], bits["solo"][side])
+        r["minus_solo"] = {c: paired_bootstrap_diff(by_source(bits[c][side], src), by_source(bits["solo"][side], src))
                            for c in bits if c != "solo"}
         if "attraction" in res:
             att = res["attraction"][side]

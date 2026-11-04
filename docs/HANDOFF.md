@@ -104,6 +104,30 @@ GPU job 2 (ask first).
 - Next: GPU job 2 (ask first): qq_mid plumbing, then a short qn_mid smoke run for speed and memory.
   Then the float64 CPU audit on the smoke translator (`scripts/pilot_audit.py`).
 
+**2026-11-04 night, GPU job 2 done (43:00, smoke only):** qq_mid 20 steps, qn_mid 60 steps, 8-window eval
+each. Results in `results/pilot_qn/{qq_mid,qn_mid}_smoke/` (Data drive).
+- The first try ran out of memory in the reader's rel-bias ([B*h, T, S], ~1.4 GB per link). Readers now attend
+  in checkpointed chunks of 256 queries (5ec4035). Peak allocated: qq_mid 54.9 GB, qn_mid 59.4 GB of 64.
+  That's allocated, not reserved, and from random batches, so it's not a worst case yet.
+- Speed is the problem: ~21 s/step for qn_mid, ~27 s for qq_mid (more MoE blocks), and 20 min to eval
+  8 windows x 5 domains. 2000 steps would be ~12 h a unit. Probable cause (not profiled yet): the 4-bit
+  expert path loops over every hit expert in Python with host syncs, and rebuilds the whole slot tensor
+  per expert at link layers (`moe_record.py`, `slots.index_put`).
+- Logged loss rose 1.44 -> 2.06 nats/token. It's one batch per log line, and the rise follows the share
+  of zh windows in those batches (0/8 at step 0, 4/8 at step 59). Eval fused-minus-solo stayed within
+  +/-0.015 bits/char and the wrong partner scored the same as the right one. Nothing learned yet after 60 steps,
+  which is expected.
+- Second opinion (GPT-6-Astra in Codex, read-only) found three things, all checked and fixed:
+  the CPU audit couldn't load a GPU-saved checkpoint (no `map_location`); `.double()` didn't make the audit
+  float64, because the HF code casts norms, routers, softmax and the Mamba scan to float32 on purpose (both
+  Qwen and Nemotron), so `causality_gate` now runs under `float64_mode`; and the wrong-partner control was
+  weak, since prose_2026 has only 8 source docs and all 8 smoke windows came from one, so "wrong" was the same
+  document. Eval windows are now taken round-robin over source docs, a same-doc wrong partner is refused,
+  and the CIs resample whole docs.
+- Next (ask first): the CPU audit on qn_mid_smoke, a ~10 min profile on the GPU, then a grouped expert path
+  checked against the old one (outputs and gradients). After that, screening runs of 300-500 steps
+  (qn_mid, qq_mid, nn_mid) with a 16-32 window eval before any 2000-step runs.
+
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
   it). Pick an off-the-shelf small MoE pair that fits the CMPs, verify the registry against the real

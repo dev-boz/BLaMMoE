@@ -106,6 +106,20 @@ def doc_bits(logits: torch.Tensor, batch: PilotBatch, skip_chars: int = 64) -> l
     return out
 
 
+def source_order(sources: list[str]) -> list[int]:
+    """Window indices taken round-robin over their source documents (sources in first-seen order,
+    windows of one source in file order). Any prefix is then balanced across sources, and
+    neighbours come from different sources while 2+ sources have windows left."""
+    by: dict[str, list[int]] = {}
+    for i, src in enumerate(sources):
+        by.setdefault(src, []).append(i)
+    queues, out = list(by.values()), []
+    while queues:
+        out += [q.pop(0) for q in queues]
+        queues = [q for q in queues if q]
+    return out
+
+
 def load_views(path) -> list[TokView]:
     """Views saved by ``scripts/pilot_tokenize.py``."""
     d = torch.load(path, weights_only=False)

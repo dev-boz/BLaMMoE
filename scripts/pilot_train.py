@@ -26,7 +26,7 @@ from blammoe.models.hf_pair import HFFusedPair, HFStack, links_at_depths
 from blammoe.models.loader import load_quantized
 from blammoe.pilot import evaluate
 from blammoe.pilot.config import PilotConfig, views_path
-from blammoe.pilot.data import load_views, pad_id
+from blammoe.pilot.data import load_views, pad_id, source_order
 from blammoe.pilot.train import train
 
 
@@ -89,9 +89,13 @@ def main() -> int:
         res = {"unit": vars(u), "links": links, "steps": steps, "eval_n": eval_n, "domains": {}}
         for d in cfg.eval_domains:
             jl = Path(cfg.eval_dir) / f"{d}.jsonl"
-            ea, eb = load_views(views_path(jl, u.a))[:eval_n], load_views(views_path(jl, u.b))[:eval_n]
+            srcs = [json.loads(line)["source"] for line in open(jl)]
+            order = source_order(srcs)[:eval_n]  # balanced over documents; wrong partner = another document
+            va_all, vb_all = load_views(views_path(jl, u.a)), load_views(views_path(jl, u.b))
+            ea, eb = [va_all[i] for i in order], [vb_all[i] for i in order]
             r = evaluate.evaluate_domain(pair, ea, eb, pad_a, pad_b, batch_size=cfg.eval_batch,
-                                         skip_chars=cfg.skip_chars, fcs=fcs, n_cols=n_cols)
+                                         skip_chars=cfg.skip_chars, fcs=fcs, n_cols=n_cols,
+                                         sources=[srcs[i] for i in order])
             s = evaluate.summarize(r)
             res["domains"][d] = {"raw": r, "summary": s}
             log(f"{d:11s} a: fused-solo {s['a']['minus_solo']['fused']['diff']:+.4f} wrong-solo "

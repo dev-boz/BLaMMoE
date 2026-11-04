@@ -5,7 +5,8 @@
 
 CPU only. Both 4-bit models are loaded on the CPU and converted to float64 (dense weights; experts
 are unpacked to float64 per call from the same 4-bit packs the GPU run used, and the Mamba ops use
-the PyTorch reference). The unit's translator.pt is loaded, and ``blammoe.pilot.audit.causality_gate``
+the PyTorch reference; ``causality_gate`` runs it under ``float64_mode`` so the HF code's own
+float32 casts become float64 too). The unit's translator.pt is loaded, and ``blammoe.pilot.audit.causality_gate``
 compares full-text and prefix-honest log-probs at every position of ``n_texts`` short windows
 (the first ``chars`` chars of eval windows, one per eval domain in turn). Writes
 <out_dir>/<unit>/audit.json and exits nonzero on any mismatch.
@@ -40,7 +41,7 @@ def main() -> int:
     chars = int(sys.argv[4]) if len(sys.argv) > 4 else 160
     torch.set_num_threads(os.cpu_count())
     out = Path(cfg.out_dir) / f"{u.name}{sys.argv[5] if len(sys.argv) > 5 else ''}"
-    ck = torch.load(out / "translator.pt", weights_only=False)
+    ck = torch.load(out / "translator.pt", map_location="cpu", weights_only=False)  # saved from the GPU
     t0 = time.time()
     lm_a, lm_b = load_quantized(cfg.models[u.a], "cpu").double(), load_quantized(cfg.models[u.b], "cpu").double()
     tok_a, tok_b = AutoTokenizer.from_pretrained(hf_id_of(cfg.models[u.a])), AutoTokenizer.from_pretrained(hf_id_of(cfg.models[u.b]))

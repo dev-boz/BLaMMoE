@@ -8,7 +8,9 @@ Partner tokens ending past ``cover`` (the end of the partner's last full-text in
 dropped, since in the full run its final token is only a target. The reader's log-probs at t
 must equal the full-text run's at every position, both models, or the reader learned about
 characters it had not read. Run it in float64: float32 / bf16 rounding flips near-tied routing
-and looks like a leak.
+and looks like a leak. ``.double()`` alone is not enough: the HF modelling code casts norms,
+routers, softmaxes and the Mamba scan to float32 on purpose, so ``causality_gate`` runs a
+float64 pair under ``float64_mode``, which turns every request for a narrower float into float64.
 
 ``safe=False`` audits the unsafe variant (partner writer ends = token ends, not closed ends), so a
 test can show the audit catches the boundary leak it exists for.
@@ -16,9 +18,29 @@ test can show the audit catches the boundary leak it exists for.
 from __future__ import annotations
 
 import torch
+from torch.overrides import TorchFunctionMode
 
 from blammoe.pilot.data import TokView, make_batch, tokenize
 from blammoe.toy.fused import NEVER
+
+
+_NARROW = (torch.float32, torch.float16, torch.bfloat16)
+_NARROW_METHODS = (torch.Tensor.float, torch.Tensor.half, torch.Tensor.bfloat16)
+
+
+def _wide(x):
+    return torch.float64 if isinstance(x, torch.dtype) and x in _NARROW else x
+
+
+class float64_mode(TorchFunctionMode):
+    """Inside this context every cast or creation asking for float32 / float16 / bfloat16 gets
+    float64 instead (``.float()``, ``.to(torch.float32)``, ``.type(torch.float32)``,
+    ``dtype=torch.float32``), so a float64 model stays float64 end to end."""
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        if func in _NARROW_METHODS:
+            return args[0].double()
+        return func(*(_wide(a) for a in args), **{k: _wide(v) for k, v in (kwargs or {}).items()})
 
 
 def _fill(rows: list[list[int]], fill: int) -> torch.Tensor:
@@ -70,7 +92,15 @@ def honest_logprobs(pair, side: str, text: str, tok_a, tok_b, pad_a: int, pad_b:
 def causality_gate(pair, texts: list[str], tok_a, tok_b, pad_a: int, pad_b: int, tol: float = 1e-4,
                    batch: int = 8, safe: bool = True) -> dict:
     """Full-text vs prefix-honest log-probs at every input position of every text, both models.
-    ``ok`` is False if any position differs by more than ``tol`` (or is not finite)."""
+    ``ok`` is False if any position differs by more than ``tol`` (or is not finite). A float64
+    pair runs under ``float64_mode``."""
+    if next(pair.parameters()).dtype == torch.float64:
+        with float64_mode():
+            return _causality_gate(pair, texts, tok_a, tok_b, pad_a, pad_b, tol, batch, safe)
+    return _causality_gate(pair, texts, tok_a, tok_b, pad_a, pad_b, tol, batch, safe)
+
+
+def _causality_gate(pair, texts, tok_a, tok_b, pad_a, pad_b, tol, batch, safe) -> dict:
     dev = next(pair.parameters()).device
     res = {s: {"max_diff": 0.0, "n_positions": 0, "n_bad": 0, "worst": None} for s in ("a", "b")}
     for d, text in enumerate(texts):
