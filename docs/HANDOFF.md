@@ -75,7 +75,12 @@ doesn't spread A's prose to earlier links. A reads a partner layer as a set, not
 Across tokenizers (char A, BPE B) only ~0.017 bits/char of prose gets across. Reading: at toy size
 the middle layers don't hold much the other model can use, and crossing tokenizers is the main gap.
 
-**Next options (owner to pick; none agreed yet):**
+**2026-11-04 decision:** option (1), the small real-MoE pilot, with two mainstream MoEs from separate labs:
+Qwen3-30B-A3B-Base + Nemotron-3-Nano-30B-A3B-Base, true 4-bit experts, both on one CMP. Plan, verified facts and
+build order in `docs/pilot-plan.md` (P1-P6, CPU first). Qwen3-Instruct + Qwen3-Coder was considered and dropped:
+same base model, so transfer would prove little.
+
+**Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
   it). Pick an off-the-shelf small MoE pair that fits the CMPs, verify the registry against the real
   checkpoints (CLAUDE.md rule 3), then the WP1 loader and WP2 collection the workplan specifies.
