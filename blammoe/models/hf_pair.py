@@ -124,7 +124,8 @@ class HFFusedPair(nn.Module):
     """Two frozen HF MoEs exchanging routed expert outputs at ``links`` [(layer_a, layer_b), ...]."""
 
     def __init__(self, A: HFStack, B: HFStack, links: list[tuple[int, int]], d_bus: int = 256,
-                 n_heads: int = 8, rel_pos: bool = True, safe_mask: bool = True, checkpoint_blocks: bool = False):
+                 n_heads: int = 8, rel_pos: bool = True, safe_mask: bool = True, checkpoint_blocks: bool = False,
+                 q_chunk: int = 0):
         super().__init__()
         for side, stack, layers in (("A", A, [a for a, _ in links]), ("B", B, [b for _, b in links])):
             bad = [l for l in layers if l not in stack.moe]
@@ -135,6 +136,7 @@ class HFFusedPair(nn.Module):
         self.A, self.B = A, B  # plain attributes: the frozen models stay out of state_dict()
         self.link_layers = [tuple(l) for l in links]
         self.rel_pos, self.safe_mask, self.checkpoint_blocks = rel_pos, safe_mask, checkpoint_blocks
+        self.q_chunk = q_chunk  # >0: readers attend in chunks of this many queries (memory)
         self.links = nn.ModuleList(
             Link(A.d_model, B.d_model, d_bus, n_heads, A.n_experts, B.n_experts, REL_BUCKETS if rel_pos else 0)
             for _ in links
@@ -147,6 +149,35 @@ class HFFusedPair(nn.Module):
         if self.checkpoint_blocks and torch.is_grad_enabled() and h.requires_grad and i not in link_layers:
             return checkpoint(stack.block, i, h, ctx, use_reentrant=False)
         return stack.block(i, h, ctx)
+
+    def _read(self, rx, x, bus, mask, want, rel):
+        """``rx(x, bus, mask, want, rel)``, optionally over chunks of ``q_chunk`` queries (each
+        query attends independently, so the result is the same), each chunk checkpointed when
+        grads are on: the [queries x (1 + T_partner * k)] attention scores are never all held,
+        in forward or for backward."""
+        T = x.shape[1]
+        if not self.q_chunk or T <= self.q_chunk and not torch.is_grad_enabled():
+            return rx(x, bus, mask, want, rel)
+        outs, ws = [], []
+        for q in range(0, T, self.q_chunk):
+            c = slice(q, q + self.q_chunk)
+            args = (x[:, c], bus, mask[:, c], want, None if rel is None else rel[:, c])
+            grad = torch.is_grad_enabled() and (x.requires_grad or bus.requires_grad
+                                                 or any(p.requires_grad for p in rx.parameters()))
+            r = checkpoint(rx, *args, use_reentrant=False) if grad else rx(*args)
+            if want:
+                outs.append(r[0])
+                ws.append(r[1])
+            else:
+                outs.append(r)
+        y = torch.cat(outs, 1)
+        return (y, torch.cat(ws, 1)) if want else y
+
+    def _link(self, link, xa, xb, sa, sb, mask_a, mask_b, ia, ib, want, rel_a, rel_b, tags_a, tags_b):
+        """The toy ``Link.forward`` with each reader going through ``_read``."""
+        ra = self._read(link.rx_a, xa, link._bus(link.tx_b, sb, link.eid_b, ib, tags_b), mask_a, want, rel_a)
+        rb = self._read(link.rx_b, xb, link._bus(link.tx_a, sa, link.eid_a, ia, tags_a), mask_b, want, rel_b)
+        return ra, rb
 
     def bridge_parameters(self):
         return self.links.parameters()
@@ -204,10 +235,9 @@ class HFFusedPair(nn.Module):
             sa, lb_mask = ablate[0].apply(n, sa, ia, mask_b)  # what B may read of A
             sb, la_mask = ablate[1].apply(n, sb, ib, mask_a)  # what A may read of B
             dt = link.rx_a.gate.dtype
-            out_a, out_b = link(
-                ha.to(dt), hb.to(dt), sa.to(dt), sb.to(dt), la_mask, lb_mask, ia, ib,
-                want_weights=attn is not None, rel_a=rel_a, rel_b=rel_b,
-                tags_a=ablate[0].tags, tags_b=ablate[1].tags,
+            out_a, out_b = self._link(
+                link, ha.to(dt), hb.to(dt), sa.to(dt), sb.to(dt), la_mask, lb_mask, ia, ib,
+                attn is not None, rel_a, rel_b, ablate[0].tags, ablate[1].tags,
             )
             if attn is not None:
                 (out_a, w_ab), (out_b, w_ba) = out_a, out_b

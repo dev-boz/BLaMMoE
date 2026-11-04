@@ -64,7 +64,7 @@ def main() -> int:
     A, B = HFStack(lm_a), HFStack(lm_b)
     links = links_at_depths(A, B, u.depths)
     torch.manual_seed(u.seed)
-    pair = HFFusedPair(A, B, links, d_bus=cfg.d_bus, n_heads=cfg.n_heads, checkpoint_blocks=cfg.checkpoint_blocks).to(dev)
+    pair = HFFusedPair(A, B, links, d_bus=cfg.d_bus, n_heads=cfg.n_heads, checkpoint_blocks=cfg.checkpoint_blocks, q_chunk=cfg.q_chunk).to(dev)
     pair.start_gates(cfg.gate_start_a, cfg.gate_start_b)
     log(f"unit {u.name}: {u.a}+{u.b} links {links} (depths {u.depths}) seed {u.seed}; "
         f"translator {sum(p.numel() for p in pair.parameters()) / 1e6:.1f}M params; loaded in {time.time() - t0:.0f}s")

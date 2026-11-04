@@ -14,7 +14,7 @@ train_dir: /media/boz/Data/blammoe/pilot_data/train
 eval_dir: /media/boz/Data/blammoe/pilot_data/eval
 eval_domains: [zh, maths, de, prose_2026, code_repo]
 eval_n: 64
-eval_batch: 4
+eval_batch: 2
 steps: 2000
 batch_size: 8
 lr: 1.0e-3

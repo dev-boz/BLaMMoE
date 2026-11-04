@@ -45,7 +45,7 @@ def main() -> int:
     lm_a, lm_b = load_quantized(cfg.models[u.a], "cpu").double(), load_quantized(cfg.models[u.b], "cpu").double()
     tok_a, tok_b = AutoTokenizer.from_pretrained(hf_id_of(cfg.models[u.a])), AutoTokenizer.from_pretrained(hf_id_of(cfg.models[u.b]))
     pair = HFFusedPair(HFStack(lm_a), HFStack(lm_b), [tuple(l) for l in ck["links"]], d_bus=cfg.d_bus,
-                       n_heads=cfg.n_heads).double()
+                       n_heads=cfg.n_heads, q_chunk=cfg.q_chunk).double()
     pair.load_state_dict(ck["state_dict"])
     print(f"loaded in {time.time() - t0:.0f}s", flush=True)
     texts = []

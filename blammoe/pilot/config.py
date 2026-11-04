@@ -51,6 +51,7 @@ class PilotConfig:
     log_every: int = 25
     checkpoint_blocks: bool = True  # recompute block activations in backward (memory)
     ce_chunk: int = 1024  # tokens per chunk of the head + CE in training
+    q_chunk: int = 256  # reader queries per attention chunk (0 = all at once)
     units: list = field(default_factory=list)
 
     @classmethod

@@ -207,3 +207,23 @@ def test_chunked_ce_and_block_checkpointing_match_the_plain_path():
         assert torch.allclose(loss, ref_loss, rtol=0, atol=1e-12)
         assert len(grads) == len(ref_grads) > 0
         assert all(torch.allclose(g, r, rtol=0, atol=1e-12) for g, r in zip(grads, ref_grads))
+
+
+def test_query_chunked_readers_match_and_keep_grads():
+    va = char_views(["abc defgh abc", "hgf edc ba ab cc"])
+    _, _, plain = tiny_pair(gate=0.4)
+    ref_loss, ref_grads = _loss_and_grads(plain, va, va)
+    attn_ref = {}
+    with torch.no_grad():
+        ref_out = data.run(plain, data.make_batch(va, 0), data.make_batch(va, 0), attn=attn_ref)
+    for qc in (1, 3, 5):
+        _, _, pair = tiny_pair(gate=0.4)
+        pair.q_chunk = qc
+        loss, grads = _loss_and_grads(pair, va, va)
+        assert torch.allclose(loss, ref_loss, rtol=0, atol=1e-12)
+        assert all(torch.allclose(g, r, rtol=0, atol=1e-12) for g, r in zip(grads, ref_grads))
+        attn = {}
+        with torch.no_grad():
+            out = data.run(pair, data.make_batch(va, 0), data.make_batch(va, 0), attn=attn)
+        assert all(torch.allclose(o, r, rtol=0, atol=1e-12) for o, r in zip(out, ref_out))
+        assert torch.allclose(attn[0]["a_reads_b"], attn_ref[0]["a_reads_b"], rtol=0, atol=1e-12)
