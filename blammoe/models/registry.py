@@ -81,3 +81,27 @@ register(ModelSpec(
     notes="Rung 3 model B. Has shared experts too (excluded from count above); "
           "confirm whether dims match OLMoE — decides Procrustes vs lstsq.",
 ))
+
+# --- Small-level pilot (docs/pilot-plan.md): two labs, same size class ----------------
+# Verified 2026-11-04 against each repo's config.json (tests/test_registry_pilot.py re-checks
+# whenever the config is in the local HF cache). transformers 5.x fuses experts into 3-D
+# tensors, so there is no per-expert module path: use blammoe.models.moe_record instead.
+register(ModelSpec(
+    key="qwen3-30b-a3b-base",
+    hf_id="Qwen/Qwen3-30B-A3B-Base",
+    family="qwen3_moe",
+    expert_module_template=None,  # fused experts (model.layers.{i}.mlp.experts.gate_up_proj [E, 2f, d])
+    hidden_size=2048, num_layers=48, num_experts=128, num_active=8,
+    notes="Pilot model Q (Alibaba). Every layer attention + MoE; gated experts (ffn 768), no shared "
+          "expert. Byte-level BPE, 151,936 vocab. Apache-2.0.",
+))
+register(ModelSpec(
+    key="nemotron3-nano-30b-a3b-base",
+    hf_id="nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-Base-BF16",
+    family="nemotron_h",
+    expert_module_template=None,  # fused experts (model.layers.{i}.mixer.experts.up_proj [E, f, d])
+    hidden_size=2688, num_layers=52, num_experts=128, num_active=6,
+    notes="Pilot model N (NVIDIA). 52 blocks: 23 Mamba2, 23 MoE, 6 attention; num_layers counts all "
+          "blocks. Ungated experts (ffn 1856), sigmoid router x2.5, 1 shared expert (never on the bus). "
+          "Byte-level BPE, 131,072 vocab. NVIDIA Open Model License.",
+))
