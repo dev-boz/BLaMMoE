@@ -39,7 +39,7 @@ def main() -> int:
     u = cfg.unit(sys.argv[2])
     n_texts = int(sys.argv[3]) if len(sys.argv) > 3 else 5
     chars = int(sys.argv[4]) if len(sys.argv) > 4 else 160
-    torch.set_num_threads(os.cpu_count())
+    torch.set_num_threads(len(os.sched_getaffinity(0)))  # respects taskset
     out = Path(cfg.out_dir) / f"{u.name}{sys.argv[5] if len(sys.argv) > 5 else ''}"
     ck = torch.load(out / "translator.pt", map_location="cpu", weights_only=False)  # saved from the GPU
     t0 = time.time()
