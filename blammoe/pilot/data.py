@@ -89,7 +89,8 @@ def run(pair, a: PilotBatch, b: PilotBatch, **kw):
 
 def lm_loss(logits: torch.Tensor, batch: PilotBatch) -> torch.Tensor:
     """Mean next-token CE over every real target."""
-    return F.cross_entropy(logits.flatten(0, 1).float(), batch.targets.flatten(), ignore_index=-100)
+    lg = logits if logits.dtype == torch.float64 else logits.float()
+    return F.cross_entropy(lg.flatten(0, 1), batch.targets.flatten(), ignore_index=-100)
 
 
 def doc_bits(logits: torch.Tensor, batch: PilotBatch, skip_chars: int = 64) -> list[list[float]]:

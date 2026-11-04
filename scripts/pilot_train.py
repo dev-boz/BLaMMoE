@@ -7,7 +7,7 @@ Loads both 4-bit models on one device (two copies for a same-model control), bui
 ``HFFusedPair`` with links at the unit's depths, trains the links, saves them to
 <out_dir>/<unit>/translator.pt, then evaluates every eval domain (fused / solo / wrong partner /
 each link dropped, attraction) into <out_dir>/<unit>/eval.json. ``--steps`` / ``--eval-n``
-override the config, for smoke runs. Prints PILOT-DONE at the end.
+override the config and ``--suffix`` changes the output dir (<unit><suffix>), for smoke runs. Prints PILOT-DONE at the end.
 
 Every trained translator must also pass the float64 leak audit (scripts/pilot_audit.py) before
 its numbers count (CLAUDE.md rule 7).
@@ -41,12 +41,13 @@ def main() -> int:
     ap.add_argument("--steps", type=int)
     ap.add_argument("--eval-n", type=int)
     ap.add_argument("--no-eval", action="store_true")
+    ap.add_argument("--suffix", default="", help="output dir <out_dir>/<unit><suffix>, e.g. _smoke")
     args = ap.parse_args()
     cfg = PilotConfig.from_yaml(args.config)
     u = cfg.unit(args.unit)
     steps = cfg.steps if args.steps is None else args.steps
     eval_n = cfg.eval_n if args.eval_n is None else args.eval_n
-    out = Path(cfg.out_dir) / u.name
+    out = Path(cfg.out_dir) / f"{u.name}{args.suffix}"
     out.mkdir(parents=True, exist_ok=True)
     log_f = open(out / "train.log", "a")
 
@@ -63,7 +64,7 @@ def main() -> int:
     A, B = HFStack(lm_a), HFStack(lm_b)
     links = links_at_depths(A, B, u.depths)
     torch.manual_seed(u.seed)
-    pair = HFFusedPair(A, B, links, d_bus=cfg.d_bus, n_heads=cfg.n_heads).to(dev)
+    pair = HFFusedPair(A, B, links, d_bus=cfg.d_bus, n_heads=cfg.n_heads, checkpoint_blocks=cfg.checkpoint_blocks).to(dev)
     pair.start_gates(cfg.gate_start_a, cfg.gate_start_b)
     log(f"unit {u.name}: {u.a}+{u.b} links {links} (depths {u.depths}) seed {u.seed}; "
         f"translator {sum(p.numel() for p in pair.parameters()) / 1e6:.1f}M params; loaded in {time.time() - t0:.0f}s")
@@ -77,7 +78,7 @@ def main() -> int:
         va, vb = va[:cfg.train_windows], vb[:cfg.train_windows]
     history = train(pair, va, vb, pad_a, pad_b, steps=steps, batch_size=cfg.batch_size, lr=cfg.lr,
                     warmup=min(cfg.warmup, max(1, steps // 10)), seed=u.seed, link_drop=cfg.link_drop,
-                    grad_clip=cfg.grad_clip, log=log, log_every=cfg.log_every)
+                    grad_clip=cfg.grad_clip, log=log, log_every=cfg.log_every, ce_chunk=cfg.ce_chunk)
     torch.save({"state_dict": pair.state_dict(), "links": links, "unit": vars(u), "steps": steps}, out / "translator.pt")
     (out / "history.json").write_text(json.dumps(history))
     log(f"trained {steps} steps in {time.time() - t0:.0f}s")

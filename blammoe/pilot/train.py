@@ -14,7 +14,7 @@ from collections.abc import Callable
 
 import torch
 
-from blammoe.pilot.data import TokView, lm_loss, make_batch, run
+from blammoe.pilot.data import TokView, make_batch, run
 from blammoe.toy.moe import lr_at
 
 
@@ -30,9 +30,11 @@ def gates(pair) -> list[list[float]]:
 def train(
     pair, views_a: list[TokView], views_b: list[TokView], pad_a: int, pad_b: int, *, steps: int, batch_size: int,
     lr: float, warmup: int = 100, seed: int = 0, link_drop: float = 0.0, grad_clip: float = 1.0,
-    log: Callable[[str], None] = print, log_every: int = 25,
+    log: Callable[[str], None] = print, log_every: int = 25, ce_chunk: int = 1024,
 ) -> list[dict]:
-    """``views_a[i]`` and ``views_b[i]`` must be the same window. Returns the logged records."""
+    """``views_a[i]`` and ``views_b[i]`` must be the same window. Returns the logged records.
+    The loss is computed from final hidden states in chunks of ``ce_chunk`` tokens
+    (``HFStack.ce``), so full-vocab logits for the whole batch never exist at once."""
     if len(views_a) != len(views_b):
         raise ValueError("views_a and views_b must hold the same windows")
     for va, vb in zip(views_a, views_b):
@@ -52,10 +54,10 @@ def train(
         ba = make_batch([views_a[i] for i in idx], pad_a, dev)
         bb = make_batch([views_b[i] for i in idx], pad_b, dev)
         dropped = frozenset(n for n in range(n_links) if drop_rng.random() < link_drop) if link_drop else frozenset()
-        la, lb = run(pair, ba, bb, disabled=dropped)
-        loss_a, loss_b = lm_loss(la, ba), lm_loss(lb, bb)
+        ha, hb = run(pair, ba, bb, disabled=dropped, hidden=True)
+        loss_a, loss_b = pair.A.ce(ha, ba.targets, ce_chunk), pair.B.ce(hb, bb.targets, ce_chunk)
         loss = loss_a + loss_b
-        del la, lb
+        del ha, hb
         opt.zero_grad(set_to_none=True)
         if loss.requires_grad:  # every link dropped: nothing to train this step
             loss.backward()

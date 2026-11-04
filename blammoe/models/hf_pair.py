@@ -22,7 +22,9 @@ import math
 import sys
 
 import torch
+import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from blammoe.models.kernels import route_mamba_kernels
 from blammoe.models.moe_record import RecordingMoE, install_recording
@@ -89,6 +91,19 @@ class HFStack:
         logits = self.lm.lm_head(norm(h))
         return logits if logits.dtype == torch.float64 else logits.float()
 
+    def ce(self, h: torch.Tensor, targets: torch.Tensor, chunk: int = 1024) -> torch.Tensor:
+        """Mean next-token CE of final hidden states ``h`` [B, T, d] against ``targets`` [B, T]
+        (-100 = ignore), same value as CE on ``head(h)``, but the head runs on ``chunk`` tokens at
+        a time under activation checkpointing, so the [B, T, vocab] logits never exist at once."""
+        keep = targets.flatten() != -100
+        hv, tv = h.flatten(0, 1)[keep], targets.flatten()[keep]
+        total = h.new_zeros((), dtype=torch.float64 if h.dtype == torch.float64 else torch.float32)
+        for k in range(0, hv.shape[0], chunk):
+            part = lambda x, y: F.cross_entropy(self.head(x), y, reduction="sum")  # noqa: E731
+            hc, tc = hv[k:k + chunk], tv[k:k + chunk]
+            total = total + (checkpoint(part, hc, tc, use_reentrant=False) if hc.requires_grad else part(hc, tc))
+        return total / max(1, hv.shape[0])
+
 
 def links_at_depths(A: HFStack, B: HFStack, depths: list[float]) -> list[tuple[int, int]]:
     """For each relative depth, the MoE block nearest to it in A and in B (ties: the earlier
@@ -109,7 +124,7 @@ class HFFusedPair(nn.Module):
     """Two frozen HF MoEs exchanging routed expert outputs at ``links`` [(layer_a, layer_b), ...]."""
 
     def __init__(self, A: HFStack, B: HFStack, links: list[tuple[int, int]], d_bus: int = 256,
-                 n_heads: int = 8, rel_pos: bool = True, safe_mask: bool = True):
+                 n_heads: int = 8, rel_pos: bool = True, safe_mask: bool = True, checkpoint_blocks: bool = False):
         super().__init__()
         for side, stack, layers in (("A", A, [a for a, _ in links]), ("B", B, [b for _, b in links])):
             bad = [l for l in layers if l not in stack.moe]
@@ -119,11 +134,19 @@ class HFFusedPair(nn.Module):
                 raise ValueError(f"model {side} links must be strictly increasing: {layers}")
         self.A, self.B = A, B  # plain attributes: the frozen models stay out of state_dict()
         self.link_layers = [tuple(l) for l in links]
-        self.rel_pos, self.safe_mask = rel_pos, safe_mask
+        self.rel_pos, self.safe_mask, self.checkpoint_blocks = rel_pos, safe_mask, checkpoint_blocks
         self.links = nn.ModuleList(
             Link(A.d_model, B.d_model, d_bus, n_heads, A.n_experts, B.n_experts, REL_BUCKETS if rel_pos else 0)
             for _ in links
         )
+
+    def _block(self, stack: HFStack, i: int, h: torch.Tensor, ctx: dict, link_layers: set[int]) -> torch.Tensor:
+        """One block; with ``checkpoint_blocks``, blocks that need grads recompute their
+        activations in backward instead of keeping them (link blocks are exempt: they record
+        expert slots as a side effect, which a recompute would not repeat)."""
+        if self.checkpoint_blocks and torch.is_grad_enabled() and h.requires_grad and i not in link_layers:
+            return checkpoint(stack.block, i, h, ctx, use_reentrant=False)
+        return stack.block(i, h, ctx)
 
     def bridge_parameters(self):
         return self.links.parameters()
@@ -139,12 +162,13 @@ class HFFusedPair(nn.Module):
         self, ids_a: torch.Tensor, ids_b: torch.Tensor, ends_a: torch.Tensor, ends_b: torch.Tensor,
         *, disabled: frozenset[int] = frozenset(), partner_roll: int = 0, attn: dict | None = None,
         write_ends_a: torch.Tensor | None = None, write_ends_b: torch.Tensor | None = None,
-        ablate: tuple[BusAblation, BusAblation] = (NO_ABLATION, NO_ABLATION),
+        ablate: tuple[BusAblation, BusAblation] = (NO_ABLATION, NO_ABLATION), hidden: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Same contract as the toy ``FusedPair.forward``. ``ends_*`` [B, T]: chars each position
         has read; ``write_ends_*``: when each position may be read by the partner (pass
         closed-token ends: required when ``safe_mask``). ``disabled``: link numbers switched off.
-        ``partner_roll``: each model hears another document's partner (wrong-partner control)."""
+        ``partner_roll``: each model hears another document's partner (wrong-partner control).
+        ``hidden``: return each model's final hidden states instead of logits (for ``HFStack.ce``)."""
         if self.safe_mask and (write_ends_a is None or write_ends_b is None):
             raise ValueError("safe_mask pair needs closed-token writer ends (write_ends_a / write_ends_b)")
         A, B = self.A, self.B
@@ -158,15 +182,16 @@ class HFFusedPair(nn.Module):
         if self.rel_pos:
             rel_a, rel_b = char_distance_buckets(ends_a, wb), char_distance_buckets(ends_b, wa)
         next_a = next_b = 0
+        links_a, links_b = {a for a, _ in self.link_layers}, {b for _, b in self.link_layers}
         for n, ((la, lb), link) in enumerate(zip(self.link_layers, self.links)):
             active = n not in disabled
             ma, mb = A.moe[la], B.moe[lb]
             ma.record = mb.record = active
             try:
                 for i in range(next_a, la + 1):
-                    ha = A.block(i, ha, ctx_a)
+                    ha = self._block(A, i, ha, ctx_a, links_a)
                 for i in range(next_b, lb + 1):
-                    hb = B.block(i, hb, ctx_b)
+                    hb = self._block(B, i, hb, ctx_b, links_b)
             finally:
                 ma.record = mb.record = False
             next_a, next_b = la + 1, lb + 1
@@ -191,7 +216,7 @@ class HFFusedPair(nn.Module):
                            "a_expert_out": raw[0], "b_expert_out": raw[1]}
             ha, hb = out_a.to(ha.dtype), out_b.to(hb.dtype)
         for i in range(next_a, A.n_blocks):
-            ha = A.block(i, ha, ctx_a)
+            ha = self._block(A, i, ha, ctx_a, links_a)
         for i in range(next_b, B.n_blocks):
-            hb = B.block(i, hb, ctx_b)
-        return A.head(ha), B.head(hb)
+            hb = self._block(B, i, hb, ctx_b, links_b)
+        return (ha, hb) if hidden else (A.head(ha), B.head(hb))

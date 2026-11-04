@@ -180,3 +180,30 @@ def test_audit_passes_safe_pair_and_catches_unsafe_writer_ends(toks, real_pair):
     assert ok["a"]["n_positions"] > 0 and ok["b"]["n_positions"] > 0
     bad = audit.causality_gate(pair, TEXTS, ta, tb, pa, pb, tol=1e-10, batch=16, safe=False)
     assert not bad["ok"] and bad["a"]["n_bad"] + bad["b"]["n_bad"] > 0, bad
+
+
+# --------------------------------------------------------------------------- memory paths
+def _loss_and_grads(pair, va, vb, chunk=None):
+    ba, bb = data.make_batch(va, 0), data.make_batch(vb, 0)
+    pair.zero_grad(set_to_none=True)
+    if chunk is None:
+        la, lb = data.run(pair, ba, bb)
+        loss = data.lm_loss(la, ba) + data.lm_loss(lb, bb)
+    else:
+        ha, hb = data.run(pair, ba, bb, hidden=True)
+        loss = pair.A.ce(ha, ba.targets, chunk) + pair.B.ce(hb, bb.targets, chunk)
+    loss.backward()
+    return loss.detach(), [p.grad.clone() for p in pair.parameters() if p.grad is not None]
+
+
+def test_chunked_ce_and_block_checkpointing_match_the_plain_path():
+    va = char_views(["abc defgh abc", "hgf edc ba ab cc"])
+    _, _, plain = tiny_pair(gate=0.4, links=((0, 1),))  # A block 1 and B blocks 2-3 run after the link
+    ref_loss, ref_grads = _loss_and_grads(plain, va, va)
+    for chunk, ckpt in ((5, False), (3, True), (1024, True)):
+        _, _, pair = tiny_pair(gate=0.4, links=((0, 1),))
+        pair.checkpoint_blocks = ckpt
+        loss, grads = _loss_and_grads(pair, va, va, chunk)
+        assert torch.allclose(loss, ref_loss, rtol=0, atol=1e-12)
+        assert len(grads) == len(ref_grads) > 0
+        assert all(torch.allclose(g, r, rtol=0, atol=1e-12) for g, r in zip(grads, ref_grads))

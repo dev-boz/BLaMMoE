@@ -87,6 +87,23 @@ fits one CMP at 4-bit (20.6 + 24.0 GB peak alone). The 4-bit expert path is 2x s
 fixing before training. The Mamba kernels run on the CMP. Next: speed up 4-bit, then P5 (data, train loop, eval), then
 GPU job 2 (ask first).
 
+**2026-11-04 evening, P5 + P6a built (CPU):** `blammoe/pilot/` (data, train, evaluate, audit, config),
+`configs/pilot_qn.yaml`, scripts `pilot_traindata / pilot_filter_added / pilot_tokenize / pilot_train / pilot_audit`.
+- **Correction:** b778a2f's "measured closed ends" leaked. It called a token final at the first prefix
+  after which it never changed, which uses the future ("th" readable at char 2 means the next char isn't
+  "e"). The new HF-pair prefix-honest audit caught it on the first run. Now (e9d2d73) a token is final once
+  its pre-token can't change under any probe character, which reads only the text so far. Cost: zh
+  waits for the whole clause (a run of Chinese chars is one pre-token). On the zh eval for Qwen, mean
+  delay is 6 chars, max 74, and only 6% of tokens are final the moment they're read. The old "7% of tokens,
+  0.2 chars" figure is withdrawn.
+- 4-bit experts: chunked unpack, and backward keeps only the packed view (bc73d03). Training uses block
+  checkpointing after the first link plus a chunked head+CE, so full-vocab logits never exist.
+- Data: 24k train windows of 1024 chars (fineweb-edu 30%, codeparrot minus transformers/BLaMMoE 20%,
+  finemath 20%, wiki de 15%, zh 15%; eval rows skipped) at /media/boz/Data/blammoe/pilot_data/train,
+  tokenized for q and n with causal closed ends.
+- Next: GPU job 2 (ask first): qq_mid plumbing, then a short qn_mid smoke run for speed and memory.
+  Then the float64 CPU audit on the smoke translator (`scripts/pilot_audit.py`).
+
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
   it). Pick an off-the-shelf small MoE pair that fits the CMPs, verify the registry against the real

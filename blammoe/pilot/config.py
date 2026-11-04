@@ -49,6 +49,8 @@ class PilotConfig:
     gate_start_a: float = 0.3
     gate_start_b: float = 0.3
     log_every: int = 25
+    checkpoint_blocks: bool = True  # recompute block activations in backward (memory)
+    ce_chunk: int = 1024  # tokens per chunk of the head + CE in training
     units: list = field(default_factory=list)
 
     @classmethod

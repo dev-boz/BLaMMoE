@@ -1,7 +1,7 @@
 """Float64 prefix-honest leak audit of a trained pilot translator on the real weights (P6b; CLAUDE.md rule 7).
 
     CUDA_VISIBLE_DEVICES="" HF_HOME=/media/boz/Data/blammoe/hf_cache PYTHONPATH=. .venv/bin/python \
-      scripts/pilot_audit.py configs/pilot_qn.yaml <unit> [n_texts] [chars]
+      scripts/pilot_audit.py configs/pilot_qn.yaml <unit> [n_texts] [chars] [suffix]
 
 CPU only. Both 4-bit models are loaded on the CPU and converted to float64 (dense weights; experts
 are unpacked to float64 per call from the same 4-bit packs the GPU run used, and the Mamba ops use
@@ -39,7 +39,7 @@ def main() -> int:
     n_texts = int(sys.argv[3]) if len(sys.argv) > 3 else 5
     chars = int(sys.argv[4]) if len(sys.argv) > 4 else 160
     torch.set_num_threads(os.cpu_count())
-    out = Path(cfg.out_dir) / u.name
+    out = Path(cfg.out_dir) / f"{u.name}{sys.argv[5] if len(sys.argv) > 5 else ''}"
     ck = torch.load(out / "translator.pt", weights_only=False)
     t0 = time.time()
     lm_a, lm_b = load_quantized(cfg.models[u.a], "cpu").double(), load_quantized(cfg.models[u.b], "cpu").double()
