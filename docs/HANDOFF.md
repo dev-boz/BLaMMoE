@@ -145,6 +145,12 @@ Attention, Mamba, readers and CE together were ~0.75 s. Fixes, each checked on t
   ~70 min and 2000 steps ~4.7 h. Peak allocated 57.3 GB. Left on the table: length-bucketed batches
   (pads still cost attention/Mamba/readers and set the memory peak) and CPU launch overhead.
 
+**2026-11-05, CPU audit of the qn_mid smoke translator: PASS.** Float64 (with float64_mode), 5 windows x 160
+chars, one per eval domain, run on the new grouped expert path with pad skip. Max full-text vs prefix-honest
+log-prob gap 3.2e-13 (q side, 307 positions) and 1.9e-13 (n side, 328 positions), 0 bad at tol 1e-4.
+Took 4.9 h on 10 threads, ~67 GB RAM. Every screening translator needs its own audit, so budget ~5 h of
+CPU each (they can run alongside the next GPU job).
+
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
   it). Pick an off-the-shelf small MoE pair that fits the CMPs, verify the registry against the real
