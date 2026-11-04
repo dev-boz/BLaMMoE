@@ -1,12 +1,15 @@
 """Pilot P2: on tiny random Qwen3-MoE and Nemotron-H models (float64, CPU), the recording
 wrapper leaves the logits bit-for-bit unchanged, its recorded slots are each routed expert's
 own output (re-weighted they rebuild the routed sum; each equals that expert run on that
-token alone), and the 4-bit path equals the HF model running on the unpacked weights."""
+token alone), and the 4-bit path equals the HF model running on the unpacked weights, in the
+forward and in the input gradient, at any unpack chunk size, without autograd keeping any
+unpacked weight for backward."""
 import copy
 
 import pytest
 import torch
 
+from blammoe.models import moe_record
 from blammoe.models.moe_record import RecordingMoE, install_recording
 from blammoe.models.quant import pack4, unpack4
 from tiny_hf import MAKERS, build
@@ -73,6 +76,72 @@ def test_quantized_path_equals_hf_on_unpacked_weights(kind):
     with torch.no_grad():
         out = m(IDS).logits
     assert torch.equal(out, ref)
+
+
+def _unpacked_reference(m, group):
+    ref_model = copy.deepcopy(m)
+    with torch.no_grad():
+        for mod in ref_model.modules():
+            if type(mod).__name__ in ("Qwen3MoeExperts", "NemotronHExperts"):
+                for n in ("gate_up_proj", "up_proj", "down_proj"):
+                    if hasattr(mod, n):
+                        p = getattr(mod, n)
+                        p.copy_(unpack4(pack4(p.data, group), torch.float64))
+    return ref_model
+
+
+def _moe_block(model):
+    return next(mod for mod in model.modules() if type(mod).__name__ in ("Qwen3MoeSparseMoeBlock", "NemotronHMoE"))
+
+
+@pytest.mark.parametrize("chunk_bytes", [1, 1 << 30])  # one expert per unpack / all hit experts in one
+@pytest.mark.parametrize("kind", sorted(MAKERS))
+def test_quantized_block_forward_and_input_grad_equal_hf(kind, chunk_bytes, monkeypatch):
+    monkeypatch.setattr(moe_record, "UNPACK_CHUNK_BYTES", chunk_bytes)
+    m = build(kind)
+    ref_block = _moe_block(_unpacked_reference(m, 16))
+    block = RecordingMoE(_moe_block(m))
+    block.quantize(16)
+    block.record = True
+    x = torch.randn(2, 11, 32, dtype=torch.float64, generator=torch.Generator().manual_seed(2))
+    xr, xq = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
+    g = torch.randn(2, 11, 32, dtype=torch.float64, generator=torch.Generator().manual_seed(3))
+    yr, yq = ref_block(xr), block(xq)
+    assert torch.equal(yq, yr)
+    (yr * g).sum().backward()
+    (yq * g).sum().backward()
+    tol = 0 if kind == "qwen3_moe" else 1e-12  # nemotron sums experts in float32 on both sides
+    assert torch.allclose(xq.grad, xr.grad, atol=tol, rtol=0)
+
+
+def _fresh_float_saves(fn, params):
+    """Float tensors autograd saves that need no grad and aren't stored parameters: that is
+    what an unpacked expert weight held for backward looks like."""
+    owned = {p.untyped_storage().data_ptr() for p in params}
+    found = []
+
+    def pack(t):
+        if t.is_floating_point() and not t.requires_grad and t.untyped_storage().data_ptr() not in owned:
+            found.append(tuple(t.shape))
+        return t
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+        fn()
+    return found
+
+
+@pytest.mark.parametrize("kind", sorted(MAKERS))
+def test_backward_keeps_only_packed_weights(kind):
+    m = build(kind)
+    block = RecordingMoE(_moe_block(m))
+    block.quantize(16)
+    x = torch.randn(2, 11, 32, dtype=torch.float64, requires_grad=True)
+    params = list(m.parameters()) + [t for p in block.packed.values() for t in (p.codes, p.scale, p.minv)]
+    assert _fresh_float_saves(lambda: block(x), params) == []
+    # positive control: a plain linear on an unpacked weight is caught
+    w = unpack4(block.packed["down_proj"][0], torch.float64)
+    caught = _fresh_float_saves(lambda: torch.nn.functional.linear(x[0, :, :w.shape[1]], w), params)
+    assert any(sorted(c) == sorted(w.shape) for c in caught)  # linear saves it transposed
 
 
 def test_rejects_unsupported_block():
