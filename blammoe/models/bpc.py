@@ -29,7 +29,8 @@ def doc_bits(logits: torch.Tensor, ids: torch.Tensor, offsets: list[tuple[int, i
              skip_chars: int = 64) -> tuple[float, int]:
     """logits [T, V] from a forward on ``ids`` [T] -> (total bits, chars) over the scored span."""
     ts, start = scored_positions(offsets, skip_chars)
-    lp = torch.log_softmax(logits.double(), dim=-1)
-    t = torch.tensor(ts, device=lp.device)
-    nats = -lp[t - 1, ids.to(lp.device)[t]].sum().item()
+    t = torch.tensor(ts)
+    rows = logits[(t - 1).to(logits.device)].cpu().double()  # scored rows only, float64 on CPU (GPU memory is tight)
+    lp = torch.log_softmax(rows, dim=-1)
+    nats = -lp[torch.arange(len(ts)), ids.cpu()[t]].sum().item()
     return nats / math.log(2), text_len - start
