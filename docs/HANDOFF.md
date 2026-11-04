@@ -128,6 +128,23 @@ each. Results in `results/pilot_qn/{qq_mid,qn_mid}_smoke/` (Data drive).
   checked against the old one (outputs and gradients). After that, screening runs of 300-500 steps
   (qn_mid, qq_mid, nn_mid) with a 16-32 window eval before any 2000-step runs.
 
+**2026-11-05, GPU job 3 (profile) and the speed fix (0abe53b):** the profile put ~95% of a 23 s step in
+the 4-bit expert loop: ~570k kernel launches and ~15k host syncs a step, GPU busy a third of the time.
+Attention, Mamba, readers and CE together were ~0.75 s. Fixes, each checked on the GPU:
+- Grouped experts: sort token-slots by expert once, padded batched matmuls per chunk of experts,
+  checkpointed chunks. Equal to the old loop to 1e-12 in float64 (outputs, slots, grads); the loop stays
+  as the reference. 23 -> ~16 s.
+- Cheaper backward (permutation gathers with an index_copy backward instead of sort/atomic scatters),
+  and pads skip the routed experts (random batches are ~2.15x padding, zh windows are 3-4x longer in
+  tokens). ~16 -> ~12 s.
+- Fused Triton unpack, bit-identical to the torch ops on the real packs. Unpack was ~4 s a step. ~12 -> ~8.5 s.
+- bf16 check (CPU, 3 eval windows, each model alone): loop and grouped give the same loss to 6 places, both
+  ~0.004-0.006 nats/token off float64. On the GPU they differ by about as much as either differs from
+  float64 (different GEMM kernels), so that gap is bf16 noise, not a bug.
+- Now ~8.5 s a step (with the CPU busy with the audit; the GPU is busy ~60% of the time), so 500 steps is
+  ~70 min and 2000 steps ~4.7 h. Peak allocated 57.3 GB. Left on the table: length-bucketed batches
+  (pads still cost attention/Mamba/readers and set the memory peak) and CPU launch overhead.
+
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
   it). Pick an off-the-shelf small MoE pair that fits the CMPs, verify the registry against the real
