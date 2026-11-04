@@ -80,6 +80,13 @@ Qwen3-30B-A3B-Base + Nemotron-3-Nano-30B-A3B-Base, true 4-bit experts, both on o
 build order in `docs/pilot-plan.md` (P1-P6, CPU first). Qwen3-Instruct + Qwen3-Coder was considered and dropped:
 same base model, so transfer would prove little.
 
+**2026-11-04 GPU job 1 done** ([pilot-solo-results.md](pilot-solo-results.md)): our 4-bit costs 0.3-1.8% bits/char
+(Qwen maths 5.8%). Qwen is much stronger on zh (+0.51 bits/char) and maths (+0.13), Nemotron a little stronger on de
+and prose (~0.02), and code is a tie. Eval domains: zh, maths, de, prose_2026 (+ code_repo as a "no gain" check). The pair
+fits one CMP at 4-bit (20.6 + 24.0 GB peak alone). The 4-bit expert path is 2x slower than bf16 (Python unpack) and needs
+fixing before training. The Mamba kernels run on the CMP. Next: speed up 4-bit, then P5 (data, train loop, eval), then
+GPU job 2 (ask first).
+
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
   it). Pick an off-the-shelf small MoE pair that fits the CMPs, verify the registry against the real
