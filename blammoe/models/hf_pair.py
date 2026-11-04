@@ -1,0 +1,179 @@
+"""Lockstep fused pair for real HF MoE checkpoints (pilot P3; spec 1.1, WP6).
+
+The toy ``FusedPair`` (``blammoe/toy/fused.py``) moved onto off-the-shelf models with
+different depths. ``HFStack`` steps one frozen HF causal LM a block at a time, reproducing its
+own forward exactly (qwen3_moe; nemotron_h, whose blocks are Mamba / attention / MoE).
+``HFFusedPair`` runs two stacks side by side and, at each link ``(layer in A, layer in B)``
+- both MoE blocks - lets each model's residual stream cross-attend over the other's routed
+expert outputs, through the toy ``Link`` (Tx -> expert-tagged bus -> tanh-gated Rx), with the
+same read masks, char-distance buckets, ``BusAblation`` controls and gate start.
+
+Depths differ (48 MoE layers in Qwen3-30B-A3B, 23 MoE blocks among Nemotron-3 Nano's 52), so
+links pair layers by hand (e.g. by relative depth, ``moe_depths``). Each model runs up to its
+side of the next link, the two exchange, and both carry on. Links are numbered by their place
+in the list, as the toy's links 0-3 were.
+
+The frozen models are not registered as submodules: ``state_dict()`` holds only the
+translator. Gates at 0 = each model exactly as it runs alone.
+"""
+from __future__ import annotations
+
+import math
+import sys
+
+import torch
+from torch import nn
+
+from blammoe.models.moe_record import RecordingMoE, install_recording
+from blammoe.toy.fused import NO_ABLATION, REL_BUCKETS, BusAblation, Link, char_distance_buckets, read_mask
+
+SUPPORTED = ("qwen3_moe", "nemotron_h")
+
+
+class HFStack:
+    """One frozen HF causal LM, stepped block by block."""
+
+    def __init__(self, lm: nn.Module):
+        self.lm, self.kind = lm, lm.config.model_type
+        if self.kind not in SUPPORTED:
+            raise ValueError(f"unsupported model type {self.kind}; known: {SUPPORTED}")
+        self.base = lm.model
+        found = [m for m in lm.modules() if isinstance(m, RecordingMoE)]
+        self.moe: dict[int, RecordingMoE] = (
+            install_recording(lm) if not found else
+            {int(n.split(".")[n.split(".").index("layers") + 1]): m
+             for n, m in lm.named_modules() if isinstance(m, RecordingMoE)}
+        )
+        for p in lm.parameters():
+            p.requires_grad_(False)
+        self._mod = sys.modules[type(self.base).__module__]  # the model's own mask builders
+        any_moe = next(iter(self.moe.values()))
+        self.d_model, self.n_experts, self.top_k = lm.config.hidden_size, any_moe.num_experts, any_moe.top_k
+        self.n_blocks = len(self.base.layers)
+
+    def moe_depths(self) -> dict[int, float]:
+        """{MoE block index: relative depth (i + 1) / n_blocks}, for choosing links."""
+        return {i: (i + 1) / self.n_blocks for i in sorted(self.moe)}
+
+    def start(self, ids: torch.Tensor) -> tuple[torch.Tensor, dict]:
+        pos = torch.arange(ids.shape[1], device=ids.device).unsqueeze(0)
+        cfg = self.lm.config
+        if self.kind == "qwen3_moe":
+            h = self.base.embed_tokens(ids)
+            if cfg.sliding_window is not None:
+                raise ValueError("sliding-window Qwen3-MoE configs are not supported")
+            mask = self._mod.create_causal_mask(config=cfg, inputs_embeds=h, attention_mask=None,
+                                                past_key_values=None, position_ids=pos)
+            return h, {"mask": mask, "pos": pos, "pe": self.base.rotary_emb(h, position_ids=pos)}
+        h = self.base.embeddings(ids)
+        kw = {"config": cfg, "inputs_embeds": h, "attention_mask": None, "past_key_values": None, "position_ids": pos}
+        masks = {"full_attention": self._mod.create_causal_mask(**kw),
+                 "linear_attention": self._mod.create_recurrent_attention_mask(**kw)}
+        return h, {"masks": masks, "pos": pos}
+
+    def block(self, i: int, h: torch.Tensor, ctx: dict) -> torch.Tensor:
+        layer = self.base.layers[i]
+        if self.kind == "qwen3_moe":
+            return layer(h, attention_mask=ctx["mask"], position_ids=ctx["pos"], past_key_values=None,
+                         use_cache=False, position_embeddings=ctx["pe"])
+        return layer(h, attention_mask=ctx["masks"].get(layer.block_type), position_ids=ctx["pos"],
+                     past_key_values=None, use_cache=False)
+
+    def head(self, h: torch.Tensor) -> torch.Tensor:
+        """Logits in float32, as HF's Nemotron head returns them (bf16 logits lose too much for
+        the loss), but kept in float64 when the model runs in float64 (the leak audit)."""
+        norm = self.base.norm if self.kind == "qwen3_moe" else self.base.norm_f
+        logits = self.lm.lm_head(norm(h))
+        return logits if logits.dtype == torch.float64 else logits.float()
+
+
+class HFFusedPair(nn.Module):
+    """Two frozen HF MoEs exchanging routed expert outputs at ``links`` [(layer_a, layer_b), ...]."""
+
+    def __init__(self, A: HFStack, B: HFStack, links: list[tuple[int, int]], d_bus: int = 256,
+                 n_heads: int = 8, rel_pos: bool = True, safe_mask: bool = True):
+        super().__init__()
+        for side, stack, layers in (("A", A, [a for a, _ in links]), ("B", B, [b for _, b in links])):
+            bad = [l for l in layers if l not in stack.moe]
+            if bad:
+                raise ValueError(f"model {side} links {bad} are not MoE blocks; MoE blocks: {sorted(stack.moe)}")
+            if layers != sorted(set(layers)):
+                raise ValueError(f"model {side} links must be strictly increasing: {layers}")
+        self.A, self.B = A, B  # plain attributes: the frozen models stay out of state_dict()
+        self.link_layers = [tuple(l) for l in links]
+        self.rel_pos, self.safe_mask = rel_pos, safe_mask
+        self.links = nn.ModuleList(
+            Link(A.d_model, B.d_model, d_bus, n_heads, A.n_experts, B.n_experts, REL_BUCKETS if rel_pos else 0)
+            for _ in links
+        )
+
+    def bridge_parameters(self):
+        return self.links.parameters()
+
+    def start_gates(self, a: float = 0.0, b: float = 0.0) -> None:
+        """Start every reader part-open: tanh(gate) = ``a`` for A's readers, ``b`` for B's."""
+        with torch.no_grad():
+            for lk in self.links:
+                lk.rx_a.gate.fill_(math.atanh(a))
+                lk.rx_b.gate.fill_(math.atanh(b))
+
+    def forward(
+        self, ids_a: torch.Tensor, ids_b: torch.Tensor, ends_a: torch.Tensor, ends_b: torch.Tensor,
+        *, disabled: frozenset[int] = frozenset(), partner_roll: int = 0, attn: dict | None = None,
+        write_ends_a: torch.Tensor | None = None, write_ends_b: torch.Tensor | None = None,
+        ablate: tuple[BusAblation, BusAblation] = (NO_ABLATION, NO_ABLATION),
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Same contract as the toy ``FusedPair.forward``. ``ends_*`` [B, T]: chars each position
+        has read; ``write_ends_*``: when each position may be read by the partner (pass
+        closed-token ends: required when ``safe_mask``). ``disabled``: link numbers switched off.
+        ``partner_roll``: each model hears another document's partner (wrong-partner control)."""
+        if self.safe_mask and (write_ends_a is None or write_ends_b is None):
+            raise ValueError("safe_mask pair needs closed-token writer ends (write_ends_a / write_ends_b)")
+        A, B = self.A, self.B
+        ha, ctx_a = A.start(ids_a)
+        hb, ctx_b = B.start(ids_b)
+        wa = (ends_a if write_ends_a is None else write_ends_a).roll(partner_roll, 0)
+        wb = (ends_b if write_ends_b is None else write_ends_b).roll(partner_roll, 0)
+        wa, wb = wa.repeat_interleave(A.top_k, 1), wb.repeat_interleave(B.top_k, 1)
+        mask_a, mask_b = read_mask(ends_a, wb), read_mask(ends_b, wa)
+        rel_a = rel_b = None
+        if self.rel_pos:
+            rel_a, rel_b = char_distance_buckets(ends_a, wb), char_distance_buckets(ends_b, wa)
+        next_a = next_b = 0
+        for n, ((la, lb), link) in enumerate(zip(self.link_layers, self.links)):
+            active = n not in disabled
+            ma, mb = A.moe[la], B.moe[lb]
+            ma.record = mb.record = active
+            try:
+                for i in range(next_a, la + 1):
+                    ha = A.block(i, ha, ctx_a)
+                for i in range(next_b, lb + 1):
+                    hb = B.block(i, hb, ctx_b)
+            finally:
+                ma.record = mb.record = False
+            next_a, next_b = la + 1, lb + 1
+            if not active:
+                continue
+            sa, ia = ma.last_slots.roll(partner_roll, 0), ma.last_idx.roll(partner_roll, 0)
+            sb, ib = mb.last_slots.roll(partner_roll, 0), mb.last_idx.roll(partner_roll, 0)
+            ma.last_slots = ma.last_idx = mb.last_slots = mb.last_idx = None  # free the big tensors
+            raw = (sa, sb)
+            sa, lb_mask = ablate[0].apply(n, sa, ia, mask_b)  # what B may read of A
+            sb, la_mask = ablate[1].apply(n, sb, ib, mask_a)  # what A may read of B
+            dt = link.rx_a.gate.dtype
+            out_a, out_b = link(
+                ha.to(dt), hb.to(dt), sa.to(dt), sb.to(dt), la_mask, lb_mask, ia, ib,
+                want_weights=attn is not None, rel_a=rel_a, rel_b=rel_b,
+                tags_a=ablate[0].tags, tags_b=ablate[1].tags,
+            )
+            if attn is not None:
+                (out_a, w_ab), (out_b, w_ba) = out_a, out_b
+                attn[n] = {"a_reads_b": w_ab, "b_reads_a": w_ba, "a_expert_ids": ia, "b_expert_ids": ib,
+                           "a_reads_b_blocked": la_mask, "b_reads_a_blocked": lb_mask,
+                           "a_expert_out": raw[0], "b_expert_out": raw[1]}
+            ha, hb = out_a.to(ha.dtype), out_b.to(hb.dtype)
+        for i in range(next_a, A.n_blocks):
+            ha = A.block(i, ha, ctx_a)
+        for i in range(next_b, B.n_blocks):
+            hb = B.block(i, hb, ctx_b)
+        return A.head(ha), B.head(hb)
