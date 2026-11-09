@@ -1,8 +1,8 @@
 """Pilot run config (docs/pilot-plan.md, P5): one YAML in configs/ drives every unit.
 
 A unit is one translator: model ``a`` + model ``b`` (keys into ``models``), links at relative
-``depths`` (the MoE block nearest each depth in each model, ``links_at_depths``), and a
-translator ``seed`` (init and batch draw order). The same model key on both sides is a control
+``depths`` (the MoE block nearest each depth in each model, ``links_at_depths``), a
+translator ``seed`` (init and batch draw order), and optionally ``rel_ends`` / ``freeze_gates``. The same model key on both sides is a control
 (two separate copies of that model).
 
 Data layout: ``train_dir/train.jsonl`` and ``eval_dir/<domain>.jsonl`` hold the windows; each
@@ -25,6 +25,8 @@ class PilotUnit:
     b: str
     depths: list = field(default_factory=lambda: [0.25, 0.5, 0.75])
     seed: int = 0
+    rel_ends: str = "closed"  # char-distance feature to the writer's "closed" end or its own "token" end (HFFusedPair)
+    freeze_gates: bool = False  # keep reader gates at gate_start_* for the whole run
 
 
 @dataclass

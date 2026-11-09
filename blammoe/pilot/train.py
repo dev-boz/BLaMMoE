@@ -3,8 +3,10 @@
 The toy recipe (``blammoe/toy/fused_train.py``) on two frozen HF MoEs: both models predict the
 same windows, each with its own tokenizer, and the loss is the sum of their mean next-token CE.
 Only the links train (AdamW, linear warmup then cosine decay). ``link_drop`` switches each link
-off per step with that probability, from its own RNG, as in the toys. Batches are drawn from the
-window list with a seeded ``random.Random`` so a run is reproducible from (data, seed).
+off per step with that probability, from its own RNG, as in the toys. ``freeze_gates`` keeps every
+reader gate at its start value (they are left out of the optimizer), so a reader can only lower its
+effect through its other weights. Batches are drawn from the window list with a seeded
+``random.Random`` so a run is reproducible from (data, seed).
 """
 from __future__ import annotations
 
@@ -30,7 +32,7 @@ def gates(pair) -> list[list[float]]:
 def train(
     pair, views_a: list[TokView], views_b: list[TokView], pad_a: int, pad_b: int, *, steps: int, batch_size: int,
     lr: float, warmup: int = 100, seed: int = 0, link_drop: float = 0.0, grad_clip: float = 1.0,
-    log: Callable[[str], None] = print, log_every: int = 25, ce_chunk: int = 1024,
+    log: Callable[[str], None] = print, log_every: int = 25, ce_chunk: int = 1024, freeze_gates: bool = False,
 ) -> list[dict]:
     """``views_a[i]`` and ``views_b[i]`` must be the same window. Returns the logged records.
     The loss is computed from final hidden states in chunks of ``ce_chunk`` tokens
@@ -41,7 +43,10 @@ def train(
         if va.text_len != vb.text_len:
             raise ValueError("a window has different lengths for the two tokenizers")
     dev = device_of(pair)
-    params = list(pair.bridge_parameters())
+    for lk in pair.links:
+        for rx in (lk.rx_a, lk.rx_b):
+            rx.gate.requires_grad_(not freeze_gates)
+    params = [p for p in pair.bridge_parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
     rng, drop_rng = random.Random(seed), random.Random(seed + 1)
     n_links = len(pair.links)

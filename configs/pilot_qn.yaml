@@ -3,6 +3,8 @@
 #   qn_mid  = links at 25/50/75% depth (the toy "links 0-2" analogue)
 #   qn_all  = the same + 95% (the toy "all links" analogue)
 #   qq_mid / nn_mid = same-model controls (two copies of one model)
+#   qn_mid_fz = qn_mid with every reader gate frozen at 0.3 and the char-distance feature measured to
+#               each writer token's own end (rel_ends: token; the units above use closed ends) (2026-11-10)
 # Solo strengths (docs/pilot-solo-results.md): q >> n on zh and maths, n a little better on de and prose,
 # code a tie. So: n reading q should gain on zh/maths; q reading n a little on de/prose; code_repo = no gain.
 # Steps / batch are placeholders until GPU job 2 measures speed and memory.
@@ -30,3 +32,4 @@ units:
   - {name: nn_mid, a: n, b: n, depths: [0.25, 0.5, 0.75]}
   - {name: qn_mid_s1, a: q, b: n, depths: [0.25, 0.5, 0.75], seed: 1}
   - {name: qn_mid_s2, a: q, b: n, depths: [0.25, 0.5, 0.75], seed: 2}
+  - {name: qn_mid_fz, a: q, b: n, depths: [0.25, 0.5, 0.75], rel_ends: token, freeze_gates: true}

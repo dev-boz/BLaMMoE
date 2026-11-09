@@ -12,6 +12,12 @@ segment's log-prob under each model is the sum over that model's own tokens. Ove
   mix<w>           per segment, w * P_a + (1 - w) * P_b, w = 0.1 .. 0.9 (a valid predictor)
   bma              0.5 * P_a(window) + 0.5 * P_b(window): Bayesian averaging, ~ the better model
   oracle           per segment max(P_a, P_b): NOT a valid predictor, an upper limit only
+  legal_a<w>       a's mix only where the translator could legally show it b's prediction from the same
+  legal_b<w>       prefix (b's token ending at the cut has closed by then, and b spells the segment as one
+                   token), a alone elsewhere; likewise legal_b for b. EXPLORATORY, not a bound: the
+                   one-token test looks at the segment being scored (so it is not a normalised prefix-only
+                   predictor), the best w is picked on the same windows (optimistic), stale partner states
+                   are not counted, and the bus carries routed expert outputs, not finished predictions
 
 The fused pair is meant to put information into a model's own computation, so this mixture is a
 reference point, not a competitor (docs/HANDOFF.md). Writes <out_dir>/<unit>/headroom.json with
@@ -50,13 +56,27 @@ def token_logprobs(lm, ids: list[int], dev) -> torch.Tensor:
     return out
 
 
-def window_rows(la: torch.Tensor, lb: torch.Tensor, chars: int) -> dict:
-    """Segment log-probs (nats) of one window -> {method: [bits, chars]}."""
+def fresh(v, partner_ix: list[int], c0: int) -> bool:
+    """May a receiver at char ``c0`` read the partner's state there, and is the partner's segment one token?"""
+    t = partner_ix[0] - 1
+    while t > 0 and v.offsets[t][1] <= v.offsets[t][0]:
+        t -= 1
+    return len(partner_ix) == 1 and v.offsets[t][1] == c0 and v.closed[t] <= c0
+
+
+def window_rows(la: torch.Tensor, lb: torch.Tensor, chars: int, legal_a: torch.Tensor | None = None,
+                legal_b: torch.Tensor | None = None) -> dict:
+    """Segment log-probs (nats) of one window -> {method: [bits, chars]}. ``legal_a`` [n] bool: the
+    segments where a may use b's prediction (and likewise ``legal_b``)."""
     rows = {"solo_a": -la.sum(), "solo_b": -lb.sum(),
             "bma": -(torch.logaddexp(la.sum(), lb.sum()) - math.log(2)),
             "oracle": -torch.maximum(la, lb).sum()}
     for w in WS:
-        rows[f"mix{w}"] = -torch.logaddexp(la + math.log(w), lb + math.log(1 - w)).sum()
+        mix = torch.logaddexp(la + math.log(w), lb + math.log(1 - w))
+        rows[f"mix{w}"] = -mix.sum()
+        if legal_a is not None:
+            rows[f"legal_a{w}"] = -torch.where(legal_a, mix, la).sum()
+            rows[f"legal_b{w}"] = -torch.where(legal_b, mix, lb).sum()
     return {k: [float(v) / LN2, chars] for k, v in rows.items()}
 
 
@@ -76,6 +96,7 @@ def main() -> int:
         va_all, vb_all = load_views(views_path(jl, u.a)), load_views(views_path(jl, u.b))
         rows: dict[str, list] = {}
         covered = total = 0
+        fresh_chars = {"a": 0.0, "b": 0.0}
         for i in order:
             va, vb = va_all[i], vb_all[i]
             segs = shared_segments(va, vb, cfg.skip_chars)
@@ -84,7 +105,13 @@ def main() -> int:
             lb = torch.stack([lpb[ix].sum() for _, ix, _ in segs])
             chars = sum(c for _, _, c in segs)
             covered, total = covered + chars, total + va.text_len - cfg.skip_chars
-            for k, r in window_rows(la, lb, chars).items():
+            c0 = [va.offsets[ia[0]][0] for ia, _, _ in segs]
+            legal_a = torch.tensor([fresh(vb, ib, c) for (_, ib, _), c in zip(segs, c0)])
+            legal_b = torch.tensor([fresh(va, ia, c) for (ia, _, _), c in zip(segs, c0)])
+            seg_chars = torch.tensor([n for _, _, n in segs], dtype=torch.float64)
+            fresh_chars["a"] += float(seg_chars[legal_a].sum())
+            fresh_chars["b"] += float(seg_chars[legal_b].sum())
+            for k, r in window_rows(la, lb, chars, legal_a, legal_b).items():
                 rows.setdefault(k, []).append(r)
         src = [srcs[i] for i in order]
         bpc = {k: sum(b for b, _ in r) / sum(c for _, c in r) for k, r in rows.items()}
@@ -92,12 +119,19 @@ def main() -> int:
         docs = {k: by_source(r, src) for k, r in rows.items()}
         diffs = {f"{m}-{s}": paired_bootstrap_diff(docs[m], docs[s])
                  for m in ("mix0.5", f"mix{best}", "bma", "oracle") for s in ("solo_a", "solo_b")}
-        res["domains"][d] = {"bpc": bpc, "best_w": best, "diffs": diffs, "coverage": covered / max(1, total),
+        best_legal = {x: min(WS, key=lambda w: bpc[f"legal_{x}{w}"]) for x in "ab"}
+        for x in "ab":
+            diffs[f"legal-solo_{x}"] = paired_bootstrap_diff(docs[f"legal_{x}{best_legal[x]}"], docs[f"solo_{x}"])
+        res["domains"][d] = {"bpc": bpc, "best_w": best, "best_legal_w": best_legal,
+                             "fresh_share": {x: fresh_chars[x] / max(1, covered) for x in "ab"},
+                             "diffs": diffs, "coverage": covered / max(1, total),
                              "n_windows": len(order), "n_docs": len(set(src)), "rows": rows, "sources": src}
         f = lambda k: f"{diffs[k]['diff']:+.4f} [{diffs[k]['lo']:+.4f},{diffs[k]['hi']:+.4f}]"  # noqa: E731
         print(f"{d:11s} solo a {bpc['solo_a']:.4f} b {bpc['solo_b']:.4f} | mix0.5-a {f('mix0.5-solo_a')} "
               f"mix0.5-b {f('mix0.5-solo_b')} | best w={best} -a {f(f'mix{best}-solo_a')} -b {f(f'mix{best}-solo_b')} "
               f"| oracle-a {diffs['oracle-solo_a']['diff']:+.4f} -b {diffs['oracle-solo_b']['diff']:+.4f} "
+              f"| legal (fresh {fresh_chars['a'] / max(1, covered):.0%}/{fresh_chars['b'] / max(1, covered):.0%} of chars) "
+              f"-a {f('legal-solo_a')} -b {f('legal-solo_b')} "
               f"| cover {covered / max(1, total):.3f} ({len(order)} windows, {len(set(src))} docs) "
               f"{time.time() - t0:.0f}s", flush=True)
     if dev.type == "cuda":

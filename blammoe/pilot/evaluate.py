@@ -6,9 +6,15 @@ For every eval window, both models, under each condition:
   so batches must hold 2+ windows of one domain). Given ``sources``, every wrong partner must
   come from a different source document (order windows with ``data.source_order``);
 - ``drop<n>``: link n switched off at eval time (which links the translator leans on).
-Rows are per-window [bits, chars] (``blammoe.pilot.data.doc_bits``), so differences get paired
+Rows are per-window [bits, chars] (``blammoe.pilot.data.token_nats`` summed), so differences get paired
 bootstrap CIs (``summarize``); with ``sources`` the bootstrap resamples whole source documents,
 since windows of one document are correlated.
+
+State age (``state_ages``): when a model predicts a token, how many chars behind its prefix is the
+freshest partner state it may read (the partner token with the latest end among those whose closed
+end it has read)? Closure is per pre-token, so this is often several chars (a whole Chinese clause).
+``by_age`` splits every condition's bits into AGE_BUCKETS by the correct partner's age, so a partner
+effect confined to fresh states is not averaged away.
 
 Attraction (``scripts/toy_partner_shift.py``, docs/toy-char-gate*-results.md): at the char
 positions where both tokenizers have a clean boundary, each model's next-token distribution is
@@ -23,9 +29,13 @@ per window (mean over its shared positions), in nats.
 """
 from __future__ import annotations
 
+import bisect
+import math
+
 import torch
 
-from blammoe.pilot.data import TokView, doc_bits, make_batch, run
+from blammoe.pilot.data import TokView, make_batch, run, token_nats
+from blammoe.toy.fused import NEVER
 from blammoe.stats import paired_bootstrap_diff
 
 OTHER = "\0other"
@@ -88,6 +98,47 @@ def shared_segments(va: TokView, vb: TokView, skip_chars: int) -> list[tuple[lis
     return [(toks(va, ca[c0], ca[c1]), toks(vb, cb[c0], cb[c1]), c1 - c0) for c0, c1 in zip(cs, cs[1:])]
 
 
+AGE_BUCKETS = (("0", 0, 0), ("1-2", 1, 2), ("3-7", 3, 7), ("8+", 8, NEVER))
+
+
+def state_ages(reader: TokView, writer: TokView, ts: list[int]) -> list[int]:
+    """For each scored reader token t (predicted from input position t - 1): chars read by the reader
+    minus the end of the freshest writer token it may read (closed end <= chars read). Only the writer's
+    input positions count (its last token is a target the pair never runs). No readable writer token:
+    the reader's chars read (age from the start of the text; scoring skips ``skip_chars``, so rare)."""
+    pairs = sorted((c, e) for (s, e), c in zip(writer.offsets[:-1], writer.closed[:-1]) if e > s and c < NEVER)
+    closed, best, m = [c for c, _ in pairs], [], 0
+    for _, e in pairs:
+        m = max(m, e)
+        best.append(m)
+    out = []
+    for t in ts:
+        p = reader.offsets[t - 1][1]
+        k = bisect.bisect_right(closed, p)
+        out.append(p - best[k - 1] if k else p)
+    return out
+
+
+def token_chars(v: TokView, ts: list[int], start: int) -> list[int]:
+    """Chars each scored token adds beyond the ones before it (byte pieces of one char can overlap);
+    they sum to the scored span when the last token ends the text."""
+    out, prev = [], start
+    for t in ts:
+        e = v.offsets[t][1]
+        out.append(max(0, e - prev))
+        prev = max(prev, e)
+    return out
+
+
+def age_rows(nats: torch.Tensor, chars: list[int], ages: list[int]) -> dict[str, list[float]]:
+    """One window's {bucket: [bits, chars]}."""
+    out = {}
+    for name, lo, hi in AGE_BUCKETS:
+        sel = [i for i, a in enumerate(ages) if lo <= a <= hi]
+        out[name] = [float(nats[sel].sum()) / math.log(2) if sel else 0.0, sum(chars[i] for i in sel)]
+    return out
+
+
 def _char_probs(rows: torch.Tensor, fc: torch.Tensor, n_cols: int) -> torch.Tensor:
     """[P, V] logits -> [P, n_cols] next-character probabilities (float64 softmax, float32 out, CPU)."""
     p = rows.double().softmax(-1)
@@ -138,6 +189,7 @@ def evaluate_domain(pair, views_a: list[TokView], views_b: list[TokView], pad_a:
     conds = {"fused": {}, "solo": {"disabled": frozenset(range(len(pair.links)))}, "wrong": {"partner_roll": 1},
              **{f"drop{n}": {"disabled": frozenset({n})} for n in range(len(pair.links))}}
     bits = {c: {"a": [], "b": []} for c in conds}
+    by_age = {c: {"a": [], "b": []} for c in conds}  # per window {bucket: [bits, chars]}
     attraction = {s: {k: [] for k in (*ATT_KEYS, "n")} for s in ("a", "b")} if fcs is not None else None
     for k in range(0, len(views_a), batch_size):
         ia, ib = views_a[k:k + batch_size], views_b[k:k + batch_size]
@@ -146,10 +198,17 @@ def evaluate_domain(pair, views_a: list[TokView], views_b: list[TokView], pad_a:
         ba, bb = make_batch(ia, pad_a, dev), make_batch(ib, pad_b, dev)
         pos = [shared_boundaries(va, vb, skip_chars) for va, vb in zip(ia, ib)] if fcs is not None else None
         P = [{} for _ in ia]
+        strata = None
         for c, kw in conds.items():
             la, lb = run(pair, ba, bb, **kw)
-            bits[c]["a"] += doc_bits(la, ba, skip_chars)
-            bits[c]["b"] += doc_bits(lb, bb, skip_chars)
+            tn = {"a": token_nats(la, ba, skip_chars), "b": token_nats(lb, bb, skip_chars)}
+            if strata is None:  # chars and ages per scored token, from the correct partner
+                strata = {side: [(token_chars(r, ts, st), state_ages(r, w, ts)) for (ts, _, st), r, w in zip(tn[side], R, W)]
+                          for side, R, W in (("a", ia, ib), ("b", ib, ia))}
+            for side, views in (("a", ia), ("b", ib)):
+                for (ts, n, st), v, (ch, ag) in zip(tn[side], views, strata[side]):
+                    bits[c][side].append([float(n.sum()) / math.log(2), v.text_len - st])
+                    by_age[c][side].append(age_rows(n, ch, ag))
             if fcs is not None and c in ("fused", "solo", "wrong"):
                 for i, pi in enumerate(pos):
                     if pi:
@@ -164,7 +223,7 @@ def evaluate_domain(pair, views_a: list[TokView], views_b: list[TokView], pad_a:
                 for s in r:
                     for key, v in r[s].items():
                         attraction[s][key].append(v)
-    out = {"bits": bits}
+    out = {"bits": bits, "by_age": by_age}
     if sources is not None:
         out["sources"] = list(sources[:len(bits["solo"]["a"])])
     if attraction is not None:
@@ -199,6 +258,27 @@ def summarize(res: dict) -> dict:
         r = {"bpc": {c: bpc(bits[c][side]) for c in bits}}
         r["minus_solo"] = {c: paired_bootstrap_diff(by_source(bits[c][side], src), by_source(bits["solo"][side], src))
                            for c in bits if c != "solo"}
+        r["fused_minus_wrong"] = paired_bootstrap_diff(by_source(bits["fused"][side], src),
+                                                       by_source(bits["wrong"][side], src))
+        if "by_age" in res:
+            ages = res["by_age"]
+            col = lambda c, k: by_source([w[k] for w in ages[c][side]], src)  # noqa: E731
+            total = sum(w[k][1] for w in ages["solo"][side] for k, _, _ in AGE_BUCKETS) or 1
+            # contribution: a bucket's bits over the window's total chars, so the buckets add up to the
+            # whole-window difference (byte pieces that add no char still carry loss; per-bucket bpc can
+            # mislead there, and is None for a bucket with no chars)
+            whole = lambda c, k: by_source([[w[k][0], sum(w[j][1] for j, _, _ in AGE_BUCKETS)]  # noqa: E731
+                                            for w in ages[c][side]], src)
+            r["by_age"] = {}
+            for k, _, _ in AGE_BUCKETS:
+                chars = sum(w[k][1] for w in ages["solo"][side])
+                r["by_age"][k] = {
+                    "char_share": chars / total,
+                    "solo_bpc": bpc([w[k] for w in ages["solo"][side]]) if chars else None,
+                    "fused_minus_solo": paired_bootstrap_diff(col("fused", k), col("solo", k)) if chars else None,
+                    "fused_minus_wrong": paired_bootstrap_diff(col("fused", k), col("wrong", k)) if chars else None,
+                    "contrib_fused_minus_solo": paired_bootstrap_diff(whole("fused", k), whole("solo", k)),
+                    "contrib_fused_minus_wrong": paired_bootstrap_diff(whole("fused", k), whole("wrong", k))}
         if "attraction" in res:
             att = res["attraction"][side]
             n = att["n"]  # windows weighted by their shared positions

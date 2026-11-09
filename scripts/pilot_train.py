@@ -64,7 +64,8 @@ def main() -> int:
     A, B = HFStack(lm_a), HFStack(lm_b)
     links = links_at_depths(A, B, u.depths)
     torch.manual_seed(u.seed)
-    pair = HFFusedPair(A, B, links, d_bus=cfg.d_bus, n_heads=cfg.n_heads, checkpoint_blocks=cfg.checkpoint_blocks, q_chunk=cfg.q_chunk).to(dev)
+    pair = HFFusedPair(A, B, links, d_bus=cfg.d_bus, n_heads=cfg.n_heads, checkpoint_blocks=cfg.checkpoint_blocks, q_chunk=cfg.q_chunk,
+                        rel_ends=u.rel_ends).to(dev)
     pair.start_gates(cfg.gate_start_a, cfg.gate_start_b)
     log(f"unit {u.name}: {u.a}+{u.b} links {links} (depths {u.depths}) seed {u.seed}; "
         f"translator {sum(p.numel() for p in pair.parameters()) / 1e6:.1f}M params; loaded in {time.time() - t0:.0f}s")
@@ -78,8 +79,10 @@ def main() -> int:
         va, vb = va[:cfg.train_windows], vb[:cfg.train_windows]
     history = train(pair, va, vb, pad_a, pad_b, steps=steps, batch_size=cfg.batch_size, lr=cfg.lr,
                     warmup=min(cfg.warmup, max(1, steps // 10)), seed=u.seed, link_drop=cfg.link_drop,
-                    grad_clip=cfg.grad_clip, log=log, log_every=cfg.log_every, ce_chunk=cfg.ce_chunk)
-    torch.save({"state_dict": pair.state_dict(), "links": links, "unit": vars(u), "steps": steps}, out / "translator.pt")
+                    grad_clip=cfg.grad_clip, log=log, log_every=cfg.log_every, ce_chunk=cfg.ce_chunk,
+                    freeze_gates=u.freeze_gates)
+    torch.save({"state_dict": pair.state_dict(), "links": links, "unit": vars(u), "steps": steps,
+                "rel_ends": u.rel_ends}, out / "translator.pt")
     (out / "history.json").write_text(json.dumps(history))
     log(f"trained {steps} steps in {time.time() - t0:.0f}s")
 
@@ -98,10 +101,12 @@ def main() -> int:
                                          sources=[srcs[i] for i in order])
             s = evaluate.summarize(r)
             res["domains"][d] = {"raw": r, "summary": s}
-            log(f"{d:11s} a: fused-solo {s['a']['minus_solo']['fused']['diff']:+.4f} wrong-solo "
-                f"{s['a']['minus_solo']['wrong']['diff']:+.4f} attr {s['a']['attraction']['attraction']:+.4f} | "
-                f"b: fused-solo {s['b']['minus_solo']['fused']['diff']:+.4f} wrong-solo "
-                f"{s['b']['minus_solo']['wrong']['diff']:+.4f} attr {s['b']['attraction']['attraction']:+.4f}")
+            fw = lambda x: f"{x['diff']:+.4f} [{x['lo']:+.4f},{x['hi']:+.4f}]"  # noqa: E731
+            log(" | ".join(
+                f"{d:11s} {side}: fused-solo {s[side]['minus_solo']['fused']['diff']:+.4f} fused-wrong "
+                f"{fw(s[side]['fused_minus_wrong'])} age0 ({s[side]['by_age']['0']['char_share']:.0%}) contrib fused-wrong "
+                f"{fw(s[side]['by_age']['0']['contrib_fused_minus_wrong'])} attr {s[side]['attraction']['attraction']:+.4f}"
+                for side in ("a", "b")))
         if dev.type == "cuda":
             res["peak_gb"] = torch.cuda.max_memory_allocated(dev) / 1e9
         (out / "eval.json").write_text(json.dumps(res))

@@ -93,20 +93,28 @@ def lm_loss(logits: torch.Tensor, batch: PilotBatch) -> torch.Tensor:
     return F.cross_entropy(lg.flatten(0, 1), batch.targets.flatten(), ignore_index=-100)
 
 
-def doc_bits(logits: torch.Tensor, batch: PilotBatch, skip_chars: int = 64, chunk: int = 256) -> list[list[float]]:
-    """Per window [bits, chars] over the scored span. Float64 log-softmax of the scored rows, done on
-    the logits' device ``chunk`` rows at a time (GPU memory), so only the target log-probs leave it."""
+def token_nats(logits: torch.Tensor, batch: PilotBatch, skip_chars: int = 64, chunk: int = 256
+               ) -> list[tuple[list[int], torch.Tensor, int]]:
+    """Per window (scored token indices, [n] float64 nats of each on the CPU, char where scoring starts).
+    Float64 log-softmax of the scored rows, done on the logits' device ``chunk`` rows at a time (GPU
+    memory), so only the target log-probs leave it."""
     out = []
     for i, v in enumerate(batch.views):
         ts, start = scored_positions(v.offsets, skip_chars)
         t = torch.tensor(ts, device=logits.device)
         tgt = torch.tensor(v.ids, device=logits.device)[t]
-        nats = torch.zeros((), dtype=torch.float64, device=logits.device)
+        parts = []
         for s in range(0, len(ts), chunk):
             lp = torch.log_softmax(logits[i, t[s:s + chunk] - 1].double(), dim=-1)
-            nats -= lp.gather(1, tgt[s:s + chunk, None]).sum()
-        out.append([nats.item() / math.log(2), v.text_len - start])
+            parts.append(-lp.gather(1, tgt[s:s + chunk, None]).squeeze(1))
+        out.append((ts, torch.cat(parts).cpu(), start))
     return out
+
+
+def doc_bits(logits: torch.Tensor, batch: PilotBatch, skip_chars: int = 64, chunk: int = 256) -> list[list[float]]:
+    """Per window [bits, chars] over the scored span (``token_nats`` summed)."""
+    return [[float(n.sum()) / math.log(2), v.text_len - start]
+            for (_, n, start), v in zip(token_nats(logits, batch, skip_chars, chunk), batch.views)]
 
 
 def source_order(sources: list[str]) -> list[int]:

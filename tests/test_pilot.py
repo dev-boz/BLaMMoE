@@ -34,10 +34,10 @@ TEXTS = [
 ]
 
 
-def tiny_pair(vocab_a=97, vocab_b=97, gate=0.0, links=((0, 1), (1, 3))):
+def tiny_pair(vocab_a=97, vocab_b=97, gate=0.0, links=((0, 1), (1, 3)), rel_ends="closed"):
     qa = build("qwen3_moe", hidden=32, seed=0, vocab=vocab_a)
     nb = build("nemotron_h", hidden=48, seed=1, vocab=vocab_b)
-    pair = HFFusedPair(HFStack(qa), HFStack(nb), list(links), d_bus=16, n_heads=4).double()
+    pair = HFFusedPair(HFStack(qa), HFStack(nb), list(links), d_bus=16, n_heads=4, rel_ends=rel_ends).double()
     if gate:
         pair.start_gates(gate, gate)
         torch.manual_seed(5)
@@ -53,10 +53,10 @@ def toks():
     return real_tokenizer(QWEN), real_tokenizer(NEMO)
 
 
-@pytest.fixture(scope="module")
-def real_pair(toks):
+@pytest.fixture(scope="module", params=["closed", "token"])
+def real_pair(toks, request):
     ta, tb = toks
-    return tiny_pair(vocab_a=len(ta), vocab_b=len(tb), gate=0.6)
+    return tiny_pair(vocab_a=len(ta), vocab_b=len(tb), gate=0.6, rel_ends=request.param)
 
 
 # --------------------------------------------------------------------------- data
@@ -116,6 +116,20 @@ def test_training_moves_only_the_links_and_is_reproducible():
         assert all(math.isfinite(r["loss_a"]) and math.isfinite(r["loss_b"]) for r in h)
         hist.append([(r["loss_a"], r["loss_b"]) for r in h])
     assert hist[0] == hist[1]
+
+
+def test_freeze_gates_keeps_every_gate_and_trains_the_rest():
+    va = char_views(["abc defgh abc", "hgf edc ba ab", "aa bb cc dd ee", "fed cba hg"])
+    _, _, pair = tiny_pair(gate=0.3)
+    before = {k: v.clone() for k, v in pair.state_dict().items()}
+    h = train.train(pair, va, va, 0, 0, steps=3, batch_size=2, lr=1e-2, warmup=1, log=lambda s: None, log_every=1,
+                    freeze_gates=True)
+    after = pair.state_dict()
+    gates = [k for k in before if k.endswith(".gate")]
+    assert len(gates) == 2 * len(pair.links)
+    assert all(torch.equal(before[k], after[k]) for k in gates)
+    assert any(not torch.equal(before[k], after[k]) for k in before if k not in gates)
+    assert all(g == [0.3, 0.3] for r in h for g in r["gates"])
 
 
 def test_link_dropout_runs_and_logs():
@@ -197,6 +211,48 @@ def test_shared_segments_spell_the_same_chars_in_both_tokenizations(toks):
     assert spans[0][0] == min(cuts) and {s for s, _ in spans[1:]} | {spans[0][0]} == cuts
     assert spans[-1][1] == len(text)  # runs to the end of the text
     assert overlaps  # the text has a char split into overlapping byte tokens (Nemotron's 数学)
+
+
+def test_rel_ends_token_changes_the_reader_only_where_closure_lags(toks):
+    ta, tb = toks
+    tk = char_tokenizer(bos=True)
+    cases = [  # char tokens are closed when read, so both settings are the same model there
+        ([data.tokenize(tk, t) for t in TEXTS[:2]], [data.tokenize(tk, t) for t in TEXTS[:2]], 97, 97, True),
+        ([data.tokenize(ta, t) for t in TEXTS[:2]], [data.tokenize(tb, t) for t in TEXTS[:2]], len(ta), len(tb), False),
+    ]
+    for va, vb, n_a, n_b, same in cases:
+        ba, bb = data.make_batch(va, 0), data.make_batch(vb, 0)
+        outs = []
+        for rel in ("closed", "token"):
+            _, _, pair = tiny_pair(vocab_a=n_a, vocab_b=n_b, gate=0.6, rel_ends=rel)
+            with torch.no_grad():
+                outs.append(data.run(pair, ba, bb))
+        diff = max(float((x - y).abs().max()) for x, y in zip(outs[0], outs[1]))
+        assert (diff == 0) if same else (diff > 1e-6), diff
+    with pytest.raises(ValueError, match="rel_ends"):
+        tiny_pair(rel_ends="ends")
+
+
+def test_state_ages_and_token_chars():
+    text = "abcdefgh"
+    reader = data.TokView([0] + [1] * 8, [(0, 0)] + [(i, i + 1) for i in range(8)], [0] + list(range(1, 9)), 8)
+    writer = data.TokView([5, 6, 7], [(0, 3), (3, 6), (6, 8)], [4, 7, NEVER], len(text))
+    ts = list(range(1, 9))
+    # predicting token t the reader has read t - 1 chars; it may read writer token 0 (ends 3) from
+    # char 4 and token 1 (ends 6) from char 7; before char 4 nothing (age = chars read)
+    assert evaluate.state_ages(reader, writer, ts) == [0, 1, 2, 3, 1, 2, 3, 1]
+    # the writer's last token is only a target (never an input state), even once it is closed
+    # (here the reader ends on two byte pieces of one char, so it does read all 8 chars)
+    reader2 = data.TokView([0] + [1] * 9, [(0, 0)] + [(i, i + 1) for i in range(7)] + [(7, 8), (7, 8)],
+                           [0] + list(range(1, 8)) + [8, 8], 8)
+    closed_last = data.TokView([5, 6, 7], [(0, 3), (3, 6), (6, 8)], [4, 7, 8], len(text))
+    assert evaluate.state_ages(reader2, closed_last, list(range(1, 10))) == [0, 1, 2, 3, 1, 2, 3, 1, 2]
+    assert evaluate.token_chars(reader, ts, 0) == [1] * 8
+    overlap = data.TokView([1, 2, 3], [(0, 2), (1, 2), (2, 4)], [2, 2, 4], 4)  # byte pieces overlap
+    assert evaluate.token_chars(overlap, [1, 2], 1) == [1, 2]
+    rows = evaluate.age_rows(torch.tensor([1.0, 2.0, 3.0]), [1, 1, 2], [0, 5, 9])
+    assert rows["0"] == pytest.approx([1 / math.log(2), 1]) and rows["1-2"] == [0.0, 0]
+    assert rows["3-7"][1] == 1 and rows["8+"] == pytest.approx([3 / math.log(2), 2])
 
 
 # --------------------------------------------------------------------------- leak audit
@@ -284,6 +340,19 @@ def test_eval_refuses_same_source_wrong_partner_and_bootstraps_documents():
     s = evaluate.summarize(res)["a"]["minus_solo"]["fused"]
     assert s["n_docs"] == 2
     assert s["diff"] == pytest.approx(evaluate.bpc(rows) - evaluate.bpc(res["bits"]["solo"]["a"]))
+    summ = evaluate.summarize(res)["a"]
+    assert summ["fused_minus_wrong"]["diff"] == pytest.approx(evaluate.bpc(rows) - evaluate.bpc(res["bits"]["wrong"]["a"]))
+    for c in res["bits"]:  # the age buckets split each window's bits and chars exactly
+        for side in ("a", "b"):
+            for whole, split in zip(res["bits"][c][side], res["by_age"][c][side]):
+                assert sum(b for b, _ in split.values()) == pytest.approx(whole[0])
+                assert sum(n for _, n in split.values()) == whole[1]
+    assert sum(summ["by_age"][k]["char_share"] for k in summ["by_age"]) == pytest.approx(1.0)
+    assert set(summ["by_age"]["0"]) >= {"char_share", "solo_bpc", "fused_minus_wrong", "contrib_fused_minus_wrong"}
+    for c in ("solo", "wrong"):  # bucket contributions add up to the whole-window difference
+        key = "fused_minus_solo" if c == "solo" else "fused_minus_wrong"
+        want = summ["minus_solo"]["fused"]["diff"] if c == "solo" else summ["fused_minus_wrong"]["diff"]
+        assert sum(summ["by_age"][k][f"contrib_{key}"]["diff"] for k in summ["by_age"]) == pytest.approx(want)
 
 
 # --------------------------------------------------------------------------- memory paths

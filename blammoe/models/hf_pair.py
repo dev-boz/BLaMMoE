@@ -143,8 +143,16 @@ class HFFusedPair(nn.Module):
 
     def __init__(self, A: HFStack, B: HFStack, links: list[tuple[int, int]], d_bus: int = 256,
                  n_heads: int = 8, rel_pos: bool = True, safe_mask: bool = True, checkpoint_blocks: bool = False,
-                 q_chunk: int = 0):
+                 q_chunk: int = 0, rel_ends: str = "closed"):
+        """``rel_ends``: what the char-distance feature measures to. "closed" (the toys, and every pilot
+        run before 2026-11-09): the writer's closed end, so every token of a pre-token that has just
+        closed looks 0 chars old. "token": the writer token's own end, the chars it had actually read.
+        Either way the read mask uses closed ends, and a blocked entry's bias is -inf, so the
+        distance of a token that may not be read never reaches the output."""
         super().__init__()
+        if rel_ends not in ("closed", "token"):
+            raise ValueError(f"rel_ends must be 'closed' or 'token', not {rel_ends!r}")
+        self.rel_ends = rel_ends
         for side, stack, layers in (("A", A, [a for a, _ in links]), ("B", B, [b for _, b in links])):
             bad = [l for l in layers if l not in stack.moe]
             if bad:
@@ -229,7 +237,11 @@ class HFFusedPair(nn.Module):
         mask_a, mask_b = read_mask(ends_a, wb), read_mask(ends_b, wa)
         rel_a = rel_b = None
         if self.rel_pos:
-            rel_a, rel_b = char_distance_buckets(ends_a, wb), char_distance_buckets(ends_b, wa)
+            da, db = wa, wb
+            if self.rel_ends == "token":
+                da = ends_a.roll(partner_roll, 0).repeat_interleave(A.top_k, 1)
+                db = ends_b.roll(partner_roll, 0).repeat_interleave(B.top_k, 1)
+            rel_a, rel_b = char_distance_buckets(ends_a, db), char_distance_buckets(ends_b, da)
         next_a = next_b = 0
         links_a, links_b = {a for a, _ in self.link_layers}, {b for _, b in self.link_layers}
         for n, ((la, lb), link) in enumerate(zip(self.link_layers, self.links)):

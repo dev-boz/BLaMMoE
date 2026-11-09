@@ -3,6 +3,7 @@ audit) as subprocesses, on tiny random Qwen3-MoE / Nemotron-H models saved in ou
 with the real tokenizers' vocabularies (skipped if the tokenizers aren't in the local HF cache).
 Also: configs/pilot_qn.yaml parses and names known models."""
 import json
+import math
 import os
 import subprocess
 import sys
@@ -64,7 +65,8 @@ def test_scripts_end_to_end(tmp_path):
         "out_dir": str(tmp_path / "out"), "models": qdirs, "train_dir": str(train_dir), "eval_dir": str(eval_dir),
         "eval_domains": ["dx", "dy"], "eval_n": 4, "eval_batch": 2, "skip_chars": 8, "steps": 3, "batch_size": 2,
         "lr": 1e-2, "warmup": 1, "d_bus": 16, "n_heads": 4, "log_every": 1,
-        "units": [{"name": "tiny_qn", "a": "q", "b": "n", "depths": [0.5, 1.0]}],
+        "units": [{"name": "tiny_qn", "a": "q", "b": "n", "depths": [0.5, 1.0], "rel_ends": "token",
+                   "freeze_gates": True}],
     }))
     env = {**os.environ, "HF_HOME": HF_HOME, "HF_HUB_OFFLINE": "1", "CUDA_VISIBLE_DEVICES": "", "PYTHONPATH": str(ROOT)}
     for key, hf_id in (("q", QWEN), ("n", NEMO)):
@@ -74,12 +76,17 @@ def test_scripts_end_to_end(tmp_path):
     assert "PILOT-DONE tiny_qn" in out
     res = json.loads((tmp_path / "out/tiny_qn/eval.json").read_text())
     assert res["links"] == [[0, 1], [1, 3]]
+    import torch
+    assert torch.load(tmp_path / "out/tiny_qn/translator.pt", weights_only=False)["rel_ends"] == "token"
+    hist = json.loads((tmp_path / "out/tiny_qn/history.json").read_text())
+    assert all(g == hist[0]["gates"][0] for r in hist for g in r["gates"])  # frozen at the start value
     for d in ("dx", "dy"):
         s = res["domains"][d]["summary"]
         assert set(s["a"]["minus_solo"]) == {"fused", "wrong", "drop0", "drop1"}
         assert s["a"]["attraction"]["positions"] > 0
         assert res["domains"][d]["raw"]["sources"] == ["s0", "s1", "s0", "s1"]  # wrong partner = other doc
         assert s["a"]["minus_solo"]["fused"]["n_docs"] == 2  # bootstrap over documents
+        assert "fused_minus_wrong" in s["b"] and set(s["b"]["by_age"]) == {"0", "1-2", "3-7", "8+"}
     out = run(["scripts/pilot_audit.py", str(cfg), "tiny_qn", "2", "60"], env)
     assert "AUDIT-PASS tiny_qn" in out
     out = run(["scripts/pilot_headroom.py", str(cfg), "tiny_qn"], env)
@@ -94,4 +101,31 @@ def test_scripts_end_to_end(tmp_path):
                 assert r["rows"][f"mix{w}"][i][0] <= w * a[0] + (1 - w) * b[0] + 1e-9
             assert r["rows"]["oracle"][i][0] <= min(a[0], b[0]) + 1e-9
             assert min(a[0], b[0]) - 1e-9 <= r["rows"]["bma"][i][0] <= min(a[0], b[0]) + 1 + 1e-9
-        assert set(r["diffs"]) >= {"mix0.5-solo_a", "mix0.5-solo_b", "oracle-solo_a"}
+        assert set(r["diffs"]) >= {"mix0.5-solo_a", "mix0.5-solo_b", "oracle-solo_a", "legal-solo_a", "legal-solo_b"}
+        assert all(0 <= r["fresh_share"][x] <= 1 for x in "ab")
+        for x in "ab":
+            if r["fresh_share"][x] == 0:  # nothing fresh to mix in: the legal mix is the model alone
+                assert r["rows"][f"legal_{x}0.5"] == r["rows"][f"solo_{x}"]
+
+
+def test_headroom_legal_rows_mix_only_the_fresh_segments():
+    import importlib.util
+    import torch
+    spec = importlib.util.spec_from_file_location("pilot_headroom", ROOT / "scripts/pilot_headroom.py")
+    hr = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hr)
+    la, lb = torch.log(torch.tensor([0.5, 0.1, 0.9], dtype=torch.float64)), torch.log(torch.tensor([0.2, 0.8, 0.3], dtype=torch.float64))
+    none, every = torch.zeros(3, dtype=torch.bool), torch.ones(3, dtype=torch.bool)
+    r0, r1 = hr.window_rows(la, lb, 7, none, none), hr.window_rows(la, lb, 7, every, every)
+    for w in hr.WS:
+        assert r0[f"legal_a{w}"] == r0["solo_a"] and r0[f"legal_b{w}"] == r0["solo_b"]
+        assert r1[f"legal_a{w}"] == pytest.approx(r1[f"mix{w}"]) and r1[f"legal_b{w}"] == pytest.approx(r1[f"mix{w}"])
+    one = torch.tensor([False, True, False])
+    want = -(la[0] + torch.logaddexp(la[1] + math.log(0.3), lb[1] + math.log(0.7)) + la[2]) / math.log(2)
+    assert hr.window_rows(la, lb, 7, one, none)["legal_a0.3"][0] == pytest.approx(float(want))
+    # fresh: the partner token ending at the cut must be closed there, and the segment one partner token
+    from blammoe.pilot.data import TokView
+    v = TokView([0, 1, 2, 3], [(0, 0), (0, 3), (3, 5), (5, 6)], [0, 4, 5, 10**9], 6)
+    assert hr.fresh(v, [2], 3) is False  # token (0, 3) closes at 4 > 3
+    assert hr.fresh(v, [3], 5) is True  # token (3, 5) closes at 5
+    assert hr.fresh(v, [2, 3], 3) is False
