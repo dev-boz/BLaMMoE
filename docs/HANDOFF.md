@@ -185,8 +185,9 @@ the char-distance feature measured to closed ends, so every token of a newly clo
 0 chars old (fixed as `rel_ends: token`, 29a46ac; older units keep `closed`).
 - Exploratory legal headroom (partner's prediction mixed in only where its state at the cut is closed
   and it spells the segment as one token; Astra: not a bound, the switch looks at the scored segment
-  and w is picked on the same data): fresh chars are 3-7% of the text, and the gain is small. n:
-  zh -0.010, maths -0.013, prose -0.0005, code -0.0015; q: de -0.004, the rest ~-0.0005.
+  and w is picked on the same data): fresh chars are 3-7% of the text, and the gain is small. n reading
+  q: zh -0.010, maths -0.013, de -0.0005, prose -0.0023, code -0.0015; q reading n: zh -0.0005,
+  maths -0.0002, de -0.0044, prose -0.0029, code -0.0006 (vs -0.53 on n/zh for the full-text mix).
 - qn_mid_fz (frozen gates at 0.3 + token distance) is training on 43:00 from 2026-11-10 00:08.
 - The machine was switched off 11-09 16:09 mid-audit; nn_mid and qn_all audits restarted 23:38.
 
