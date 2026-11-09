@@ -32,6 +32,7 @@ TEXTS = [
     "if (a != b) {\n\ty = a  +  b;\n}\n\n// two  spaces   here    ",
     "Short one.   With   gaps and\ttabs\t\tand a long-ish tail of words.",
 ]
+BYTE_TEXT = "A١٢٣ und Ⅰ Ⅱ x, 数学 ok"  # chars a byte-level tokenizer may split into pieces
 
 
 def tiny_pair(vocab_a=97, vocab_b=97, gate=0.0, links=((0, 1), (1, 3)), rel_ends="closed"):
@@ -241,12 +242,14 @@ def test_state_ages_and_token_chars():
     # predicting token t the reader has read t - 1 chars; it may read writer token 0 (ends 3) from
     # char 4 and token 1 (ends 6) from char 7; before char 4 nothing (age = chars read)
     assert evaluate.state_ages(reader, writer, ts) == [0, 1, 2, 3, 1, 2, 3, 1]
-    # the writer's last token is only a target (never an input state), even once it is closed
-    # (here the reader ends on two byte pieces of one char, so it does read all 8 chars)
+    # the writer's last token is only a target (never an input state), even once it is closed; the
+    # reader ends on two byte pieces of char 7, and after the first piece it has read only 7 chars
     reader2 = data.TokView([0] + [1] * 9, [(0, 0)] + [(i, i + 1) for i in range(7)] + [(7, 8), (7, 8)],
                            [0] + list(range(1, 8)) + [8, 8], 8)
     closed_last = data.TokView([5, 6, 7], [(0, 3), (3, 6), (6, 8)], [4, 7, 8], len(text))
-    assert evaluate.state_ages(reader2, closed_last, list(range(1, 10))) == [0, 1, 2, 3, 1, 2, 3, 1, 2]
+    assert evaluate.state_ages(reader2, closed_last, list(range(1, 10))) == [0, 1, 2, 3, 1, 2, 3, 1, 1]
+    reader3 = data.TokView([0] + [1] * 10, reader2.offsets + [(8, 8)], reader2.closed + [8], 8)
+    assert evaluate.state_ages(reader3, closed_last, [10]) == [2]  # both pieces read: 8 chars
     assert evaluate.token_chars(reader, ts, 0) == [1] * 8
     overlap = data.TokView([1, 2, 3], [(0, 2), (1, 2), (2, 4)], [2, 2, 4], 4)  # byte pieces overlap
     assert evaluate.token_chars(overlap, [1, 2], 1) == [1, 2]
@@ -255,7 +258,37 @@ def test_state_ages_and_token_chars():
     assert rows["3-7"][1] == 1 and rows["8+"] == pytest.approx([3 / math.log(2), 2])
 
 
+def test_reader_ends_stop_before_a_char_read_only_in_part(toks):
+    assert data.reader_ends([(0, 0), (0, 2), (1, 2), (2, 4)]) == [0, 1, 2, 4]  # BOS; 2 pieces share char 1
+    assert data.reader_ends([(0, 1), (1, 2), (1, 2), (1, 2), (2, 3)]) == [1, 1, 1, 2, 3]  # 3 pieces of char 1
+    assert data.reader_ends([(0, 2), (2, 2), (1, 3)]) == [1, 1, 3]  # zero-width: no more than the piece before
+    ta, tb = toks
+    va, vb = data.tokenize(ta, BYTE_TEXT), data.tokenize(tb, BYTE_TEXT)
+    # Qwen spells each Arabic-Indic digit as two byte pieces, Nemotron as one token
+    assert [o for o in va.offsets[1:3]] == [(1, 2), (1, 2)] and vb.offsets[1] == (1, 2)
+    assert data.reader_ends(va.offsets)[1:4] == [1, 2, 2]
+    for tk, v in ((ta, va), (tb, vb)):  # agrees with the decoded bytes at every position
+        got = [audit.consumed_chars(tk, v.ids[:t + 1], BYTE_TEXT) for t in range(len(v.ids))]
+        assert got == data.reader_ends(v.offsets)
+        assert data.make_batch([v], pad=0).ends[0].tolist() == got[:-1]
+
+
 # --------------------------------------------------------------------------- leak audit
+def test_audit_catches_a_reader_end_inside_a_char(toks, real_pair, monkeypatch):
+    """With offset ends as read ends (the old rule), Qwen's first byte piece of a digit may read
+    Nemotron's whole-digit token; the audit's prefix comes from the decoded bytes, so it disagrees."""
+    ta, tb = toks
+    _, _, pair = real_pair
+    pa, pb = data.pad_id(ta), data.pad_id(tb)
+    ok = audit.causality_gate(pair, [BYTE_TEXT], ta, tb, pa, pb, tol=1e-10, batch=16)
+    assert ok["ok"], ok
+    offset_ends = lambda off: [e for _, e in off]  # noqa: E731
+    monkeypatch.setattr(data, "reader_ends", offset_ends)
+    monkeypatch.setattr(audit, "reader_ends", offset_ends)
+    bad = audit.causality_gate(pair, [BYTE_TEXT], ta, tb, pa, pb, tol=1e-10, batch=16)
+    assert not bad["ok"] and bad["a"]["n_bad"] > 0, bad
+
+
 def test_audit_passes_safe_pair_and_catches_unsafe_writer_ends(toks, real_pair):
     ta, tb = toks
     _, _, pair = real_pair

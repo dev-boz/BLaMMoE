@@ -34,7 +34,7 @@ import math
 
 import torch
 
-from blammoe.pilot.data import TokView, make_batch, run, token_nats
+from blammoe.pilot.data import TokView, make_batch, reader_ends, run, token_nats
 from blammoe.toy.fused import NEVER
 from blammoe.stats import paired_bootstrap_diff
 
@@ -102,18 +102,20 @@ AGE_BUCKETS = (("0", 0, 0), ("1-2", 1, 2), ("3-7", 3, 7), ("8+", 8, NEVER))
 
 
 def state_ages(reader: TokView, writer: TokView, ts: list[int]) -> list[int]:
-    """For each scored reader token t (predicted from input position t - 1): chars read by the reader
-    minus the end of the freshest writer token it may read (closed end <= chars read). Only the writer's
-    input positions count (its last token is a target the pair never runs). No readable writer token:
-    the reader's chars read (age from the start of the text; scoring skips ``skip_chars``, so rare)."""
-    pairs = sorted((c, e) for (s, e), c in zip(writer.offsets[:-1], writer.closed[:-1]) if e > s and c < NEVER)
+    """For each scored reader token t (predicted from input position t - 1): whole chars read by the
+    reader minus those read by the freshest writer token it may read (closed end <= chars read), both
+    as ``data.reader_ends``. Only the writer's input positions count (its last token is a target the
+    pair never runs). No readable writer token: the reader's chars read (age from the start of the
+    text; scoring skips ``skip_chars``, so rare)."""
+    w_read, r_read = reader_ends(writer.offsets), reader_ends(reader.offsets)
+    pairs = sorted((c, r) for (s, e), r, c in zip(writer.offsets[:-1], w_read, writer.closed[:-1]) if e > s and c < NEVER)
     closed, best, m = [c for c, _ in pairs], [], 0
     for _, e in pairs:
         m = max(m, e)
         best.append(m)
     out = []
     for t in ts:
-        p = reader.offsets[t - 1][1]
+        p = r_read[t - 1]
         k = bisect.bisect_right(closed, p)
         out.append(p - best[k - 1] if k else p)
     return out

@@ -7,8 +7,9 @@ they are computed once per data file (``scripts/pilot_tokenize.py``) and stored 
 
 A ``PilotBatch`` is the HF analogue of the toy ``Batch``: inputs are tokens 0..n-2 and targets
 tokens 1..n-1 of each window, right-padded (pads: target -100, ends NEVER, so a pad never reads
-or is read). ``ends`` = chars each input position has read (its token's end; a zero-width
-special token such as BOS has read 0), ``closed`` = chars to read before it is final.
+or is read). ``ends`` = whole chars each input position has read (``reader_ends``: its token's end,
+less a char it has only some bytes of; a zero-width special token such as BOS has read 0),
+``closed`` = chars to read before it is final.
 Bits/char use the solo scoring rule (``blammoe/models/bpc.py``): tokens starting at or after
 ``skip_chars`` are scored, divided by the chars from the first scored token to the window end,
 so two tokenizers are scored on the same text.
@@ -45,6 +46,20 @@ def tokenize(tokenizer, text: str) -> TokView:
     return TokView(list(enc["input_ids"]), off, closed, len(text))
 
 
+def reader_ends(offsets: list[tuple[int, int]]) -> list[int]:
+    """Whole chars each token has read. A byte-level token can stop inside a char (Qwen spells
+    Arabic-Indic digits and many CJK chars as two byte pieces); its offset end already counts that
+    char, so a reader there could see a partner token that needs the char's remaining bytes. Such a
+    token is followed by one starting inside its last char, so the end is capped at that start. It
+    depends only on the token's own bytes (whether it stops inside a char), so it is prefix-honest;
+    ``audit.consumed_chars`` checks it independently by decoding the bytes."""
+    out = []
+    for t, (_, e) in enumerate(offsets):
+        nxt = next((s for s, x in offsets[t + 1:] if x > s), e)
+        out.append(min(e, nxt))
+    return out
+
+
 def pad_id(tokenizer) -> int:
     for t in (tokenizer.pad_token_id, tokenizer.eos_token_id, 0):
         if t is not None:
@@ -76,7 +91,7 @@ def make_batch(views: list[TokView], pad: int, device=None) -> PilotBatch:
         n = len(v.ids) - 1
         ids[i, :n] = torch.tensor(v.ids[:-1])
         tgt[i, :n] = torch.tensor(v.ids[1:])
-        ends[i, :n] = torch.tensor([e for _, e in v.offsets[:-1]])
+        ends[i, :n] = torch.tensor(reader_ends(v.offsets)[:-1])
         closed[i, :n] = torch.tensor(v.closed[:-1])
     b = PilotBatch(ids, tgt, ends, closed, views)
     return b if device is None else b.to(device)

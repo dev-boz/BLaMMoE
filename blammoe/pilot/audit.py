@@ -3,7 +3,10 @@
 The toy audit (``blammoe/toy/audit.py``) for any two HF tokenizers. For every scored input
 position t of each model (the reader), the pair is re-run on only what t has read: the reader
 keeps its own full-text tokens 0..t (with their full-text closed ends), and the partner is
-re-tokenized on ``text[:e_t]`` (e_t = chars read by t), with closed ends measured on that prefix.
+re-tokenized on ``text[:e_t]``, with closed ends measured on that prefix. e_t (``consumed_chars``)
+is the whole chars the reader's tokens 0..t decode to, found from their bytes, not from the
+offsets the full run's read ends (``data.reader_ends``) come from, so a reader end that counts a
+char the reader only has some bytes of shows up as a mismatch.
 Partner tokens ending past ``cover`` (the end of the partner's last full-text input token) are
 dropped, since in the full run its final token is only a target. The reader's log-probs at t
 must equal the full-text run's at every position, both models, or the reader learned about
@@ -20,7 +23,7 @@ from __future__ import annotations
 import torch
 from torch.overrides import TorchFunctionMode
 
-from blammoe.pilot.data import TokView, make_batch, tokenize
+from blammoe.pilot.data import TokView, make_batch, reader_ends, tokenize
 from blammoe.toy.fused import NEVER
 
 
@@ -50,14 +53,25 @@ def _fill(rows: list[list[int]], fill: int) -> torch.Tensor:
     return out
 
 
+def consumed_chars(tokenizer, ids: list[int], text: str) -> int:
+    """Whole chars of ``text`` that ``ids`` (a prefix of its tokenization) spell: the longest prefix
+    of ``text`` the decoded bytes start with (an unfinished char decodes to U+FFFD and drops)."""
+    s = tokenizer.decode(ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+    k = len(s)
+    while k and not text.startswith(s[:k]):
+        k -= 1
+    return k
+
+
 @torch.no_grad()
 def honest_logprobs(pair, side: str, text: str, tok_a, tok_b, pad_a: int, pad_b: int, positions: list[int],
                     view_a: TokView, view_b: TokView, batch: int = 8, safe: bool = True) -> torch.Tensor:
     """[P, V] log-probs of model ``side`` at its input ``positions``, each re-run prefix-honestly."""
-    own_view, p_tok, own_pad, p_pad = ((view_a, tok_b, pad_a, pad_b) if side == "a" else (view_b, tok_a, pad_b, pad_a))
+    own_view, own_tok, p_tok, own_pad, p_pad = ((view_a, tok_a, tok_b, pad_a, pad_b) if side == "a"
+                                                else (view_b, tok_b, tok_a, pad_b, pad_a))
     p_view = view_b if side == "a" else view_a
     cover = p_view.offsets[-2][1] if len(p_view.ids) > 1 else 0
-    own_ends = [e for _, e in own_view.offsets]
+    own_ends = reader_ends(own_view.offsets)
     own_write = own_view.closed if safe else own_ends
     dev = next(pair.parameters()).device
     out = []
@@ -65,16 +79,17 @@ def honest_logprobs(pair, side: str, text: str, tok_a, tok_b, pad_a: int, pad_b:
         chunk = positions[k:k + batch]
         o_ids, o_end, o_w, p_ids, p_end, p_w = [], [], [], [], [], []
         for t in chunk:
-            e = own_ends[t]
+            e = consumed_chars(own_tok, own_view.ids[: t + 1], text)
             o_ids.append(own_view.ids[: t + 1])
             o_end.append(own_ends[: t + 1])
             o_w.append(own_write[: t + 1])
             pv = tokenize(p_tok, text[:e])
             keep = [j for j, (_, x) in enumerate(pv.offsets) if x <= cover]
             if keep:
+                p_read = reader_ends(pv.offsets)
                 p_ids.append([pv.ids[j] for j in keep])
-                p_end.append([pv.offsets[j][1] for j in keep])
-                p_w.append([(pv.closed if safe else [x for _, x in pv.offsets])[j] for j in keep])
+                p_end.append([p_read[j] for j in keep])
+                p_w.append([(pv.closed if safe else p_read)[j] for j in keep])
             else:  # nothing to read yet: one unreadable pad
                 p_ids.append([p_pad])
                 p_end.append([NEVER])

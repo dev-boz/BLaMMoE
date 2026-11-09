@@ -197,6 +197,31 @@ the char-distance feature measured to closed ends, so every token of a newly clo
   trainer (don't schedule audit slot B on the training CPUs).
 - The machine was switched off 11-09 16:09 mid-audit; nn_mid and qn_all audits restarted 23:38.
 
+**2026-11-10, Astra review 4 (results/pilot_qn/astra_review4.md): a byte-piece leak, and a narrower
+reading.**
+- Leak: a reader's chars-read came from its token's offset end, which already counts a char the token
+  has only some bytes of. Qwen spells Arabic-Indic digits, Roman numerals and many CJK chars as two byte
+  pieces; after the first piece it could read a Nemotron token that needs the rest of the char. The old
+  audit gave the partner `text[:offset end]` too, so it agreed with the leak. Extent: of the reader
+  positions in the data, 0.3-0.4% of zh eval positions (316 q, 421 n) and ~0.1-0.2% of training
+  positions could see such a token; none in code_repo. A leak could only make fused beat wrong
+  partner, and nothing did, so the nulls stand, but every pilot run so far trained and evaluated with
+  it, and the qn_mid / qq_mid audit PASSes (and nn_mid / qn_all, still on the old code) are under the
+  old rule.
+- Fix: `data.reader_ends` (whole chars read; a token stopping inside a char is capped at the next
+  token's start) feeds `make_batch`, the audit and `state_ages`. The audit's prefix now comes from
+  decoding the reader's token bytes (`audit.consumed_chars`), not from offsets, so it is an independent
+  check: with offset ends patched back in, it fails (test). The two agree at all 41.7k positions of a
+  sample of real eval windows, both tokenizers.
+- My framing was wrong in one place: the legal-headroom gains (n reading q: zh -0.010, maths -0.013)
+  are already per ALL scored chars. Within the ~5% of chars that are eligible that is about -0.19
+  bits/char, so fresh partner predictions are worth a lot where they exist. Astra: the eval cannot see a
+  0.001 effect (80% detectable effect ~0.0013-0.0033 per domain/side), wrong-partner rows should be
+  clustered by swap pair, and the result supports only "no correct-partner advantage at 500 steps with
+  this bus", not "staleness is the ceiling". It recommends deferring the distance-only run and instead
+  a cached-feature probe (Q -> N on zh): stale vs prefix-recomputed fresh donor states, small adapters
+  on frozen cached features, controls receiver-only and fresh-wrong.
+
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
   it). Pick an off-the-shelf small MoE pair that fits the CMPs, verify the registry against the real
