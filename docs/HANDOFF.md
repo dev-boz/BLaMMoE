@@ -188,7 +188,13 @@ the char-distance feature measured to closed ends, so every token of a newly clo
   and w is picked on the same data): fresh chars are 3-7% of the text, and the gain is small. n reading
   q: zh -0.010, maths -0.013, de -0.0005, prose -0.0023, code -0.0015; q reading n: zh -0.0005,
   maths -0.0002, de -0.0044, prose -0.0029, code -0.0006 (vs -0.53 on n/zh for the full-text mix).
-- qn_mid_fz (frozen gates at 0.3 + token distance) is training on 43:00 from 2026-11-10 00:08.
+- qn_mid_fz (frozen gates at 0.3 + token distance, 500 steps, peak 59.2 GB): the same null. Fused minus
+  wrong partner within +-0.0011 bits/char everywhere, no CI excludes 0. The age-0 positions (partner state
+  exactly current, 3-9% of chars) contribute within +-0.0002 (one of 10 CIs just excludes 0, code/n
+  -0.0002). Holding the gates open only makes the generic adapter a little worse where qn_mid had learned
+  to close (q: maths +0.005, prose +0.007, code +0.003 vs solo). Reading: staleness, not the gate or the
+  distance feature, is what limits this bus. ~9.6 s/step because a CPU audit shared CPUs 0,12 with the
+  trainer (don't schedule audit slot B on the training CPUs).
 - The machine was switched off 11-09 16:09 mid-audit; nn_mid and qn_all audits restarted 23:38.
 
 **Next options as of 2026-11-04 (before the decision above):**
