@@ -176,6 +176,20 @@ probabilities are mixed. The partner's predictions carry a lot the receiver lack
 - Eval scoring now runs on the GPU (4841e50): 7.5 s -> 0.02 s per doc_bits call, so evals should drop
   from ~70 min to mostly forward time.
 
+**2026-11-09/10, Astra review 2 (results/pilot_qn/astra_review2.md) and the staleness finding.** No
+shifted-target, dead-gradient or broken-roll bug. But closed ends are per pre-token, so the freshest
+partner state a model may read usually lags its prefix: median 5 chars on zh (p90 14, max 78), 2-4
+elsewhere, and it is exactly current at only 5-20% of positions (zh 5%). The full-text headroom
+above mixes in the partner's prediction everywhere, so it overstates what this bus can reach. Also
+the char-distance feature measured to closed ends, so every token of a newly closed pre-token looked
+0 chars old (fixed as `rel_ends: token`, 29a46ac; older units keep `closed`).
+- Exploratory legal headroom (partner's prediction mixed in only where its state at the cut is closed
+  and it spells the segment as one token; Astra: not a bound, the switch looks at the scored segment
+  and w is picked on the same data): fresh chars are 3-7% of the text, and the gain is small. n:
+  zh -0.010, maths -0.013, prose -0.0005, code -0.0015; q: de -0.004, the rest ~-0.0005.
+- qn_mid_fz (frozen gates at 0.3 + token distance) is training on 43:00 from 2026-11-10 00:08.
+- The machine was switched off 11-09 16:09 mid-audit; nn_mid and qn_all audits restarted 23:38.
+
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
   it). Pick an off-the-shelf small MoE pair that fits the CMPs, verify the registry against the real
