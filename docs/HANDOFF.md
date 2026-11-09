@@ -170,7 +170,11 @@ probabilities are mixed. The partner's predictions carry a lot the receiver lack
   -0.019 on zh from a 0.9/0.1 mix too.
 - So the information is there and the translator isn't picking it up. The mixture is a reference
   point, not a competitor (the claim is about information entering a model's own computation).
-- qn_all (adds a 95% depth link) is training on 43:00 to test whether the late layer is what's missing.
+- qn_all (adds a 95% depth link, 500 steps, ~12 s/step, peak 63.5 GB): the same null. Fused minus wrong
+  partner within +-0.0014 bits/char everywhere; dropping the 95% link moves nothing (<= 0.002); its gates
+  close to 0.17-0.19 like the rest. A late link alone isn't what's missing.
+- Eval scoring now runs on the GPU (4841e50): 7.5 s -> 0.02 s per doc_bits call, so evals should drop
+  from ~70 min to mostly forward time.
 
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
