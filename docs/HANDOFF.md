@@ -151,6 +151,27 @@ log-prob gap 3.2e-13 (q side, 307 positions) and 1.9e-13 (n side, 328 positions)
 Took 4.9 h on 10 threads, ~67 GB RAM. Every screening translator needs its own audit, so budget ~5 h of
 CPU each (they can run alongside the next GPU job).
 
+**2026-11-09, screening runs (500 steps each, both CMPs, ~7.2 s/step, eval 24 windows/domain over
+source docs, eval ~70 min/unit): no partner use yet.** Audits still running, so provisional.
+- qn_mid, qq_mid, nn_mid: fused minus wrong partner is within +-0.002 bits/char in every domain on both
+  sides, CIs across 0. The real partner does no better than another document's partner.
+- The fused-minus-solo gains (zh -0.011 q / -0.024 n, de -0.007 / -0.016 for qn_mid) are the same in
+  the qq and nn controls and with a wrong partner: the translator is acting as a small domain adapter
+  (it helps zh/de, hurts prose_2026 a little).
+- Gates close from 0.3 to ~0.10-0.23 by step ~400 and stay there: the readers learn to mostly shut
+  the partner out.
+- nn_mid peaks at 62.8 GB (allocator retries, ~15% slower); qq_mid 55.5, qn_mid 59.2.
+
+**2026-11-09, output-level headroom (scripts/pilot_headroom.py, no translator, 64 windows/domain):**
+each window is cut where both tokenizations have a clean boundary, and the two models' segment
+probabilities are mixed. The partner's predictions carry a lot the receiver lacks:
+- n gains -0.53 bits/char on zh (2.47 -> ~1.94) and -0.13 on maths from a mix weighted 0.9 to q.
+- A plain 50/50 mix gains both sides -0.02 to -0.05 on de, prose_2026 and code_repo; q gains
+  -0.019 on zh from a 0.9/0.1 mix too.
+- So the information is there and the translator isn't picking it up. The mixture is a reference
+  point, not a competitor (the claim is about information entering a model's own computation).
+- qn_all (adds a 95% depth link) is training on 43:00 to test whether the late layer is what's missing.
+
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
   it). Pick an off-the-shelf small MoE pair that fits the CMPs, verify the registry against the real

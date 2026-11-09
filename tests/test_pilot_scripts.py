@@ -82,3 +82,16 @@ def test_scripts_end_to_end(tmp_path):
         assert s["a"]["minus_solo"]["fused"]["n_docs"] == 2  # bootstrap over documents
     out = run(["scripts/pilot_audit.py", str(cfg), "tiny_qn", "2", "60"], env)
     assert "AUDIT-PASS tiny_qn" in out
+    out = run(["scripts/pilot_headroom.py", str(cfg), "tiny_qn"], env)
+    assert "HEADROOM-DONE tiny_qn" in out
+    hr = json.loads((tmp_path / "out/tiny_qn/headroom.json").read_text())
+    for d in ("dx", "dy"):
+        r = hr["domains"][d]
+        assert r["n_windows"] == 4 and r["n_docs"] == 2 and 0 < r["coverage"] <= 1
+        for i, (a, b) in enumerate(zip(r["rows"]["solo_a"], r["rows"]["solo_b"])):
+            assert a[1] == b[1] > 0  # same chars for every method
+            for w in hr["weights"]:  # -log of a mixture <= the mixture of -logs (per segment, so per window)
+                assert r["rows"][f"mix{w}"][i][0] <= w * a[0] + (1 - w) * b[0] + 1e-9
+            assert r["rows"]["oracle"][i][0] <= min(a[0], b[0]) + 1e-9
+            assert min(a[0], b[0]) - 1e-9 <= r["rows"]["bma"][i][0] <= min(a[0], b[0]) + 1 + 1e-9
+        assert set(r["diffs"]) >= {"mix0.5-solo_a", "mix0.5-solo_b", "oracle-solo_a"}

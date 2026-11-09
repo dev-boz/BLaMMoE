@@ -51,16 +51,41 @@ def first_char_columns(tokenizers: list, sizes: list[int]) -> tuple[list[torch.T
 def shared_boundaries(va: TokView, vb: TokView, skip_chars: int) -> list[tuple[int, int]]:
     """(input position in A, input position in B) pairs that have read exactly the same chars
     c >= skip_chars, and whose next tokens both start cleanly at c."""
-    def clean(v: TokView) -> dict[int, int]:
-        out = {}
-        for t in range(len(v.ids) - 1):
-            e, (s1, e1) = v.offsets[t][1], v.offsets[t + 1]
-            if e >= skip_chars and s1 == e and e1 > s1:
-                out[e] = t
+    ca, cb = _clean_ends(va, skip_chars), _clean_ends(vb, skip_chars)
+    return [(ca[c], cb[c]) for c in sorted(ca.keys() & cb.keys())]
+
+
+def _clean_ends(v: TokView, skip_chars: int) -> dict[int, int]:
+    """char c >= skip_chars -> the input position t whose token ends at c, where token t+1 starts at c."""
+    out = {}
+    for t in range(len(v.ids) - 1):
+        e, (s1, e1) = v.offsets[t][1], v.offsets[t + 1]
+        if e >= skip_chars and s1 == e and e1 > s1:
+            out[e] = t
+    return out
+
+
+def shared_segments(va: TokView, vb: TokView, skip_chars: int) -> list[tuple[list[int], list[int], int]]:
+    """Cut a window at every char where both tokenizations have a clean boundary (``shared_boundaries``,
+    plus the end of the text if both end a token there). Per segment: (A's token indices, B's token
+    indices, chars), the tokens that spell exactly that segment's chars in each tokenization, so either
+    model's probability of the segment given the text so far is the product of those tokens'
+    probabilities. Zero-width tokens are left out, as in scoring. Only used for the output-level
+    mixture reference (``scripts/pilot_headroom.py``)."""
+    def cuts(v: TokView) -> dict[int, int]:
+        out = _clean_ends(v, skip_chars)
+        real = [t for t in range(len(v.ids)) if v.offsets[t][1] > v.offsets[t][0]]
+        if real and v.offsets[real[-1]][1] == v.text_len >= skip_chars:
+            out[v.text_len] = real[-1]
         return out
 
-    ca, cb = clean(va), clean(vb)
-    return [(ca[c], cb[c]) for c in sorted(ca.keys() & cb.keys())]
+    ca, cb = cuts(va), cuts(vb)
+    cs = sorted(ca.keys() & cb.keys())
+
+    def toks(v: TokView, t0: int, t1: int) -> list[int]:
+        return [t for t in range(t0 + 1, t1 + 1) if v.offsets[t][1] > v.offsets[t][0]]
+
+    return [(toks(va, ca[c0], ca[c1]), toks(vb, cb[c0], cb[c1]), c1 - c0) for c0, c1 in zip(cs, cs[1:])]
 
 
 def _char_probs(rows: torch.Tensor, fc: torch.Tensor, n_cols: int) -> torch.Tensor:

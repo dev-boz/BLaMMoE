@@ -174,6 +174,28 @@ def test_shared_boundaries_and_first_chars(toks):
     assert fcs[0][hello] == fcs[1][tb("Hello")["input_ids"][0]] != 0  # same 'H' column in both
 
 
+def test_shared_segments_spell_the_same_chars_in_both_tokenizations(toks):
+    ta, tb = toks
+    text = "Hello  world, 数学 test. Ünïcode ok"
+    va, vb = data.tokenize(ta, text), data.tokenize(tb, text)
+    segs = evaluate.shared_segments(va, vb, skip_chars=3)
+    assert len(segs) > 2
+    spans, overlaps = [], 0
+    for ia, ib, n in segs:
+        sa = (va.offsets[ia[0]][0], va.offsets[ia[-1]][1])
+        sb = (vb.offsets[ib[0]][0], vb.offsets[ib[-1]][1])
+        assert sa == sb and sa[1] - sa[0] == n  # same chars in both
+        for v, ix in ((va, ia), (vb, ib)):  # tokens cover the segment in order, no gap (byte pieces may overlap)
+            assert all(v.offsets[u][0] <= v.offsets[t][1] <= v.offsets[u][1] for t, u in zip(ix, ix[1:]))
+            overlaps += sum(v.offsets[u][0] < v.offsets[t][1] for t, u in zip(ix, ix[1:]))
+        spans.append(sa)
+    assert all(e == s for (_, e), (s, _) in zip(spans, spans[1:]))  # segments touch end to end
+    cuts = {va.offsets[a][1] for a, _ in evaluate.shared_boundaries(va, vb, 3)}
+    assert spans[0][0] == min(cuts) and {s for s, _ in spans[1:]} | {spans[0][0]} == cuts
+    assert spans[-1][1] == len(text)  # runs to the end of the text
+    assert overlaps  # the text has a char split into overlapping byte tokens (Nemotron's 数学)
+
+
 # --------------------------------------------------------------------------- leak audit
 def test_audit_passes_safe_pair_and_catches_unsafe_writer_ends(toks, real_pair):
     ta, tb = toks
