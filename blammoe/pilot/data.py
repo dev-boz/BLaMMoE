@@ -93,16 +93,19 @@ def lm_loss(logits: torch.Tensor, batch: PilotBatch) -> torch.Tensor:
     return F.cross_entropy(lg.flatten(0, 1), batch.targets.flatten(), ignore_index=-100)
 
 
-def doc_bits(logits: torch.Tensor, batch: PilotBatch, skip_chars: int = 64) -> list[list[float]]:
-    """Per window [bits, chars] over the scored span (float64 on CPU, scored rows only)."""
+def doc_bits(logits: torch.Tensor, batch: PilotBatch, skip_chars: int = 64, chunk: int = 256) -> list[list[float]]:
+    """Per window [bits, chars] over the scored span. Float64 log-softmax of the scored rows, done on
+    the logits' device ``chunk`` rows at a time (GPU memory), so only the target log-probs leave it."""
     out = []
     for i, v in enumerate(batch.views):
         ts, start = scored_positions(v.offsets, skip_chars)
-        t = torch.tensor(ts)
-        rows = logits[i, (t - 1).to(logits.device)].cpu().double()
-        lp = torch.log_softmax(rows, dim=-1)
-        nats = -lp[torch.arange(len(ts)), torch.tensor(v.ids)[t]].sum().item()
-        out.append([nats / math.log(2), v.text_len - start])
+        t = torch.tensor(ts, device=logits.device)
+        tgt = torch.tensor(v.ids, device=logits.device)[t]
+        nats = torch.zeros((), dtype=torch.float64, device=logits.device)
+        for s in range(0, len(ts), chunk):
+            lp = torch.log_softmax(logits[i, t[s:s + chunk] - 1].double(), dim=-1)
+            nats -= lp.gather(1, tgt[s:s + chunk, None]).sum()
+        out.append([nats.item() / math.log(2), v.text_len - start])
     return out
 
 

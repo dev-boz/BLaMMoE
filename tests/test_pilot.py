@@ -82,6 +82,9 @@ def test_doc_bits_match_the_solo_scorer():
         n = len(v.ids) - 1
         want = bpc.doc_bits(torch.cat([logits[i, :n], torch.zeros(1, 10)]), torch.tensor(v.ids), v.offsets, len(t), 3)
         assert rows[i] == pytest.approx(list(want))
+    for chunk in (1, 4):  # scoring a few rows at a time changes only the float64 summation order
+        got = data.doc_bits(logits, b, skip_chars=3, chunk=chunk)
+        assert [x for r in got for x in r] == pytest.approx([x for r in rows for x in r], rel=1e-12)
 
 
 def test_links_at_depths():
