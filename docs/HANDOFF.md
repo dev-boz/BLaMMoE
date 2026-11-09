@@ -212,7 +212,14 @@ reading.**
   token's start) feeds `make_batch`, the audit and `state_ages`. The audit's prefix now comes from
   decoding the reader's token bytes (`audit.consumed_chars`), not from offsets, so it is an independent
   check: with offset ends patched back in, it fails (test). The two agree at all 41.7k positions of a
-  sample of real eval windows, both tokenizers.
+  sample of real eval windows, both tokenizers (Astra: 201k positions, no counterexample).
+- Astra review 5 (results/pilot_qn/astra_review5.md) caught a false PASS in my first version of that
+  check: decoding with U+FFFD replacement lets an unfinished char match a literal U+FFFD in the text
+  ("A\ufffd然 x": old decode PASS, a strict reference fails 2 Nemotron positions by 0.96). Now
+  `consumed_chars` rebuilds the token bytes (`audit.token_bytes`, byte-level alphabet) and decodes them
+  strictly and incrementally, and raises if they are not a prefix of the text; negative control added.
+  A PASS certifies the checkpoint under the corrected runtime on the audit texts, not the old-ends
+  training or eval; the pilot metrics should be re-evaluated under the corrected ends.
 - My framing was wrong in one place: the legal-headroom gains (n reading q: zh -0.010, maths -0.013)
   are already per ALL scored chars. Within the ~5% of chars that are eligible that is about -0.19
   bits/char, so fresh partner predictions are worth a lot where they exist. Astra: the eval cannot see a

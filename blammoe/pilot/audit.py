@@ -53,14 +53,45 @@ def _fill(rows: list[list[int]], fill: int) -> torch.Tensor:
     return out
 
 
+def _byte_level_table() -> dict[str, int]:
+    """The GPT-2 byte-level alphabet (char standing for each byte -> byte), as both pilot tokenizers use."""
+    keep = [*range(ord("!"), ord("~") + 1), *range(ord("¡"), ord("¬") + 1), *range(ord("®"), ord("ÿ") + 1)]
+    chars, n = list(keep), 0
+    for x in range(256):
+        if x not in keep:
+            keep.append(x)
+            chars.append(256 + n)
+            n += 1
+    return {chr(c): x for x, c in zip(keep, chars)}
+
+
+_BYTES = _byte_level_table()
+
+
+def token_bytes(tokenizer, ids: list[int]) -> bytes:
+    """The UTF-8 bytes a byte-level tokenizer's ``ids`` spell (special tokens spell none). Raises for a
+    token outside the byte-level alphabet rather than guess."""
+    special = set(tokenizer.all_special_ids)
+    out = bytearray()
+    for i, tok in zip(ids, tokenizer.convert_ids_to_tokens(ids)):
+        if i in special:
+            continue
+        try:
+            out += bytes(_BYTES[ch] for ch in tok)
+        except KeyError as e:
+            raise ValueError(f"token {i} {tok!r} is not byte-level") from e
+    return bytes(out)
+
+
 def consumed_chars(tokenizer, ids: list[int], text: str) -> int:
-    """Whole chars of ``text`` that ``ids`` (a prefix of its tokenization) spell: the longest prefix
-    of ``text`` the decoded bytes start with (an unfinished char decodes to U+FFFD and drops)."""
-    s = tokenizer.decode(ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
-    k = len(s)
-    while k and not text.startswith(s[:k]):
-        k -= 1
-    return k
+    """Whole chars of ``text`` that ``ids`` (a prefix of its tokenization) spell, from their bytes: a
+    strict incremental UTF-8 decode, so the bytes of an unfinished char are held back, not decoded to
+    U+FFFD (which a text may itself contain). Raises if the bytes are not a prefix of ``text``."""
+    import codecs
+    s = codecs.getincrementaldecoder("utf-8")("strict").decode(token_bytes(tokenizer, ids), final=False)
+    if not text.startswith(s):
+        raise ValueError(f"tokens spell {s[-20:]!r}, not a prefix of the text")
+    return len(s)
 
 
 @torch.no_grad()

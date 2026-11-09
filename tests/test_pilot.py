@@ -32,7 +32,8 @@ TEXTS = [
     "if (a != b) {\n\ty = a  +  b;\n}\n\n// two  spaces   here    ",
     "Short one.   With   gaps and\ttabs\t\tand a long-ish tail of words.",
 ]
-BYTE_TEXT = "A١٢٣ und Ⅰ Ⅱ x, 数学 ok"  # chars a byte-level tokenizer may split into pieces
+BYTE_TEXT = "A١٢٣ und Ⅰ Ⅱ x, 数学 ok A\ufffd然 x"  # chars a byte-level tokenizer may split into pieces;
+# U+FFFD is in the text itself, so an unfinished char that decodes to it must not count as read
 
 
 def tiny_pair(vocab_a=97, vocab_b=97, gate=0.0, links=((0, 1), (1, 3)), rel_ends="closed"):
@@ -267,6 +268,9 @@ def test_reader_ends_stop_before_a_char_read_only_in_part(toks):
     # Qwen spells each Arabic-Indic digit as two byte pieces, Nemotron as one token
     assert [o for o in va.offsets[1:3]] == [(1, 2), (1, 2)] and vb.offsets[1] == (1, 2)
     assert data.reader_ends(va.offsets)[1:4] == [1, 2, 2]
+    fffd = BYTE_TEXT.index("\ufffd")  # Nemotron splits its bytes EF | BF | BD+然 into 3 tokens
+    part = [t for t, (s, e) in enumerate(vb.offsets) if s <= fffd < e and data.reader_ends(vb.offsets)[t] <= fffd]
+    assert len(part) >= 2  # ... and has read none of it after the first two
     for tk, v in ((ta, va), (tb, vb)):  # agrees with the decoded bytes at every position
         got = [audit.consumed_chars(tk, v.ids[:t + 1], BYTE_TEXT) for t in range(len(v.ids))]
         assert got == data.reader_ends(v.offsets)
@@ -287,6 +291,10 @@ def test_audit_catches_a_reader_end_inside_a_char(toks, real_pair, monkeypatch):
     monkeypatch.setattr(audit, "reader_ends", offset_ends)
     bad = audit.causality_gate(pair, [BYTE_TEXT], ta, tb, pa, pb, tol=1e-10, batch=16)
     assert not bad["ok"] and bad["a"]["n_bad"] > 0, bad
+    # a literal U+FFFD: a decode that turns Nemotron's unfinished bytes into U+FFFD would match the
+    # text and pass this (Astra review 5); the strict byte decode does not
+    bad = audit.causality_gate(pair, ["A\ufffd然 x"], ta, tb, pa, pb, tol=1e-10, batch=16)
+    assert not bad["ok"] and bad["b"]["n_bad"] > 0, bad
 
 
 def test_audit_passes_safe_pair_and_catches_unsafe_writer_ends(toks, real_pair):
