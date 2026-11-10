@@ -453,9 +453,22 @@ results in `results/toy_ab_gate/<unit>/fresh_{stale,fresh}_*.{json,log,pt}`.
   states A leans on B (wrong partner +0.08 to +0.13) and the gain comes mainly through link 3, as in
   the char pair. It is still a third of what A gets from the char partner A' (-0.19): the rest of the
   tokenizer gap is not staleness.
-- Follow-up started 02:26 (same night): the same on links 0-2 only (`config_fresh012.yaml` in each
-  unit, variant ab_experts_012_rel_safe_text_ga3; outputs `fresh012_*_run.log`): does fresh help
-  without the last-layer link?
+- Follow-up, links 0-2 only (no last-layer link; `config_fresh012.yaml` in each unit, variant
+  ab_experts_012_rel_safe_text_ga3, outputs `fresh_{stale,fresh}_ab_experts_012_*`, `fresh012_*_run.log`).
+  A on held-out prose, bits/char, fused minus alone (seeds 0 / 1 / 2):
+
+  | | real pair b | control k | wrong partner minus alone (b) | fused minus wrong (b) | link-2 gate (b) |
+  |---|---|---|---|---|---|
+  | stale | -0.047 / -0.037 / -0.041 | -0.030 / -0.026 / -0.031 | -0.009 / +0.002 / -0.010 | -0.038 / -0.039 / -0.031 | 0.10 / 0.15 / 0.17 |
+  | fresh | -0.069 / -0.051 / -0.061 | not run | +0.027 / -0.002 / +0.010 | -0.096 / -0.049 / -0.070 | 0.18 / 0.15 / 0.18 |
+
+  Fresh minus stale on the real pair: -0.022 [-0.036, -0.006], -0.014 [-0.025, -0.005], -0.020
+  [-0.027, -0.012] (paired bootstrap over 48 prose documents). Code unchanged (+-0.01).
+  So fresh helps without the last-layer link too, in all three seeds, but less (about -0.02 against
+  -0.03 to -0.06 with link 3), and with far less leaning on the partner (wrong partner +0.03 at most
+  against +0.08 to +0.13). Links 0-2 fresh (-0.05 to -0.07) beats links 0-3 stale (-0.05 to -0.06)
+  only narrowly. The fresh control k on links 0-2 was not run (on links 0-3 fresh moved it by -0.005),
+  so "beyond control" here is fresh b against stale k: about -0.03 against -0.01 for stale.
 - What this suggests for the pilot (not built, owner to decide): let the bus offer partner states that
   have read the reader's prefix. At training time that is one partner run per reader position
   (toy: 16 x 256 prefixes per step, 0.7 s); for the pilot only the open pre-token's provisional tokens
