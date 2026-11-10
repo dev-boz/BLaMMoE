@@ -58,13 +58,14 @@ and several agreeing counts for more than one strong reviewer.
 
 ## START HERE (next session, from 2026-11-04)
 
-**Prompt for the next session (2026-11-10 evening):**
-> Resume BLaMMoE: read docs/HANDOFF.md "START HERE", the "2026-11-10 evening" entry. The probe fit is
-> redesigned (low rank, step-level early stop, 3 fit seeds) and reviewed (Astra review 8); on the old
-> 4.3k-sample cache it is still noise. The round-2 plan (probe_nq_zh2, 36,000 train samples) is built and
-> waits for a GPU collect (ask first: ~2.5 h Qwen donor on one CMP, ~15 min Nemotron reader on the
-> other, `--check` first). Before fitting it, do the CPU to-dos listed in that entry. Pin
-> CUDA_VISIBLE_DEVICES; mount the Data drive by LABEL; don't push without asking.
+**Prompt for the next session (2026-11-10 night):**
+> Resume BLaMMoE: read docs/HANDOFF.md "START HERE", the "2026-11-10 night" entry. The freshness probe
+> round 2 (probe_nq_zh2, 32.4k train samples, 5 fit seeds) is a clean null: fresh = stale = receiver =
+> base within ~0.001 bits/token, and the adapters learn almost nothing at all, donor or not. So the
+> probe can't yet read a donor state at this data size; pick the next step with the owner (options in
+> that entry: a known-answer check of the probe, a vocabulary-space bridge, or back down the size
+> ladder). CPU first; ask before any GPU job; pin CUDA_VISIBLE_DEVICES; mount the Data drive by LABEL;
+> don't push without asking.
 
 **Older prompt (2026-11-04):** resume from docs/toy-char-gate4-results.md (toy both-open runs done).
 
@@ -320,7 +321,8 @@ results/pilot_qn/astra_review8.md): works mechanically, the old cache is still t
   5%). Collection is a GPU job (ask first): Qwen donor ~2.5 h on one CMP (v1 ran ~0.2 s per prefix),
   Nemotron reader ~15 min on the other; run `--check` first. The fit on CPU would take many hours
   (~2.3 s/step with the 131k-token head, 15 fits); on a GPU it is minutes, so ask for that too.
-- CPU to-dos before reading a round-2 result (from Astra review 8, not built yet):
+- CPU to-dos before reading a round-2 result (from Astra review 8; the first three were built the same
+  evening as `scripts/pilot_probe_report.py`, see the next entry):
   - uncertainty over fit seeds as well as documents (resample seeds and document clusters together),
     and more than 3 seeds before claiming a small effect;
   - report the eval split by prefix length: eval windows are ~2x as long as train windows (mean prefix
@@ -329,6 +331,45 @@ results/pilot_qn/astra_review8.md): works mechanically, the old cache is still t
   - stale (full windows) and fresh (length-sorted prefixes) are batched differently: measure the
     same-state difference through one fixed adapter before trusting millibit gains;
   - the eval set is still the same 64 sources that have already been looked at.
+
+**2026-11-10 night, probe round 2 collected and fitted on the GPUs (owner OK): a clean null, and the
+adapters learn almost nothing.** `results/pilot_qn/probe_nq_zh2/` (probe.json, probe_report.json, logs).
+- Collection: Qwen donor on 43:00, 36,000 train + 3072 eval prefixes in 1 h 51 min (peak 25.8 GB, one
+  allocator retry); Nemotron reader on 42:00 in 12 min. Batch checks as in round 1 (bf16 batch-shape
+  noise). Fit on 42:00: 25 fits + overfit checks in 7 min (CPU would have been most of a day).
+- Fit (32,400 train / 3600 val / 3072 eval samples, 5 fit seeds): the best step is ~250 (one pass),
+  val improves only 0.001-0.002 nats (1.8549 -> ~1.853) for every adapter and then rises while train
+  keeps falling. Seed noise is now small (per-seed differences mostly within +-0.0005 bits).
+- Eval, bits per reader token, intervals over seeds and documents (`scripts/pilot_probe_report.py`,
+  new: `probe.seed_doc_bootstrap`, each adapter vs base, prefix-length splits): receiver - base
+  -0.0004 [-0.0026, +0.0019]; fresh - base: slots -0.0001 [-0.0031, +0.0031], resid -0.0006
+  [-0.0032, +0.0021]; fresh - stale: slots +0.0002 [-0.0016, +0.0025], resid +0.0001 [-0.0007, +0.0008];
+  fresh - wrong: slots -0.0004, resid -0.0003, both across 0. The same on the stale split, at age 0,
+  and on prefixes no longer than the train ones ("matched", 1483 samples). The one interval that just
+  excludes 0 is fresh_resid - wrong on matched (-0.0009 [-0.0022, -0.0000], all 5 seeds negative): about
+  a thousandth of a bit, one of ~70 comparisons, not a finding.
+- Reading: this is a null on "a small adapter at the reader's last hidden state can use a Qwen state,
+  fresh or stale, given 32k zh samples". It is still not a null on freshness, because nothing was
+  learned from the donor at all: the fresh final residual holds Qwen's own next-token prediction (worth
+  ~-0.19 bits/char where legal, -0.53 as a full-text mix), and the adapter can't turn it into Nemotron's
+  tokens. Doing that needs a dictionary between two vocabularies (Qwen's unembedding to Nemotron's
+  131k-token head), which 32k samples and rank 32 can't supply. The same may be what limits the bus
+  translators (500 steps x 8 windows). Opinion, not shown yet.
+- Options for the next step (owner to pick; all start on CPU with these caches):
+  1. Known-answer check of the probe: feed the adapter a carrier that certainly helps (e.g. Qwen's
+     probability of the true next char(s), or Nemotron's own target embedding with noise) and see how
+     much signal it needs before the fit finds it. Tells us whether the probe can detect anything.
+  2. Vocabulary-space bridge: don't learn the dictionary, build it. Push the fresh Qwen residual through
+     Qwen's own head, map token probabilities to Nemotron tokens by shared spelling (first char/bytes),
+     and give the adapter that as a few extra logit-space features (a learned scale and gate only).
+     This is the legal-headroom mixture moved inside the reader's head, so fresh vs stale can finally
+     be compared on something learnable. Needs donor logits cached: a new, cheap collect (ask).
+  3. Many more samples (all domains, 300k+) for the same probe: ~15+ GPU hours, and no reason yet to
+     think it would cross the dictionary problem.
+  4. Back down the size ladder: the toy A-B (char vs BPE) pair showed the same tokenizer-crossing gap
+     (~0.017 bits/char); test the vocabulary-space bridge there first, where runs take minutes.
+- Not done: the same-state check through one fixed adapter (stale vs fresh batching) and a fresh eval
+  set (the 64 zh eval sources have now been looked at twice). Neither matters while everything is 0.
 
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
