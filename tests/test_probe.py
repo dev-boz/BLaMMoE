@@ -196,3 +196,28 @@ def test_seed_doc_bootstrap_covers_the_trainer_noise():
     assert r["diff"] == pytest.approx(0.5 / L) and r["lo"] < r["diff"] < r["hi"] and r["lo"] > 0
     r = probe.seed_doc_bootstrap(x1, y[:1], docs, keep=list(range(20)))
     assert r["diff"] == r["lo"] == r["hi"] == pytest.approx(1.0 / L) and r["n_groups"] == 5
+
+
+def test_planted_carrier_is_found_by_the_fit_and_scales_with_alpha():
+    gen = torch.Generator().manual_seed(0)
+    w = torch.randn(6, 8, generator=gen)
+    t, tv = torch.randint(0, 6, (800,), generator=gen), torch.randint(0, 6, (300,), generator=gen)
+    x, xv = torch.randn(800, 8, generator=gen), torch.randn(300, 8, generator=gen)
+    idx = lambda n: torch.full((n, 1), -1)  # noqa: E731
+    c0 = probe.planted_carrier(w, t, 12, 0.0, 5.0, seed=1)
+    c3 = probe.planted_carrier(w, t, 12, 3.0, 5.0, seed=1)
+    assert c0.shape == (800, 1, 12) and float(c0.norm(dim=-1).mean()) == pytest.approx(5.0, rel=0.1)
+    same = t[:, None] == t[None]  # the planted part depends only on the target, with norm alpha * scale
+    d = (c3 - c0)[:, 0]
+    assert torch.allclose(d.norm(dim=-1), torch.full((800,), 15.0), rtol=1e-4)
+    assert torch.allclose((d[:, None] - d[None]).norm(dim=-1)[same], torch.zeros(int(same.sum())), atol=1e-4)
+    got = {}
+    for alpha in (0.0, 3.0):
+        torch.manual_seed(0)
+        ad = probe.ProbeAdapter(8, 12, 3, d=16, heads=2)
+        probe.fit_adapter(ad, (x, probe.planted_carrier(w, t, 12, alpha, 5.0, seed=1), idx(800), t), w, None,
+                          steps=400, lr=1e-2, batch=64, seed=0)
+        got[alpha] = float(probe.adapter_nats(ad, xv, probe.planted_carrier(w, tv, 12, alpha, 5.0, seed=2), idx(300), tv, w, None).mean())
+    base = float(probe.adapter_nats(None, xv, None, None, tv, w, None).mean())
+    # pure noise only lets the reader path learn the target prior; the planted answer is found
+    assert got[3.0] < 0.05 * got[0.0] and 0.7 * base < got[0.0] <= base

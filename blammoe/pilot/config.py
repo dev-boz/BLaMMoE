@@ -60,6 +60,8 @@ class ProbeSpec:
     lr: float = 1.0e-4
     batch: int = 128
     run_batch: int = 8  # windows / prefixes per model forward when collecting
+    known_alphas: list = field(default_factory=lambda: [0.0, 0.1, 0.3, 1.0, 3.0])  # scripts/pilot_probe_known.py: planted
+    known_d: list = field(default_factory=lambda: [32, 256])  # signal-to-noise ratios and donor-path ranks to try
 
 
 @dataclass

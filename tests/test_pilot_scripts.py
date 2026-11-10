@@ -169,7 +169,7 @@ def test_probe_script_end_to_end(tmp_path):
         "probes": [{"name": "tiny_probe", "reader": "n", "donor": "q", "depth": 0.5, "train_windows": 4,
                     "train_per_window": 5, "eval_windows": 4, "eval_per_window": 4, "d": 16, "heads": 2,
                     "d_mlp": 4, "dropout": 0.0, "steps": 6, "val_every": 2, "patience": 2, "warmup": 2, "fit_seeds": [0, 1],
-                    "overfit_steps": 4, "lr": 1e-3, "batch": 8, "run_batch": 3}],
+                    "overfit_steps": 4, "known_alphas": [0.0, 3.0], "known_d": [16, 8], "lr": 1e-3, "batch": 8, "run_batch": 3}],
     }))
     env = {**os.environ, "HF_HOME": HF_HOME, "HF_HUB_OFFLINE": "1", "CUDA_VISIBLE_DEVICES": "", "PYTHONPATH": str(ROOT)}
     for key, hf_id in (("q", QWEN), ("n", NEMO)):
@@ -212,6 +212,18 @@ def test_probe_script_end_to_end(tmp_path):
     donor = torch.load(od / "donor.pt", weights_only=False)
     assert donor["eval"]["fresh"]["slots"].shape[0] == n_eval and donor["eval"]["stale"]["idx"].shape[0] == n_eval
     assert donor["stamp"]["plan_hash"] == plan["hash"]
+    # the known-answer check and the vocabulary-space bridge run on the same caches
+    out = run(["scripts/pilot_probe_known.py", str(cfg), "tiny_probe"], env)
+    assert "KNOWN-DONE tiny_probe" in out
+    known = json.loads((od / "known.json").read_text())
+    assert len(known["runs"]) == 2 * 2 * 2  # known_d x known_alphas x fit seeds
+    out = run(["scripts/pilot_probe_bridge.py", str(cfg), "tiny_probe"], env)
+    assert "BRIDGE-DONE tiny_probe" in out
+    br = json.loads((od / "bridge.json").read_text())
+    assert br["n_eval"] == n_eval and {"all", "stale"} <= set(br["splits"]) and set(br["gates"]) == {"stale", "fresh"}
+    bn = torch.load(od / "bridge_nats.pt", weights_only=False)
+    assert set(bn["nats"]) == {"base", "stale", "fresh", "stale_wrong", "fresh_wrong"}
+    assert max(bn["known_len"]["fresh"]) <= 3  # a fresh state lacks at most the bytes of one unfinished char
     # the caches no longer match: another donor depth, then a new plan (another sampling seed)
     c = json.loads(cfg.read_text())
 

@@ -322,3 +322,16 @@ def seed_doc_bootstrap(x: torch.Tensor, y: torch.Tensor, groups: list[str], keep
     return {"diff": float(G.sum(1).mean() / c.sum()), "lo": float(stat.quantile(alpha / 2)),
             "hi": float(stat.quantile(1 - alpha / 2)), "per_seed": [float(v) for v in G.sum(1) / c.sum()],
             "n": len(keep), "n_groups": len(names), "n_seeds": d.shape[0]}
+
+
+def planted_carrier(w: torch.Tensor, target: torch.Tensor, d_donor: int, alpha: float, scale: float,
+                    seed: int, proj_seed: int = 0) -> torch.Tensor:
+    """A donor state with a known answer in it, [n, 1, d_donor]: Gaussian noise of norm ~``scale`` plus
+    ``alpha * scale`` times the unit direction of the true next token's head row, pushed through a fixed
+    random projection (``proj_seed``) into the donor's width. alpha is the signal-to-noise norm ratio;
+    0 = pure noise. Asks what the probe can find when the answer is certainly there (the known-answer
+    check, docs/HANDOFF.md 2026-11-10 night); ``seed`` draws the noise (use another for eval)."""
+    P = torch.randn(w.shape[1], d_donor, generator=torch.Generator().manual_seed(proj_seed), dtype=torch.float32)
+    sig = F.normalize(w[target.cpu()].float().cpu() @ P, dim=-1)
+    noise = torch.randn(len(target), d_donor, generator=torch.Generator().manual_seed(seed)) / math.sqrt(d_donor)
+    return (scale * (alpha * sig + noise))[:, None]
