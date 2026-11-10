@@ -371,6 +371,63 @@ adapters learn almost nothing.** `results/pilot_qn/probe_nq_zh2/` (probe.json, p
 - Not done: the same-state check through one fixed adapter (stale vs fresh batching) and a fresh eval
   set (the 64 zh eval sources have now been looked at twice). Neither matters while everything is 0.
 
+**2026-11-10/11 overnight (owner: "use the GPUs, toy tests welcome"): the probe is not blind, and a built
+dictionary gets a fresh Qwen state into Nemotron; a stale state's next-token prediction is worth ~0.**
+All under `results/pilot_qn/probe_*/` (known.log/json, bridge.log/json, bridge_nats.pt); reviews
+`astra_review9.md`. Commits 8717a81, 7a06f56, f13bfb6 (local).
+- **Known-answer check** (`scripts/pilot_probe_known.py`, `probe.planted_carrier`; probe_nq_zh2's reader
+  cache, 5 fit seeds): the donor state is replaced by noise plus the true next token's head row through
+  a fixed random projection. Eval bits/token minus base (wrong carrier in brackets), rank 32 / rank 256:
+  signal 0x noise +0.0001 / -0.0009; 0.1x -0.16 (+0.59) / -0.27 (+1.07); 0.3x -1.10 / -1.86;
+  1x -2.22 / -2.51; 3x -2.40 / -2.56. So the fit finds a linearly readable signal a tenth the size of the
+  noise. My "it can't learn a dictionary from 32k samples" reading of round 2 was too strong. Astra: this
+  shows detection of a signal aligned with the reader's head, not sensitivity to any Qwen representation.
+- **Vocabulary-space bridge** (`blammoe/pilot/vocab_bridge.py`, `scripts/pilot_probe_bridge.py`): the
+  cached donor final residual goes through the donor's own head; its top-128 next tokens are conditioned
+  on the bytes the reader has read beyond the donor state and matched to reader tokens by byte-prefix
+  compatibility; reader logits += g * log(m + eps), two fitted numbers. Bits per reader token, eval,
+  CIs over documents (wrong donor = another source's donor prediction, conditioned on this sample's
+  known bytes, CIs over source pairs):
+
+  | probe (reader <- donor, domain) | base | fresh - base | stale - base | fresh - wrong donor |
+  |---|---|---|---|---|
+  | probe_nq_zh2 (n <- q, zh) | 2.656 | -0.1205 [-0.151, -0.090] | -0.0025 [-0.0075, +0.0031] | -0.1298 [-0.162, -0.096] |
+  | probe_nq_maths (n <- q, maths) | 1.647 | -0.1694 [-0.218, -0.120] | -0.0132 [-0.022, -0.004] | -0.3286 [-0.403, -0.254] |
+  | probe_qn_de (q <- n, de) | 2.255 | -0.0127 [-0.020, -0.006] | -0.0042 [-0.011, +0.002] | -0.0163 [-0.024, -0.009] |
+  | probe_qn_zh (q <- n, zh) | 2.755 | -0.0023 [-0.0032, -0.0013] | -0.0014 [-0.0038, +0.0013] | -0.0024 [-0.0033, -0.0016] |
+
+  The first honest, partner-specific transfer at pilot size, and it follows the solo strengths (Qwen
+  helps Nemotron a lot on zh and maths; Nemotron helps Qwen a little on de, hardly on zh). Stale through
+  the fresh gate is the same as stale (-0.003 zh, -0.013 maths). On zh the fresh gain is there at every
+  age bucket (point estimates; age 0 and age 7 CIs cross 0), and stale is ~0 from age 2 on.
+- **What "stale ~ 0" means (Astra review 9, agreed):** the bridge uses only the donor's NEXT token. Once
+  the reader is 2+ chars ahead, that token is already inside the known bytes, so the evidence is flat by
+  construction. It says a stale state's next-token prediction is worth ~0, not that the stale state
+  holds nothing. A fair stale test needs evidence reaching the reader's next token (multi-token
+  continuation through the known bytes, which is just the fresh run, or a decoder trained on stale state
+  + known bytes).
+- **Injection into the hidden state** (same script, second part): the evidence as a point in the
+  reader's head space (head rows averaged with weights m above its floor), read by the probe's
+  `ProbeAdapter` (learned, low rank) which adds to the final hidden state. zh, 32.4k train samples, 5
+  seeds: fresh - base -0.0105 [-0.020, -0.001], fresh - wrong -0.0317 [-0.042, -0.021], stale - base
+  -0.0005. Real and partner-specific, but a tenth of the logit bridge, and a wrong donor now hurts
+  (+0.021). (A first version left the floor in the average and was an exact null.) The three small
+  probes have 2.9k train samples: their inject rows are uninformative (best step 0).
+- Astra review 9: no leak found (bytes, `known`, targets and stamps checked on all 3072 eval samples;
+  whole-char positions alone give -0.1297); numbers reproduced. One bug (range sentinel with no empty
+  spellings; not hit; fixed + test). Wrong-donor control now reconditioned; fixed-gate stale added.
+  Also fixed: Qwen's head has 151,936 rows for 151,669 tokens (`vocab_bytes(tok, size)`).
+- **Reading.** (1) The information is in the fresh final state and is cheap to use once the two
+  vocabularies are tied by spelling. (2) The learned adapters could not get it out of the same residual
+  (round 2), although they find a planted linear signal: going from Qwen's residual to Nemotron's token
+  space runs through Qwen's head, a softmax and a spelling table, which is not a low-rank map. (3) The
+  bus as built hands readers states that lag by a pre-token; whatever a stale state holds, its
+  next-token prediction is spent. This supports trying a bus whose partner has read the reader's prefix
+  (re-tokenise the open pre-token: only the provisional tail is re-run), but does not show it would
+  work through routed experts at middle layers, or what it costs. The bridge acts on logits, so it is
+  a reference like the mixture, not the project's claim (information entering the model's own
+  computation); the injection row is the first step toward that and it is small.
+
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
   it). Pick an off-the-shelf small MoE pair that fits the CMPs, verify the registry against the real
