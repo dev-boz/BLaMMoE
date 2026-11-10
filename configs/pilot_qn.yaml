@@ -44,4 +44,4 @@ probes:
   # stop, 3 fit seeds), validated every 50 steps so that patience (8 x 50 = 400 steps) covers a full pass
   # (~255 steps).
   - {name: probe_nq_zh2, reader: n, donor: q, domain: zh, depth: 0.5, train_windows: 3600, train_per_window: 10,
-     eval_per_window: 48, val_every: 50}
+     eval_per_window: 48, val_every: 50, fit_seeds: [0, 1, 2, 3, 4]}

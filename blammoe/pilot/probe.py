@@ -299,3 +299,26 @@ def summarize(nats: dict[str, torch.Tensor], sources: list[str], ages: list[int]
             r["diffs"][f"{x}-{y}"] = paired_bootstrap_diff(rows(x, g), rows(y, g))
         out[split] = r
     return out
+
+
+def seed_doc_bootstrap(x: torch.Tensor, y: torch.Tensor, groups: list[str], keep: list[int] | None = None,
+                       n_boot: int = 2000, alpha: float = 0.05, seed: int = 0) -> dict:
+    """Bits per reader token of condition x minus y, with a percentile CI that covers the trainer as
+    well as the documents (Astra review 8): ``x`` / ``y`` are [fit seeds, samples] nats, paired by seed
+    and sample; each draw resamples whole fit seeds and whole ``groups`` (source documents, or
+    ``pair_partner``'s source pairs for a wrong-donor comparison) independently. ``keep`` restricts to
+    some samples. With few seeds the interval is rough: read it next to the per-seed values."""
+    d = (x.double() - y.double()) / math.log(2)
+    keep = list(range(d.shape[1])) if keep is None else keep
+    names = list(dict.fromkeys(groups[i] for i in keep))
+    gi = torch.tensor([names.index(groups[i]) for i in keep])
+    G = torch.zeros(d.shape[0], len(names), dtype=torch.float64).index_add_(1, gi, d[:, keep])
+    c = torch.zeros(len(names), dtype=torch.float64).index_add_(0, gi, torch.ones(len(keep), dtype=torch.float64))
+    gen = torch.Generator().manual_seed(seed)
+    si = torch.randint(0, d.shape[0], (n_boot, d.shape[0]), generator=gen)
+    di = torch.randint(0, len(names), (n_boot, len(names)), generator=gen)
+    # per draw: the mean over the drawn seeds of (summed bits over the drawn groups / their tokens)
+    stat = torch.stack([G[si[b]][:, di[b]].sum(1).mean() / c[di[b]].sum() for b in range(n_boot)])
+    return {"diff": float(G.sum(1).mean() / c.sum()), "lo": float(stat.quantile(alpha / 2)),
+            "hi": float(stat.quantile(1 - alpha / 2)), "per_seed": [float(v) for v in G.sum(1) / c.sum()],
+            "n": len(keep), "n_groups": len(names), "n_seeds": d.shape[0]}

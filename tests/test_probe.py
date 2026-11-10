@@ -177,3 +177,22 @@ def test_fit_stops_early_and_restores_the_best_step():
     ad.train()
     with pytest.raises(ValueError):
         probe.adapter_nats(ad, xv, sv, idx(400), tv, w, None)
+
+
+def test_seed_doc_bootstrap_covers_the_trainer_noise():
+    """Two fit seeds that disagree in sign on every document: a document-only bootstrap of their mean
+    would be tight around 0.1 nats; resampling seeds as well gives an interval that spans both."""
+    n, docs = 40, [f"d{i // 4}" for i in range(40)]
+    y = torch.zeros(2, n, dtype=torch.float64)
+    x = torch.stack([torch.full((n,), 1.1, dtype=torch.float64), torch.full((n,), -0.9, dtype=torch.float64)])
+    r = probe.seed_doc_bootstrap(x, y, docs)
+    L = math.log(2)
+    assert r["diff"] == pytest.approx(0.1 / L) and r["per_seed"] == pytest.approx([1.1 / L, -0.9 / L])
+    assert r["lo"] == pytest.approx(-0.9 / L) and r["hi"] == pytest.approx(1.1 / L)
+    assert (r["n"], r["n_groups"], r["n_seeds"]) == (40, 10, 2)
+    # one seed, an effect in half of the documents: only the documents vary; ``keep`` restricts the samples
+    x1 = torch.tensor([[1.0] * 20 + [0.0] * 20], dtype=torch.float64)
+    r = probe.seed_doc_bootstrap(x1, y[:1], docs)
+    assert r["diff"] == pytest.approx(0.5 / L) and r["lo"] < r["diff"] < r["hi"] and r["lo"] > 0
+    r = probe.seed_doc_bootstrap(x1, y[:1], docs, keep=list(range(20)))
+    assert r["diff"] == r["lo"] == r["hi"] == pytest.approx(1.0 / L) and r["n_groups"] == 5
