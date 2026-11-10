@@ -14,9 +14,11 @@ collect donor: stale states (one run per window) and fresh states (one run per p
 at the MoE block nearest ``depth`` (routed slots) and the final residual -> donor.pt.
 collect reader: normed final hidden states, next tokens, solo nats, and the LM head -> reader.pt,
 head.pt. Each cache is stamped with the plan's hash and the model, and fit refuses a mismatch.
-fit: the adapters (receiver-only, stale/fresh x slots/resid), each trained with the best epoch on
-held-out train sources (``val_frac``) and also overfit on ``overfit_n`` train samples (can it fit at
-all?), scored on the eval samples with the correct donor and with wrong donors from disjoint source
+fit: the adapters (receiver-only, stale/fresh x slots/resid), each trained once per ``fit_seeds`` (init
+and batch order) with validation every ``val_every`` steps on held-out train sources (``val_frac``),
+early stop and the best step restored, and also overfit on ``overfit_n`` train samples (can it fit at
+all?). An adapter's score is its mean nats over the fit seeds (``seed_diffs``: the key differences per
+seed, to see the trainer noise the document bootstrap does not cover). Scored on the eval samples with the correct donor and with wrong donors from disjoint source
 pairs (``pair_seeds``; the first in the summary, the rest as a sensitivity check) -> probe.json
 (+ probe_nats.pt). ``base`` = the reader through the cached float32 head, ``native_solo`` = its own
 head at collection (bf16 on the real model); all adapters share the former. All under <out_dir>/<probe>/.
@@ -302,26 +304,45 @@ def fit(cfg, spec, out: Path) -> None:
                                                            .any(-1).double().mean())}
     nats = {"base": base, "native_solo": solo}
     pairings = {sd: probe.pair_partner(windows, {r["window"]: r["source"] for r in ev_rows}, sd) for sd in spec.pair_seeds}
+    make = lambda sd: (torch.manual_seed(sd),  # noqa: E731  (the same init for every adapter of a seed)
+                       probe.ProbeAdapter(xe.shape[-1], D["d"], D["n_experts"], spec.d, spec.heads, spec.d_mlp, spec.dropout).to(dev))[1]
+    seed_nats: dict[int, dict] = {sd: {} for sd in spec.fit_seeds}
     for name in ("receiver", "stale_slots", "fresh_slots", "stale_resid", "fresh_resid"):
-        torch.manual_seed(spec.seed)  # the same init for every adapter
-        ad = probe.ProbeAdapter(xe.shape[-1], D["d"], D["n_experts"], spec.d, spec.heads).to(dev)
-        res["fit"][name] = probe.fit_adapter(ad, part(name, tr_i), w, b, epochs=spec.epochs, lr=spec.lr, batch=spec.batch,
-                                             seed=spec.seed, track=part(name, sub_i), val=part(name, va_i))
         s, i = ce[name]
-        nats[name] = probe.adapter_nats(ad, xe, s, i, te, w, b)
-        for sd, (wrong, _) in pairings.items():
-            if name != "receiver":
-                wt = torch.tensor(wrong, device=dev)
-                nats[f"{name}_wrong" + ("" if sd == spec.pair_seeds[0] else f"@{sd}")] = probe.adapter_nats(ad, xe, s[wt], i[wt], te, w, b)
-        torch.manual_seed(spec.seed)
-        od = probe.ProbeAdapter(xe.shape[-1], D["d"], D["n_experts"], spec.d, spec.heads).to(dev)
-        h = probe.fit_adapter(od, part(name, sub_i), w, b, epochs=spec.overfit_epochs, lr=spec.lr,
-                              batch=spec.batch, seed=spec.seed, track=part(name, sub_i))
+        res["fit"][name] = []
+        for sd in spec.fit_seeds:
+            ad = make(sd)
+            res["fit"][name].append(probe.fit_adapter(
+                ad, part(name, tr_i), w, b, steps=spec.steps, lr=spec.lr, batch=spec.batch, seed=sd,
+                track=part(name, sub_i), val=part(name, va_i), weight_decay=spec.weight_decay,
+                val_every=spec.val_every, patience=spec.patience, warmup=spec.warmup))
+            seed_nats[sd][name] = probe.adapter_nats(ad, xe, s, i, te, w, b)
+            for pd, (wrong, _) in pairings.items():
+                if name != "receiver":
+                    wt = torch.tensor(wrong, device=dev)
+                    seed_nats[sd][f"{name}_wrong" + ("" if pd == spec.pair_seeds[0] else f"@{pd}")] = \
+                        probe.adapter_nats(ad, xe, s[wt], i[wt], te, w, b)
+        for k in seed_nats[spec.fit_seeds[0]]:
+            if k.split("_wrong")[0] == name:
+                nats[k] = torch.stack([seed_nats[sd][k] for sd in spec.fit_seeds]).mean(0)
+        h = probe.fit_adapter(make(spec.fit_seeds[0]), part(name, sub_i), w, b, steps=spec.overfit_steps, lr=spec.lr,
+                              batch=spec.batch, seed=spec.fit_seeds[0], track=part(name, sub_i),
+                              weight_decay=spec.weight_decay, val_every=spec.overfit_steps, warmup=spec.warmup)
         res["overfit"][name] = {"start": h["track"][0], "end": h["track"][-1]}
-        f = res["fit"][name]
-        print(f"{name}: val nats {f['val'][0]:.4f} -> {f['val'][f['best_epoch']]:.4f} (best epoch {f['best_epoch']}), "
+        fs = res["fit"][name]
+        val = lambda f, k: f["val"][f["steps"].index(k)]  # noqa: E731
+        print(f"{name}: val nats {fs[0]['val'][0]:.4f} -> " + ", ".join(f"{val(f, f['best_step']):.4f}" for f in fs)
+              + f" (best step {[f['best_step'] for f in fs]}, stopped {[f['stopped'] for f in fs]}), "
               f"overfit {spec.overfit_n}: {h['track'][0]:.4f} -> {h['track'][-1]:.4f}, eval bits "
               f"{float(nats[name].mean()) / 0.6931471805599453:.4f} ({time.time() - t0:.0f}s)", flush=True)
+    keys = [(f"{st}_{car}", other) for car in ("slots", "resid") for st in ("fresh", "stale")
+            for other in ("receiver", f"{st}_{car}_wrong")] + [(f"fresh_{car}", f"stale_{car}") for car in ("slots", "resid")]
+    keys.append(("receiver", "base"))
+    stale_i = torch.tensor([a > 0 for a in ages])
+    res["seed_diffs"] = {f"{x}-{y}": {split: [float(((seed_nats[sd][x] - seed_nats[sd].get(y, base))[m]).mean()) / 0.6931471805599453
+                                              for sd in spec.fit_seeds]
+                                      for split, m in (("all", torch.ones_like(stale_i)), ("stale", stale_i)) if m.any()}
+                         for x, y in keys}
     main_nats = {k: v for k, v in nats.items() if "@" not in k}
     res["summary"] = probe.summarize(main_nats, sources, ages, pairings[spec.pair_seeds[0]][1])
     res["pairing_sensitivity"] = {}
@@ -332,7 +353,7 @@ def fit(cfg, spec, out: Path) -> None:
         res["pairing_sensitivity"][sd] = {split: {k: v for k, v in r["diffs"].items() if "_wrong" in k} if r else None
                                           for split, r in sm.items()}
     (out / "probe.json").write_text(json.dumps(res))
-    torch.save({"nats": nats, "sources": sources, "ages": ages, "windows": windows}, out / "probe_nats.pt")
+    torch.save({"nats": nats, "seed_nats": seed_nats, "sources": sources, "ages": ages, "windows": windows}, out / "probe_nats.pt")
     for split, r in res["summary"].items():
         if r is None:
             continue
@@ -341,6 +362,9 @@ def fit(cfg, spec, out: Path) -> None:
               f"fresh_slots -recv {f('fresh_slots-receiver')} -stale {f('fresh_slots-stale_slots')} "
               f"-wrong {f('fresh_slots-fresh_slots_wrong')} | fresh_resid -recv {f('fresh_resid-receiver')} "
               f"-stale {f('fresh_resid-stale_resid')} -wrong {f('fresh_resid-fresh_resid_wrong')}", flush=True)
+    for k in ("fresh_slots-stale_slots", "fresh_resid-stale_resid", "fresh_slots-fresh_slots_wrong", "fresh_resid-fresh_resid_wrong"):
+        print(f"per fit seed, bits {k}: " + "; ".join(f"{split} " + " ".join(f"{v:+.4f}" for v in vs)
+                                                      for split, vs in res["seed_diffs"][k].items()), flush=True)
     print(f"base vs native solo: {res['base_vs_native_solo']}; age-0 fresh vs stale: {res.get('age0_fresh_vs_stale')}", flush=True)
     print(f"PROBE-DONE {spec.name} {time.time() - t0:.0f}s", flush=True)
 

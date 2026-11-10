@@ -100,11 +100,13 @@ def test_fit_finds_a_fresh_signal_that_the_controls_lack():
     for name, tr, va, ev in (("fresh", ft, fv, fe), ("stale", st, sv, se), ("receiver", ft * 0, fv * 0, fe * 0)):
         torch.manual_seed(0)
         ad = probe.ProbeAdapter(8, 6, 3, d=16, heads=2)
-        h = probe.fit_adapter(ad, (xt, tr, idx(600), ct), w, None, epochs=30, lr=1e-2, batch=64, seed=0,
-                              track=(xt[:100], tr[:100], idx(100), ct[:100]), val=(xv, va, idx(200), cv))
-        assert len(h["track"]) == len(h["val"]) == 31 and h["track"][-1] < h["track"][0]
-        # the best-val epoch's weights are the ones kept
-        assert float(probe.adapter_nats(ad, xv, va, idx(200), cv, w, None).mean()) == pytest.approx(h["val"][h["best_epoch"]])
+        h = probe.fit_adapter(ad, (xt, tr, idx(600), ct), w, None, steps=300, lr=1e-2, batch=64, seed=0,
+                              track=(xt[:100], tr[:100], idx(100), ct[:100]), val=(xv, va, idx(200), cv), val_every=10)
+        assert h["steps"] == list(range(0, 301, 10)) and len(h["track"]) == len(h["val"]) == 31
+        assert h["track"][-1] < h["track"][0] and h["stopped"] == 300
+        # the best-val step's weights are the ones kept
+        assert float(probe.adapter_nats(ad, xv, va, idx(200), cv, w, None).mean()) == pytest.approx(
+            h["val"][h["steps"].index(h["best_step"])])
         nats[name] = probe.adapter_nats(ad, xe, ev, idx(300), ce, w, None)
         if name == "fresh":
             nats["fresh_wrong"] = probe.adapter_nats(ad, xe, fe.roll(1, 0), idx(300), ce, w, None)
@@ -148,3 +150,30 @@ def test_summarize_splits_by_age_and_clusters_wrong_donors():
     assert d["fresh_slots-fresh_slots_wrong"]["n_docs"] == 2  # resampled by source pair
     assert d["base-native_solo"]["diff"] == pytest.approx(-0.01 / math.log(2))
     assert "fresh_resid-receiver" not in d
+
+
+
+def test_fit_stops_early_and_restores_the_best_step():
+    """Pure-noise targets on few samples: validation only gets worse, so the fit stops after ``patience``
+    scorings and the kept adapter is the untrained one (the reader alone), in eval mode."""
+    gen = torch.Generator().manual_seed(0)
+    w = torch.randn(7, 8, generator=gen)
+    x, xv = torch.randn(48, 8, generator=gen), torch.randn(400, 8, generator=gen)
+    t, tv = torch.randint(0, 7, (48,), generator=gen), torch.randint(0, 7, (400,), generator=gen)
+    s, sv = torch.randn(48, 1, 6, generator=gen), torch.randn(400, 1, 6, generator=gen)
+    idx = lambda n: torch.full((n, 1), -1)  # noqa: E731
+    torch.manual_seed(0)
+    ad = probe.ProbeAdapter(8, 6, 3, d=16, heads=2, d_mlp=4, dropout=0.2)
+    h = probe.fit_adapter(ad, (x, s, idx(48), t), w, None, steps=2000, lr=1e-2, batch=16, seed=0,
+                          val=(xv, sv, idx(400), tv), val_every=5, patience=3, warmup=2)
+    assert h["stopped"] < 2000 and h["stopped"] == h["steps"][-1]
+    assert h["stopped"] - h["best_step"] == 3 * 5  # exactly ``patience`` scorings past the best
+    assert not ad.training
+    kept = float(probe.adapter_nats(ad, xv, sv, idx(400), tv, w, None).mean())
+    assert kept == pytest.approx(h["val"][h["steps"].index(h["best_step"])]) and kept <= h["val"][0]
+    # without validation, patience does nothing: all the steps run (Astra review 8)
+    h = probe.fit_adapter(ad, (x, s, idx(48), t), w, None, steps=20, lr=1e-3, batch=16, seed=0, val_every=2, patience=1)
+    assert h["stopped"] == h["best_step"] == 20 and h["steps"][-1] == 20
+    ad.train()
+    with pytest.raises(ValueError):
+        probe.adapter_nats(ad, xv, sv, idx(400), tv, w, None)

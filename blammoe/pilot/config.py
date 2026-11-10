@@ -43,14 +43,21 @@ class ProbeSpec:
     eval_windows: int = 64
     eval_per_window: int = 24
     seed: int = 0
-    d: int = 256
+    d: int = 32  # donor path: attention width = the rank of its delta (the first fit, d 256, overfit from epoch 1)
     heads: int = 4
-    epochs: int = 12  # at most; the best epoch on the validation sources is kept
-    val_frac: float = 0.1  # train sources held out for epoch selection (the eval set stays untouched)
+    d_mlp: int = 16  # reader path: hidden width = the rank of its delta (0 is not allowed; the receiver control needs it)
+    dropout: float = 0.1
+    weight_decay: float = 0.1
+    steps: int = 3000  # at most
+    val_every: int = 25  # steps between scorings on the validation sources; the best one is kept
+    patience: int = 8  # scorings in a row without a new best before stopping
+    warmup: int = 50
+    fit_seeds: list = field(default_factory=lambda: [0, 1, 2])  # init + batch order; an adapter's score is the mean
+    val_frac: float = 0.1  # train sources held out for step selection (the eval set stays untouched)
     overfit_n: int = 256  # train samples for the can-it-fit check
-    overfit_epochs: int = 50
+    overfit_steps: int = 300
     pair_seeds: list = field(default_factory=lambda: [0, 1, 2])  # wrong-donor source pairings
-    lr: float = 1.0e-3
+    lr: float = 1.0e-4
     batch: int = 128
     run_batch: int = 8  # windows / prefixes per model forward when collecting
 

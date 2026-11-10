@@ -168,7 +168,8 @@ def test_probe_script_end_to_end(tmp_path):
         "eval_domains": ["zh"], "skip_chars": 8,
         "probes": [{"name": "tiny_probe", "reader": "n", "donor": "q", "depth": 0.5, "train_windows": 4,
                     "train_per_window": 5, "eval_windows": 4, "eval_per_window": 4, "d": 16, "heads": 2,
-                    "epochs": 2, "lr": 1e-3, "batch": 8, "run_batch": 3}],
+                    "d_mlp": 4, "dropout": 0.0, "steps": 6, "val_every": 2, "patience": 2, "warmup": 2, "fit_seeds": [0, 1],
+                    "overfit_steps": 4, "lr": 1e-3, "batch": 8, "run_batch": 3}],
     }))
     env = {**os.environ, "HF_HOME": HF_HOME, "HF_HUB_OFFLINE": "1", "CUDA_VISIBLE_DEVICES": "", "PYTHONPATH": str(ROOT)}
     for key, hf_id in (("q", QWEN), ("n", NEMO)):
@@ -200,9 +201,12 @@ def test_probe_script_end_to_end(tmp_path):
                               "stale_slots_wrong", "fresh_slots_wrong", "stale_resid_wrong", "fresh_resid_wrong"}
     assert {"fresh_slots-stale_slots", "fresh_slots-fresh_slots_wrong", "fresh_resid-receiver"} <= set(s["diffs"])
     assert set(res["pairing_sensitivity"]) == {"1", "2"}
+    assert len(res["seed_diffs"]["fresh_slots-stale_slots"]["all"]) == 2
     assert res["n_train"] + res["n_val"] == sum(len(r["samples"]) for r in plan["train"]) and res["n_val"] > 0
-    for name, f in res["fit"].items():
-        assert len(f["val"]) == 3 and 0 <= f["best_epoch"] <= 2
+    for name, fs in res["fit"].items():
+        assert len(fs) == 2  # one fit per fit seed
+        for f in fs:
+            assert f["steps"][0] == 0 and f["best_step"] in f["steps"] and f["stopped"] <= 6 and len(f["val"]) == len(f["steps"])
         assert res["overfit"][name]["end"] <= res["overfit"][name]["start"]
     import torch
     donor = torch.load(od / "donor.pt", weights_only=False)

@@ -19,7 +19,9 @@ Each donor state comes as two carriers: the routed expert outputs of one MoE blo
 control.
 
 ``ProbeAdapter`` adds ``MLP(LN x) + Attn(LN x -> donor slots + a null slot)`` to x; logits =
-head(x + delta), CE against the reader's own next token. The receiver-only control is the same
+head(x + delta), CE against the reader's own next token. Both paths are low-rank deltas (hidden sizes
+``d_mlp`` and ``d``, kept small: the first fit, d = 256 on 4.3k samples, overfit from epoch 1) and
+``fit_adapter`` validates every few steps and stops early. The receiver-only control is the same
 architecture with the donor information removed (zeroed): its MLP path can learn any reader-only
 correction, though some donor weights go unused. Each
 is scored on held-out documents with the correct donor and with a wrong one (another source,
@@ -122,15 +124,19 @@ def stack_states(stack, rows: list[list[int]], pos: list[list[int]], layer: int 
 class ProbeAdapter(nn.Module):
     """x -> x + MLP(LN x) + out(Attn(LN x -> [null; LN slots + expert tag])). Both outputs start at
     zero, so an untrained adapter is the reader alone. ``idx`` < 0 marks a slot that is no expert
-    (the final residual carrier, or a zeroed donor)."""
+    (the final residual carrier, or a zeroed donor). The reader path has rank <= ``d_mlp`` (None: d)
+    and the donor path rank <= ``d``; ``dropout`` acts on both hidden layers (training only)."""
 
-    def __init__(self, d_reader: int, d_donor: int, n_experts: int, d: int = 256, heads: int = 4):
+    def __init__(self, d_reader: int, d_donor: int, n_experts: int, d: int = 256, heads: int = 4,
+                 d_mlp: int | None = None, dropout: float = 0.0):
         super().__init__()
         if d % heads:
             raise ValueError("d must divide by heads")
         self.n_experts, self.heads = n_experts, heads
         self.ln_x, self.ln_s = nn.LayerNorm(d_reader), nn.LayerNorm(d_donor)
-        self.mlp = nn.Sequential(nn.Linear(d_reader, d), nn.GELU(), nn.Linear(d, d_reader))
+        d_mlp = d if d_mlp is None else d_mlp
+        self.mlp = nn.Sequential(nn.Linear(d_reader, d_mlp), nn.GELU(), nn.Dropout(dropout), nn.Linear(d_mlp, d_reader))
+        self.drop = nn.Dropout(dropout)
         self.q, self.k, self.v = nn.Linear(d_reader, d), nn.Linear(d_donor, d), nn.Linear(d_donor, d)
         self.tag = nn.Embedding(n_experts + 1, d)  # the last tag: not an expert
         self.null = nn.Parameter(torch.randn(2, d) * 0.02)
@@ -149,7 +155,7 @@ class ProbeAdapter(nn.Module):
         Q = self.q(z).view(n, H, dh)
         att = torch.einsum("nhd,nshd->nhs", Q, K.view(n, k + 1, H, dh)) / math.sqrt(dh)
         o = torch.einsum("nhs,nshd->nhd", att.softmax(-1), V.view(n, k + 1, H, dh)).reshape(n, H * dh)
-        return x + self.mlp(z) + self.out(o)
+        return x + self.mlp(z) + self.out(self.drop(o))
 
 
 def head_nats(x: torch.Tensor, target: torch.Tensor, w: torch.Tensor, b: torch.Tensor | None) -> torch.Tensor:
@@ -157,37 +163,57 @@ def head_nats(x: torch.Tensor, target: torch.Tensor, w: torch.Tensor, b: torch.T
     return F.cross_entropy(F.linear(x, w, b), target, reduction="none")
 
 
-def fit_adapter(ad: ProbeAdapter, train: tuple, w, b, *, epochs: int, lr: float, batch: int, seed: int,
-                track: tuple | None = None, val: tuple | None = None, weight_decay: float = 0.01) -> dict:
-    """AdamW on mean CE through the frozen head; ``train`` / ``track`` / ``val`` = (x, slots, idx, target).
-    After each epoch the current model is scored on ``track`` (a fixed train subset) and ``val``; with
-    ``val`` the best-val epoch's weights are restored at the end. Returns {"track": [...], "val": [...],
-    "best_epoch": k} (mean nats per epoch; epoch 0 = before training)."""
+def fit_adapter(ad: ProbeAdapter, train: tuple, w, b, *, steps: int, lr: float, batch: int, seed: int,
+                track: tuple | None = None, val: tuple | None = None, weight_decay: float = 0.01,
+                val_every: int = 50, patience: int = 0, warmup: int = 0) -> dict:
+    """AdamW on mean CE through the frozen head, at most ``steps`` steps (batches from reshuffled passes
+    over ``train``; lr rises linearly over ``warmup`` steps); ``train`` / ``track`` / ``val`` =
+    (x, slots, idx, target). Every ``val_every`` steps (and at the last) the current model is scored on
+    ``track`` (a fixed train subset) and ``val``; with ``val`` training stops after ``patience``
+    scorings in a row without a new best (0: never) and the best-val weights are restored. Returns
+    {"steps": [...], "track": [...], "val": [...], "best_step": k, "stopped": last step run} (mean nats;
+    step 0 = before training)."""
     opt = torch.optim.AdamW(ad.parameters(), lr=lr, weight_decay=weight_decay)
     gen = torch.Generator().manual_seed(seed)
-    score = lambda d: float(adapter_nats(ad, *d, w, b).mean()) if d is not None else None  # noqa: E731
-    hist = {"track": [score(track)], "val": [score(val)]}
+
+    def score(d):
+        if d is None:
+            return None
+        ad.eval()
+        return float(adapter_nats(ad, *d, w, b).mean())
+
+    hist = {"steps": [0], "track": [score(track)], "val": [score(val)]}
     best, best_state = hist["val"][0], {k: v.clone() for k, v in ad.state_dict().items()}
-    best_epoch = 0
+    best_step = step = bad = 0
     x, slots, idx, target = train
-    for ep in range(1, epochs + 1):
-        ad.train()
+    while step < steps and not (patience and bad >= patience):
         for k in torch.randperm(len(x), generator=gen).split(batch):
             k = k.to(x.device)
+            for g in opt.param_groups:
+                g["lr"] = lr * min(1.0, (step + 1) / max(1, warmup))
+            ad.train()
             loss = head_nats(ad(x[k], slots[k], idx[k]), target[k], w, b).mean()
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
-        hist["track"].append(score(track))
-        hist["val"].append(score(val))
-        if val is not None and hist["val"][-1] < best:
-            best, best_epoch = hist["val"][-1], ep
-            best_state = {k: v.clone() for k, v in ad.state_dict().items()}
+            step += 1
+            if step % val_every == 0 or step == steps:
+                hist["steps"].append(step)
+                hist["track"].append(score(track))
+                hist["val"].append(score(val))
+                if val is not None and hist["val"][-1] < best:
+                    best, best_step, bad = hist["val"][-1], step, 0
+                    best_state = {k: v.clone() for k, v in ad.state_dict().items()}
+                elif val is not None:  # without validation there is nothing to be patient about
+                    bad += 1
+            if step == steps or (val is not None and patience and bad >= patience):
+                break
     if val is not None:
         ad.load_state_dict(best_state)
     else:
-        best_epoch = epochs
-    hist["best_epoch"] = best_epoch
+        best_step = step
+    ad.eval()
+    hist["best_step"], hist["stopped"] = best_step, step
     return hist
 
 
@@ -195,6 +221,8 @@ def fit_adapter(ad: ProbeAdapter, train: tuple, w, b, *, epochs: int, lr: float,
 def adapter_nats(ad: ProbeAdapter | None, x, slots, idx, target, w, b, batch: int = 256) -> torch.Tensor:
     """[n] float64 nats on the CPU, ``batch`` rows of logits at a time; ``ad`` None = the reader alone."""
     out = []
+    if ad is not None and ad.training:
+        raise ValueError("score an adapter in eval mode (dropout)")
     for s in range(0, len(x), batch):
         xs = x[s:s + batch] if ad is None else ad(x[s:s + batch], slots[s:s + batch], idx[s:s + batch])
         out.append(head_nats(xs, target[s:s + batch], w, b).double().cpu())

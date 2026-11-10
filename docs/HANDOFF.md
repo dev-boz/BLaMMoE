@@ -58,13 +58,13 @@ and several agreeing counts for more than one strong reviewer.
 
 ## START HERE (next session, from 2026-11-04)
 
-**Prompt for the next session (2026-11-10):**
-> Resume BLaMMoE: read docs/HANDOFF.md "START HERE", the 2026-11-10 entries at the end of it. The
-> pilot bus screens are null (fused = wrong partner); the freshness probe (probe_nq_zh) was collected
-> and fitted but every adapter overfit from epoch 1, so it's uninformative. First check the qn_mid_fz
-> audit result, then redesign the probe fit (more samples, low-rank adapters, step-level early stop)
-> with an Astra review at the end. CPU first; ask before any GPU job; pin CUDA_VISIBLE_DEVICES; mount
-> the Data drive by LABEL; don't push without asking.
+**Prompt for the next session (2026-11-10 evening):**
+> Resume BLaMMoE: read docs/HANDOFF.md "START HERE", the "2026-11-10 evening" entry. The probe fit is
+> redesigned (low rank, step-level early stop, 3 fit seeds) and reviewed (Astra review 8); on the old
+> 4.3k-sample cache it is still noise. The round-2 plan (probe_nq_zh2, 36,000 train samples) is built and
+> waits for a GPU collect (ask first: ~2.5 h Qwen donor on one CMP, ~15 min Nemotron reader on the
+> other, `--check` first). Before fitting it, do the CPU to-dos listed in that entry. Pin
+> CUDA_VISIBLE_DEVICES; mount the Data drive by LABEL; don't push without asking.
 
 **Older prompt (2026-11-04):** resume from docs/toy-char-gate4-results.md (toy both-open runs done).
 
@@ -285,11 +285,50 @@ from epoch 1.** Results in `results/pilot_qn/probe_nq_zh/` (probe.json, fit.log,
 - Audits: nn_mid PASS (1.9e-13 / 1.8e-13, old reader-end rule, 42,007 s, 11-10 11:18). qn_mid_fz on the
   corrected audit is still running (started 09:46 on CPUs 0,1,12-23, ~10-12 h): read
   `results/pilot_qn/audit_qn_mid_fz.log` (AUDIT-PASS / FAIL line) and its `qn_mid_fz/audit.json`.
+- Update, 11-10 19:36: **qn_mid_fz AUDIT-PASS on the corrected audit** (3.2e-13 / 2.0e-13, 307 / 328
+  positions, 0 bad, 35,392 s). It is the first pilot translator certified under the corrected reader ends.
 - Toy question from Reddit (answered 11-10): routers are frozen; a link sits after a block, so that
   block's routing is already done and the partner signal is added to the residual by gated
   cross-attention; only later blocks' routers see the changed residual (indirect change, not measured
   yet). The partner's experts are chosen by the sender's router; in "experts" mode the receiver's
   cross-attention weighs them per expert.
+
+**2026-11-10 evening, probe fit redesigned (CPU) and reviewed (Astra review 8,
+results/pilot_qn/astra_review8.md): works mechanically, the old cache is still too small.**
+- Step-level look at the old cache first (val nats every 10 steps, start 1.8138): the d=256 adapters
+  reach their best within 10-40 steps at lr 1e-4 and then climb; a rank-16 one reaches 1.8095 at step 60
+  and climbs after ~1.5 passes. So the per-epoch selection hid a small window, and low rank only delays
+  the overfit. Samples are the limit.
+- Changes: `ProbeAdapter` has a reader path of width `d_mlp` (16) and a donor path of width `d` (32),
+  dropout 0.1; `fit_adapter` is step-based (lr 1e-4, weight decay 0.1, 50 warmup steps, validation every
+  `val_every` steps, stop after `patience` scorings without a new best, best step restored; scoring
+  refuses train mode); the script trains each adapter once per `fit_seeds` ([0, 1, 2]), scores the mean
+  nats over seeds and prints the key differences per seed (`seed_diffs`). `epochs` / `overfit_epochs`
+  are gone from `ProbeSpec` (`steps` / `overfit_steps`). 217 tests pass.
+- Refit on the old cache (3.3 h on CPUs 2-11; the first fit's outputs are kept as `v1_*`): best steps
+  50-100, val -0.001 to -0.007 nats, but on eval every adapter is a little worse than the base
+  (receiver - base +0.0066 bits [-0.0014, +0.0144]). Fresh - stale: slots +0.0015 [-0.0005, +0.0035],
+  resid +0.0010 [-0.0012, +0.0033]; fresh - wrong within +-0.001. Per fit seed, fresh - stale runs from
+  -0.006 to +0.0095, so the trainer noise is larger than anything measured (Astra: seed-only standard
+  errors 0.0028 slots / 0.0045 resid). The age-0 "resid fresh worse than stale" CI comes from one seed
+  (+0.027). Still not a null on freshness.
+- Astra review 8, checked: one bug (patience counted without validation and cut a no-val fit short; not
+  hit by any run; fixed with a test). Its advice taken: round 2 uses all 3600 zh train sources x 10
+  positions instead of 2400 x 16, and patience covers a full pass (val_every 50 x patience 8 = 400 steps,
+  a pass is ~255).
+- **Round 2 = `probe_nq_zh2`:** plan.json built (36,000 train / 3072 eval samples, stale age 0 for 7% /
+  5%). Collection is a GPU job (ask first): Qwen donor ~2.5 h on one CMP (v1 ran ~0.2 s per prefix),
+  Nemotron reader ~15 min on the other; run `--check` first. The fit on CPU would take many hours
+  (~2.3 s/step with the 131k-token head, 15 fits); on a GPU it is minutes, so ask for that too.
+- CPU to-dos before reading a round-2 result (from Astra review 8, not built yet):
+  - uncertainty over fit seeds as well as documents (resample seeds and document clusters together),
+    and more than 3 seeds before claiming a small effect;
+  - report the eval split by prefix length: eval windows are ~2x as long as train windows (mean prefix
+    1030 vs 539 chars); p <= 1024 is the matched analysis (on the old cache it changes nothing);
+  - a transfer claim needs fresh to beat the `base` too, not just a slightly harmful receiver control;
+  - stale (full windows) and fresh (length-sorted prefixes) are batched differently: measure the
+    same-state difference through one fixed adapter before trusting millibit gains;
+  - the eval set is still the same 64 sources that have already been looked at.
 
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
