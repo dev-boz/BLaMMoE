@@ -129,3 +129,99 @@ def test_headroom_legal_rows_mix_only_the_fresh_segments():
     assert hr.fresh(v, [2], 3) is False  # token (0, 3) closes at 4 > 3
     assert hr.fresh(v, [3], 5) is True  # token (3, 5) closes at 5
     assert hr.fresh(v, [2, 3], 3) is False
+
+
+ZH_TEXTS = [
+    "数学是研究数量、结构以及空间等概念的学科。它很重要。",
+    "湘潭县东邻醴陵市，南界攸县和衡东县。全区总面积很大。",
+    "物理学研究物质、能量以及它们之间的相互作用。",
+    "化学是研究物质的组成、结构、性质以及变化规律的科学。",
+    "生物学研究生命的结构、功能、发生和发展的规律。",
+    "地理学研究地球表面的自然现象和人文现象。Ⅰ Ⅱ",
+]
+
+
+def test_probe_script_end_to_end(tmp_path):
+    """plan -> collect donor -> collect reader -> fit on tiny float64 models: held-out sources, the head
+    reproduces the reader's own solo nats, every condition is scored on the same samples, and fit
+    refuses caches from another plan."""
+    ta, tb = real_tokenizer(QWEN), real_tokenizer(NEMO)
+    qdirs = {}
+    for key, kind, hf_id, vocab, hidden, seed in (("q", "qwen3_moe", QWEN, len(ta), 32, 0),
+                                                   ("n", "nemotron_h", NEMO, len(tb), 48, 1)):
+        m = build(kind, hidden=hidden, seed=seed, vocab=vocab)
+        m.config._name_or_path = hf_id
+        qdirs[key] = str(quantize_and_save(m, tmp_path / f"quant_{key}", group=16))
+    train_dir, eval_dir = tmp_path / "train", tmp_path / "eval"
+    train_dir.mkdir()
+    eval_dir.mkdir()
+    with open(train_dir / "train.jsonl", "w") as f:
+        for i, t in enumerate(ZH_TEXTS[:4] + TEXTS[:1]):  # the probe takes only its domain's windows
+            f.write(json.dumps({"domain": "zh" if i < 4 else "en", "source": f"tr{i % 2}", "text": t},
+                               ensure_ascii=False) + "\n")
+    with open(eval_dir / "zh.jsonl", "w") as f:
+        for i, t in enumerate(ZH_TEXTS[4:] * 2):
+            f.write(json.dumps({"domain": "zh", "source": f"ev{i % 2}", "text": t}, ensure_ascii=False) + "\n")
+    cfg = tmp_path / "pilot.yaml"
+    cfg.write_text(json.dumps({
+        "out_dir": str(tmp_path / "out"), "models": qdirs, "train_dir": str(train_dir), "eval_dir": str(eval_dir),
+        "eval_domains": ["zh"], "skip_chars": 8,
+        "probes": [{"name": "tiny_probe", "reader": "n", "donor": "q", "depth": 0.5, "train_windows": 4,
+                    "train_per_window": 5, "eval_windows": 4, "eval_per_window": 4, "d": 16, "heads": 2,
+                    "epochs": 2, "lr": 1e-3, "batch": 8, "run_batch": 3}],
+    }))
+    env = {**os.environ, "HF_HOME": HF_HOME, "HF_HUB_OFFLINE": "1", "CUDA_VISIBLE_DEVICES": "", "PYTHONPATH": str(ROOT)}
+    for key, hf_id in (("q", QWEN), ("n", NEMO)):
+        for jl in [train_dir / "train.jsonl", eval_dir / "zh.jsonl"]:
+            run(["scripts/pilot_tokenize.py", str(jl), key, hf_id, "2"], env)
+    base = ["scripts/pilot_probe.py", str(cfg), "tiny_probe"]
+    run(base + ["plan"], env)
+    out = run(base + ["collect", "donor", "--check"], env)  # the batching check alone, nothing cached
+    assert "batch vs alone" in out and not (tmp_path / "out/tiny_probe/donor.pt").exists()
+    run(base + ["collect", "donor"], env)
+    run(base + ["collect", "reader"], env)
+    out = run(base + ["fit"], env)
+    assert "PROBE-DONE tiny_probe" in out
+    od = tmp_path / "out/tiny_probe"
+    plan = json.loads((od / "plan.json").read_text())
+    assert [r["window"] for r in plan["train"]] == [0, 1, 2, 3]  # the en row is not taken
+    assert {r["source"] for r in plan["eval"]} == {"ev0", "ev1"}
+    n_eval = sum(len(r["samples"]) for r in plan["eval"])
+    res = json.loads((od / "probe.json").read_text())
+    assert res["n_eval"] == n_eval > 0
+    assert res["base_vs_native_solo"]["max_abs"] < 1e-6  # float64 here; bf16 on the real model
+    for role in ("donor", "reader"):
+        bc = res["batch_check"][role]
+        assert bc["resid_rel"] < 1e-10 and len(set(bc["lengths"])) > 1  # unequal lengths: real padding
+    assert res["batch_check"]["donor"]["idx_differs"] == 0
+    s = res["summary"]["all"]
+    assert s["n"] == n_eval
+    assert set(s["bits"]) == {"base", "native_solo", "receiver", "stale_slots", "fresh_slots", "stale_resid", "fresh_resid",
+                              "stale_slots_wrong", "fresh_slots_wrong", "stale_resid_wrong", "fresh_resid_wrong"}
+    assert {"fresh_slots-stale_slots", "fresh_slots-fresh_slots_wrong", "fresh_resid-receiver"} <= set(s["diffs"])
+    assert set(res["pairing_sensitivity"]) == {"1", "2"}
+    assert res["n_train"] + res["n_val"] == sum(len(r["samples"]) for r in plan["train"]) and res["n_val"] > 0
+    for name, f in res["fit"].items():
+        assert len(f["val"]) == 3 and 0 <= f["best_epoch"] <= 2
+        assert res["overfit"][name]["end"] <= res["overfit"][name]["start"]
+    import torch
+    donor = torch.load(od / "donor.pt", weights_only=False)
+    assert donor["eval"]["fresh"]["slots"].shape[0] == n_eval and donor["eval"]["stale"]["idx"].shape[0] == n_eval
+    assert donor["stamp"]["plan_hash"] == plan["hash"]
+    # the caches no longer match: another donor depth, then a new plan (another sampling seed)
+    c = json.loads(cfg.read_text())
+
+    def refused(**change) -> str:
+        c["probes"][0].update(change)
+        cfg.write_text(json.dumps(c))
+        r = subprocess.run([sys.executable, *base, "fit"], cwd=ROOT, env=env, capture_output=True, text=True, timeout=600)
+        assert r.returncode != 0, r.stdout[-2000:]
+        return r.stderr + r.stdout
+
+    assert "depth" in refused(depth=1.0)
+    c["probes"][0]["depth"] = 0.5
+    cfg.write_text(json.dumps(c))
+    c["probes"][0]["seed"] = 1
+    cfg.write_text(json.dumps(c))
+    run(base + ["plan"], env)
+    assert "plan_hash" in refused()

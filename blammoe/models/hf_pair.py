@@ -102,11 +102,14 @@ class HFStack:
         return layer(h, attention_mask=ctx["masks"].get(layer.block_type), position_ids=ctx["pos"],
                      past_key_values=None, use_cache=False)
 
+    def final_norm(self, h: torch.Tensor) -> torch.Tensor:
+        """The norm after the last block: its output is what the LM head reads."""
+        return (self.base.norm if self.kind == "qwen3_moe" else self.base.norm_f)(h)
+
     def head(self, h: torch.Tensor) -> torch.Tensor:
         """Logits in float32, as HF's Nemotron head returns them (bf16 logits lose too much for
         the loss), but kept in float64 when the model runs in float64 (the leak audit)."""
-        norm = self.base.norm if self.kind == "qwen3_moe" else self.base.norm_f
-        logits = self.lm.lm_head(norm(h))
+        logits = self.lm.lm_head(self.final_norm(h))
         return logits if logits.dtype == torch.float64 else logits.float()
 
     def ce(self, h: torch.Tensor, targets: torch.Tensor, chunk: int = 1024) -> torch.Tensor:
@@ -123,14 +126,16 @@ class HFStack:
         return total / max(1, hv.shape[0])
 
 
+def nearest_moe_block(stack: HFStack, d: float) -> int:
+    """The MoE block nearest relative depth ``d`` (ties: the earlier block)."""
+    dep = stack.moe_depths()
+    return min(dep, key=lambda i: (abs(dep[i] - d), i))
+
+
 def links_at_depths(A: HFStack, B: HFStack, depths: list[float]) -> list[tuple[int, int]]:
     """For each relative depth, the MoE block nearest to it in A and in B (ties: the earlier
     block). Refuses depths that land two links on the same block."""
-    def nearest(stack: HFStack, d: float) -> int:
-        dep = stack.moe_depths()
-        return min(dep, key=lambda i: (abs(dep[i] - d), i))
-
-    links = [(nearest(A, d), nearest(B, d)) for d in depths]
+    links = [(nearest_moe_block(A, d), nearest_moe_block(B, d)) for d in depths]
     for side in (0, 1):
         layers = [l[side] for l in links]
         if layers != sorted(set(layers)):

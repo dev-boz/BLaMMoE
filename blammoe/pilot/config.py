@@ -3,7 +3,7 @@
 A unit is one translator: model ``a`` + model ``b`` (keys into ``models``), links at relative
 ``depths`` (the MoE block nearest each depth in each model, ``links_at_depths``), a
 translator ``seed`` (init and batch draw order), and optionally ``rel_ends`` / ``freeze_gates``. The same model key on both sides is a control
-(two separate copies of that model).
+(two separate copies of that model). ``probes`` are freshness probes on cached features (``ProbeSpec``).
 
 Data layout: ``train_dir/train.jsonl`` and ``eval_dir/<domain>.jsonl`` hold the windows; each
 model's tokenized views with closed ends sit next to them as ``<name>.<model key>.pt``
@@ -27,6 +27,32 @@ class PilotUnit:
     seed: int = 0
     rel_ends: str = "closed"  # char-distance feature to the writer's "closed" end or its own "token" end (HFFusedPair)
     freeze_gates: bool = False  # keep reader gates at gate_start_* for the whole run
+
+
+@dataclass
+class ProbeSpec:
+    """One freshness probe (``blammoe/pilot/probe.py``, ``scripts/pilot_probe.py``): ``reader`` reads
+    ``donor`` (model keys) on one domain's train windows, scored on its eval windows."""
+    name: str
+    reader: str
+    donor: str
+    domain: str = "zh"
+    depth: float = 0.5  # the donor MoE block nearest this relative depth carries the slots
+    train_windows: int = 600
+    train_per_window: int = 8
+    eval_windows: int = 64
+    eval_per_window: int = 24
+    seed: int = 0
+    d: int = 256
+    heads: int = 4
+    epochs: int = 12  # at most; the best epoch on the validation sources is kept
+    val_frac: float = 0.1  # train sources held out for epoch selection (the eval set stays untouched)
+    overfit_n: int = 256  # train samples for the can-it-fit check
+    overfit_epochs: int = 50
+    pair_seeds: list = field(default_factory=lambda: [0, 1, 2])  # wrong-donor source pairings
+    lr: float = 1.0e-3
+    batch: int = 128
+    run_batch: int = 8  # windows / prefixes per model forward when collecting
 
 
 @dataclass
@@ -55,6 +81,7 @@ class PilotConfig:
     ce_chunk: int = 1024  # tokens per chunk of the head + CE in training
     q_chunk: int = 256  # reader queries per attention chunk (0 = all at once)
     units: list = field(default_factory=list)
+    probes: list = field(default_factory=list)
 
     @classmethod
     def from_yaml(cls, path) -> "PilotConfig":
@@ -64,10 +91,21 @@ class PilotConfig:
             for k in (u.a, u.b):
                 if k not in cfg.models:
                     raise ValueError(f"unit {u.name}: unknown model key {k!r}; models: {sorted(cfg.models)}")
-        names = [u.name for u in cfg.units]
+        cfg.probes = [p if isinstance(p, ProbeSpec) else ProbeSpec(**p) for p in cfg.probes]
+        for p in cfg.probes:
+            for k in (p.reader, p.donor):
+                if k not in cfg.models:
+                    raise ValueError(f"probe {p.name}: unknown model key {k!r}; models: {sorted(cfg.models)}")
+        names = [u.name for u in cfg.units] + [p.name for p in cfg.probes]
         if len(names) != len(set(names)):
             raise ValueError(f"duplicate unit names: {names}")
         return cfg
+
+    def probe(self, name: str) -> ProbeSpec:
+        for p in self.probes:
+            if p.name == name:
+                return p
+        raise KeyError(f"no probe {name!r}; probes: {[p.name for p in self.probes]}")
 
     def unit(self, name: str) -> PilotUnit:
         for u in self.units:

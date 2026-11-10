@@ -33,3 +33,8 @@ units:
   - {name: qn_mid_s1, a: q, b: n, depths: [0.25, 0.5, 0.75], seed: 1}
   - {name: qn_mid_s2, a: q, b: n, depths: [0.25, 0.5, 0.75], seed: 2}
   - {name: qn_mid_fz, a: q, b: n, depths: [0.25, 0.5, 0.75], rel_ends: token, freeze_gates: true}
+# Freshness probe (blammoe/pilot/probe.py, Astra review 4, 2026-11-10): does a Qwen state that has read
+# exactly Nemotron's prefix help Nemotron on zh, where the freshest closed state (what the bus reads) does
+# not? Cached features, small adapters; GPU only to collect (one model per card).
+probes:
+  - {name: probe_nq_zh, reader: n, donor: q, domain: zh, depth: 0.5}

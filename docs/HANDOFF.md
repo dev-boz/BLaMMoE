@@ -220,6 +220,24 @@ reading.**
   strictly and incrementally, and raises if they are not a prefix of the text; negative control added.
   A PASS certifies the checkpoint under the corrected runtime on the audit texts, not the old-ends
   training or eval; the pilot metrics should be re-evaluated under the corrected ends.
+- Audits: qn_all PASS (3.6e-13 / 1.8e-13, old audit code, 10.1 h). qn_mid_fz started 11-10 09:46 on the
+  corrected audit; nn_mid still running (old code).
+
+**2026-11-10, freshness probe built (CPU only so far; Astra reviews 6 and 7).** `blammoe/pilot/probe.py`,
+`scripts/pilot_probe.py`, config `probes: probe_nq_zh` (Nemotron reads Qwen, zh). Asks whether a Qwen state
+that has read exactly Nemotron's prefix (fresh: Qwen run on `text[:p]`, last token) helps where the freshest
+closed state (stale: what the bus reads today) does not, on cached features with small adapters (no
+backward through either model). Carriers: routed slots of the MoE block nearest depth 0.5, and the final
+residual. Controls: receiver-only (donor zeroed), wrong donor from disjoint source pairs (bootstrap over
+pairs). Fit: best epoch on 10% held-out train sources, plus a 256-sample overfit check.
+- Stages: `plan` (CPU; done: 4800 train / 1536 eval samples, 600 / 64 sources, stale already fresh for
+  7% / 6%, median age 4 / 5), `collect donor` and `collect reader` (GPU, one model each, so one per card;
+  `--check` first = padded batch vs alone at bf16 on unequal lengths), `fit` (CPU or GPU).
+- Caches carry a stamp (plan hash incl. data files' size + mtime_ns, model dir metadata + files, tokenizer
+  content hash, donor depth); fit refuses any mismatch, head.pt included.
+- Read the result as: fresh helps only if fresh-correct beats stale-correct, receiver-only AND fresh-wrong,
+  mainly on the stale split (age > 0). `base` (cached float32 head) and `native_solo` (bf16 head) are both
+  reported; adapters are compared through `base`.
 - My framing was wrong in one place: the legal-headroom gains (n reading q: zh -0.010, maths -0.013)
   are already per ALL scored chars. Within the ~5% of chars that are eligible that is about -0.19
   bits/char, so fresh partner predictions are worth a lot where they exist. Astra: the eval cannot see a
