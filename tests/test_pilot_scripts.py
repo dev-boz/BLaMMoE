@@ -225,3 +225,31 @@ def test_probe_script_end_to_end(tmp_path):
     cfg.write_text(json.dumps(c))
     run(base + ["plan"], env)
     assert "plan_hash" in refused()
+
+
+def test_probe_batch_check_matches_slots_by_expert_id(monkeypatch):
+    """Top-k order is not meaningful (the adapter reads a set): a batch that returns the same experts
+    in another order is no difference; a position routed to another set is counted, not compared."""
+    import importlib.util
+    import torch
+    spec = importlib.util.spec_from_file_location("pilot_probe", Path(__file__).parents[1] / "scripts/pilot_probe.py")
+    pp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pp)
+    g = torch.Generator().manual_seed(0)
+    slots = torch.randn(2, 3, 4, generator=g, dtype=torch.float64)
+    resid = torch.randn(2, 5, generator=g, dtype=torch.float64)
+    idx = torch.tensor([[4, 1, 7], [2, 3, 9]])
+    perm = torch.tensor([2, 0, 1])
+
+    def fake(stack, rows, pos, layer, pad):
+        if len(rows) == 1:  # alone: experts in the stored order
+            i = rows[0][0]
+            return {"resid": resid[i:i + 1], "idx": idx[i:i + 1], "slots": slots[i:i + 1]}
+        b_idx = torch.stack([idx[0][perm], torch.tensor([2, 3, 8])])  # row 1 routes to another set
+        b_slots = torch.stack([slots[0][perm], slots[1] + 5])
+        return {"resid": resid, "idx": b_idx, "slots": b_slots}
+
+    monkeypatch.setattr(pp.probe, "stack_states", fake)
+    out = pp._batch_check(None, [[0], [1, 1]], [[0], [1]], 0, 0)
+    assert out["slots_rel"] < 1e-15 and out["idx_differs"] == 0.5 and out["resid_rel"] == 0
+    assert out["lengths"] == [1, 2]

@@ -127,10 +127,17 @@ def _batch_check(stack, rows: list[list[int]], pos: list[list[int]], layer, pad:
     cat = {k: torch.cat([a[k] for a in alone]) for k in batched}
     rel = lambda a, b: ((a.double() - b.double()).flatten(1).norm(dim=1)  # noqa: E731
                         / b.double().flatten(1).norm(dim=1).clamp_min(1e-30))
-    out = {"lengths": [len(r) for r in rows], "resid_rel": float(rel(batched["resid"], cat["resid"]).max())}
+    r = rel(batched["resid"], cat["resid"])
+    out = {"lengths": [len(r) for r in rows], "resid_rel": float(r.max()), "resid_rel_median": float(r.median())}
     if "slots" in batched:
-        out["slots_rel"] = float(rel(batched["slots"], cat["slots"]).max())
-        out["idx_differs"] = float((batched["idx"].sort(-1).values != cat["idx"].sort(-1).values).any(-1).double().mean())
+        # slots matched by expert id (top-k order is not meaningful: the adapter attends over a set);
+        # positions whose routed set differs are counted, not compared
+        bi, ci = batched["idx"].sort(-1), cat["idx"].sort(-1)
+        same = (bi.values == ci.values).all(-1)
+        g = lambda s, o: s.gather(1, o.indices[..., None].expand(-1, -1, s.shape[-1]))  # noqa: E731
+        sr = rel(g(batched["slots"], bi)[same], g(cat["slots"], ci)[same])
+        out["slots_rel"] = float(sr.max()) if len(sr) else None
+        out["idx_differs"] = float((~same).double().mean())
     return out
 
 
