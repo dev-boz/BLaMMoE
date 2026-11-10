@@ -58,14 +58,15 @@ and several agreeing counts for more than one strong reviewer.
 
 ## START HERE (next session, from 2026-11-04)
 
-**Prompt for the next session (2026-11-10 night):**
-> Resume BLaMMoE: read docs/HANDOFF.md "START HERE", the "2026-11-10 night" entry. The freshness probe
-> round 2 (probe_nq_zh2, 32.4k train samples, 5 fit seeds) is a clean null: fresh = stale = receiver =
-> base within ~0.001 bits/token, and the adapters learn almost nothing at all, donor or not. So the
-> probe can't yet read a donor state at this data size; pick the next step with the owner (options in
-> that entry: a known-answer check of the probe, a vocabulary-space bridge, or back down the size
-> ladder). CPU first; ask before any GPU job; pin CUDA_VISIBLE_DEVICES; mount the Data drive by LABEL;
-> don't push without asking.
+**Prompt for the next session (2026-11-11):**
+> Resume BLaMMoE: read docs/HANDOFF.md "START HERE", the entries from "2026-11-10 night" to the end of
+> the 2026-11-11 ones. Short version: the bus hands readers partner states that lag by a pre-token, and
+> that staleness matters. Pilot: a fresh Qwen state through a built spelling dictionary gives Nemotron
+> -0.12 bits/token on zh and -0.17 on maths (stale ~0; learned adapters got nothing). Toy: fresh partner
+> states more than double A's prose gain from the BPE partner through the learned expert bus. Next
+> (owner to decide): a bus that offers partner states which have read the reader's prefix
+> (re-tokenise the open pre-token) in `HFFusedPair`. CPU first; ask before any GPU job; pin
+> CUDA_VISIBLE_DEVICES; mount the Data drive by LABEL; don't push without asking.
 
 **Older prompt (2026-11-04):** resume from docs/toy-char-gate4-results.md (toy both-open runs done).
 
@@ -427,6 +428,38 @@ All under `results/pilot_qn/probe_*/` (known.log/json, bridge.log/json, bridge_n
   work through routed experts at middle layers, or what it costs. The bridge acts on logits, so it is
   a reference like the mixture, not the project's claim (information entering the model's own
   computation); the injection row is the first step toward that and it is small.
+
+**2026-11-11 night, down the size ladder: on the toys, fresh partner states more than double what A
+gets from the BPE partner through the learned expert bus.** `blammoe/toy/fresh.py`, `scripts/toy_fresh.py`
+(tests: equal to `FusedPair` one-way with stale states; prefix-honest in float64 for both modes);
+results in `results/toy_ab_gate/<unit>/fresh_{stale,fresh}_*.{json,log,pt}`.
+- Setup: the toy_ab_gate units (A char, code-heavy; B BPE, prose-heavy; k = control with a code-heavy B),
+  same recipe (expert bus, links 0-3, A's gates start 0.3, 3000 steps, ordinary text), but one-way: only A
+  reads, B runs alone. `stale` = B's tokens readable from their closed ends (today's bus); `fresh` = for
+  every char count p, B run on the tokens of text[:p], last-token state readable from p.
+- A on held-out prose, bits/char, fused minus alone (seeds 0 / 1 / 2):
+
+  | | real pair b | control k | b beyond k | wrong partner minus alone (b) | link-3 gate (b) |
+  |---|---|---|---|---|---|
+  | stale | -0.048 / -0.053 / -0.057 | -0.029 / -0.026 / -0.032 | -0.019 / -0.028 / -0.025 | -0.006 / +0.016 / -0.005 | 0.12 / 0.16 / 0.17 |
+  | fresh | -0.105 / -0.091 / -0.085 | -0.034 / -0.031 / -0.037 | -0.071 / -0.060 / -0.048 | +0.101 / +0.133 / +0.077 | 0.29 / 0.26 / 0.34 |
+
+  Fresh minus stale on the real pair: -0.056 [-0.073, -0.040], -0.037 [-0.053, -0.021], -0.027
+  [-0.040, -0.014] (paired bootstrap over 48 prose documents); on the controls -0.005 each. Stale
+  reproduces the two-way toy_ab_gate numbers (-0.050 / -0.042 / -0.043, control ~-0.03), so the one-way
+  harness is comparable. Code is unchanged (+-0.01).
+- So in the toy, with the real learned translator and routed experts, staleness was costing A more
+  than half of what B could give it (beyond-control gain 0.024 -> 0.060, all three seeds). With fresh
+  states A leans on B (wrong partner +0.08 to +0.13) and the gain comes mainly through link 3, as in
+  the char pair. It is still a third of what A gets from the char partner A' (-0.19): the rest of the
+  tokenizer gap is not staleness.
+- Follow-up started 02:26 (same night): the same on links 0-2 only (`config_fresh012.yaml` in each
+  unit, variant ab_experts_012_rel_safe_text_ga3; outputs `fresh012_*_run.log`): does fresh help
+  without the last-layer link?
+- What this suggests for the pilot (not built, owner to decide): let the bus offer partner states that
+  have read the reader's prefix. At training time that is one partner run per reader position
+  (toy: 16 x 256 prefixes per step, 0.7 s); for the pilot only the open pre-token's provisional tokens
+  need re-running on top of a cache of the closed ones, which is new plumbing in `HFFusedPair`.
 
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
