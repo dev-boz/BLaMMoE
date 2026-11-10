@@ -1,4 +1,4 @@
-# Handoff — BLaMMoE, state as of 2026-11-04
+# Handoff — BLaMMoE, state as of 2026-11-10
 
 For whoever picks this up next, human or agent. Read `CLAUDE.md` first (working agreement).
 The repo is **public** (github.com/dev-boz/BLaMMoE, MIT) since 2026-11-03. `main` and `audit-fixes`
@@ -58,11 +58,15 @@ and several agreeing counts for more than one strong reviewer.
 
 ## START HERE (next session, from 2026-11-04)
 
-**Prompt for the next session:**
-> Resume BLaMMoE: read docs/HANDOFF.md "START HERE" and docs/toy-char-gate4-results.md. The toy
-> both-open runs are done (links 0-2 = best shape, dropout doesn't spread A's prose, A-B crossing is
-> the main gap). Help me pick the next step from the options there. Ask before any GPU job; mount
-> the Data drive first.
+**Prompt for the next session (2026-11-10):**
+> Resume BLaMMoE: read docs/HANDOFF.md "START HERE", the 2026-11-10 entries at the end of it. The
+> pilot bus screens are null (fused = wrong partner); the freshness probe (probe_nq_zh) was collected
+> and fitted but every adapter overfit from epoch 1, so it's uninformative. First check the qn_mid_fz
+> audit result, then redesign the probe fit (more samples, low-rank adapters, step-level early stop)
+> with an Astra review at the end. CPU first; ask before any GPU job; pin CUDA_VISIBLE_DEVICES; mount
+> the Data drive by LABEL; don't push without asking.
+
+**Older prompt (2026-11-04):** resume from docs/toy-char-gate4-results.md (toy both-open runs done).
 
 **Where it is now, in one paragraph.** Two frozen toy MoEs, a translator on the per-expert bus,
 both sides' readers starting part-open (`gate_start_a/b` 0.3): each model takes its weak domain from
@@ -246,6 +250,46 @@ pairs). Fit: best epoch on 10% held-out train sources, plus a 256-sample overfit
   this bus", not "staleness is the ceiling". It recommends deferring the distance-only run and instead
   a cached-feature probe (Q -> N on zh): stale vs prefix-recomputed fresh donor states, small adapters
   on frozen cached features, controls receiver-only and fresh-wrong.
+
+**2026-11-10 afternoon, probe collected (GPU) and fitted (CPU): uninformative, every adapter overfits
+from epoch 1.** Results in `results/pilot_qn/probe_nq_zh/` (probe.json, fit.log, collect_*.log, diag_donor*.log).
+- Collection: Qwen donor on 43:00 (25 min, peak 25.5 GB allocated, one allocator OOM-retry that recovered),
+  Nemotron reader on 42:00 (7 min). All cached features finite.
+- Batch check (padded batch vs each row alone, bf16): this is batch-shape noise, not a padding bug. Alone
+  twice is bit-identical; a batch of equal-length rows (no padding) differs as much as a padded one. Qwen
+  final resid: median 2-4%, max 10-16% rel; routed set at block 23 differs at 12% of positions on a long
+  row; slots matched by expert id max 17% (68794f2: the first check compared slots in top-k order, so an
+  order swap read as 100%). Nemotron resid median 2%, max 16%. KL at the head between batched and alone
+  <= 1.3e-3 nats. At age-0 eval samples (stale and fresh read the same tokens) fresh vs stale differ by
+  max 6.7% resid and 2.3% routed sets: the same noise. Stale and fresh are both batched, so it shouldn't
+  bias the comparison.
+- Fit (98 min on CPUs 2-11): all five adapters (receiver, stale/fresh x slots/resid) have val nats rising
+  from epoch 1 (1.814 -> 1.82-1.89 after one epoch, 2.3-2.9 after 12) while train falls to ~0.01; best
+  epoch 0 everywhere, so every adapter was restored to its zero init and every comparison is exactly
+  +0.0000. The overfit check passes trivially (256 samples -> ~1e-4 nats). With donor slots the adapter
+  memorises faster (train 0.07 at epoch 3 vs 1.18 for receiver-only) and its val worsens less (2.30 vs
+  2.86 at epoch 12); that is a memorisation difference, not evidence of transfer. **This is not a
+  null on freshness: the probe never got to ask the question.** 4320 train samples is far too few for an
+  adapter with a d=256 MLP on Nemotron's 2688-d state, a 2048-d slot input, and a ~131k-vocab head at
+  lr 1e-3.
+- Fix options for the next round (pick with Astra first, CPU work, then one more collect):
+  - far more samples: stale features are one run per window (cheap); fresh need one prefix run each
+    (~6.3k took ~25 min). ~30-50k train samples is a few hours on one card, or sample more positions per
+    window (train_per_window 8 -> 32-64);
+  - much smaller adapters: a low-rank residual delta (rank 8-32), no MLP for the receiver, dropout,
+    stronger weight decay, lr ~1e-4, val every few hundred steps (not per epoch) with early stop;
+  - an easier target first: can a linear/low-rank map from the fresh donor resid predict the reader's
+    residual correction toward the target token (or the donor's own next-token distribution, which the
+    legal-headroom analysis already says is worth ~-0.19 bits/char where eligible)?
+  - keep the same controls (receiver-only, wrong donor by swap pair, stale split).
+- Audits: nn_mid PASS (1.9e-13 / 1.8e-13, old reader-end rule, 42,007 s, 11-10 11:18). qn_mid_fz on the
+  corrected audit is still running (started 09:46 on CPUs 0,1,12-23, ~10-12 h): read
+  `results/pilot_qn/audit_qn_mid_fz.log` (AUDIT-PASS / FAIL line) and its `qn_mid_fz/audit.json`.
+- Toy question from Reddit (answered 11-10): routers are frozen; a link sits after a block, so that
+  block's routing is already done and the partner signal is added to the residual by gated
+  cross-attention; only later blocks' routers see the changed residual (indirect change, not measured
+  yet). The partner's experts are chosen by the sender's router; in "experts" mode the receiver's
+  cross-attention weighs them per expert.
 
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
