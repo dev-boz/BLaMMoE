@@ -19,6 +19,11 @@ conditioned on ``known``, then turned into a mass per reader token v (``compatib
   start with r;
 - a donor token that contradicts ``known`` is dropped;
 - the mass outside the donor's top-k counts for every v (unknown, so uninformative).
+This is a compatibility score, not an exact conditional probability of the continuation (Astra review 9):
+the unexamined tail survives the conditioning, and a donor token already inside ``known`` counts for all.
+In particular a donor state that is 2+ chars behind the reader usually has its whole next token inside
+``known``, so its evidence is flat by construction: "stale ~ 0" here says what a stale state's NEXT-token
+prediction is worth, not what the stale state holds.
 The reader's logits become ``logits + g * log(m + eps)`` with two learned numbers (``BridgeGate``); g = 0
 is the reader alone. Everything here reads only text the reader has consumed, so it is prefix-honest
 whenever the donor state is (a closed stale state, or a run on exactly the reader's prefix).
@@ -31,9 +36,10 @@ from torch import nn
 from blammoe.pilot.audit import _BYTES
 
 
-def vocab_bytes(tokenizer) -> list[bytes]:
+def vocab_bytes(tokenizer, size: int | None = None) -> list[bytes]:
     """The bytes each token id spells; b"" for special tokens and tokens outside the byte-level alphabet
-    (added tokens), which then carry no spelling evidence."""
+    (added tokens), which then carry no spelling evidence. ``size`` pads with b"" up to the model head's
+    rows (Qwen's head has 151,936 rows for 151,669 tokens)."""
     special = set(tokenizer.all_special_ids)
     out = []
     for i, tok in enumerate(tokenizer.convert_ids_to_tokens(list(range(len(tokenizer))))):
@@ -41,6 +47,10 @@ def vocab_bytes(tokenizer) -> list[bytes]:
             out.append(b"")
         else:
             out.append(bytes(_BYTES[ch] for ch in tok))
+    if size is not None:
+        if size < len(out):
+            raise ValueError(f"head has {size} rows, the tokenizer {len(out)} tokens")
+        out += [b""] * (size - len(out))
     return out
 
 
@@ -95,7 +105,7 @@ class MassTable:
     (sample, lo, hi, p) ranges and (sample, token, p) points."""
 
     def __init__(self, trie: ByteTrie, items: list[tuple[float, list, list]]):
-        self.n, self.V = len(items), trie.n_tokens
+        self.n, self.V, self.n_order = len(items), trie.n_tokens, len(trie.order)
         self.pos = torch.full((self.V,), len(trie.order), dtype=torch.long)  # token id -> order position (specials: a zero slot)
         self.pos[torch.tensor(trie.order, dtype=torch.long)] = torch.arange(len(trie.order))
         self.const = torch.tensor([c for c, _, _ in items], dtype=torch.float32)
@@ -113,7 +123,7 @@ class MassTable:
     def take(self, order: list[int]) -> "MassTable":
         """The table with sample k = this table's sample ``order[k]`` (a wrong-donor control)."""
         out = object.__new__(MassTable)
-        out.n, out.V, out.pos = len(order), self.V, self.pos
+        out.n, out.V, out.pos, out.n_order = len(order), self.V, self.pos, self.n_order
         o = torch.tensor(order, dtype=torch.long)
         out.const, out.z = self.const[o], self.z[o]
         for name, ptr in (("r", self.r_ptr), ("p", self.p_ptr)):
@@ -128,7 +138,7 @@ class MassTable:
 
     def dense(self, s0: int, s1: int, device=None) -> torch.Tensor:
         """m [s1 - s0, V] for samples s0..s1-1, each in [0, 1]."""
-        n, n_order = s1 - s0, int(self.pos.max())
+        n, n_order = s1 - s0, self.n_order
         # order space: a range adds p at lo and takes it back at hi (<= n_order), so after the running sum
         # position n_order (where the tokens without bytes point) is always 0
         acc = torch.zeros(n, n_order + 1, dtype=torch.float64, device=device)

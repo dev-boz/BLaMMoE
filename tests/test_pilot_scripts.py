@@ -222,7 +222,9 @@ def test_probe_script_end_to_end(tmp_path):
     br = json.loads((od / "bridge.json").read_text())
     assert br["n_eval"] == n_eval and {"all", "stale"} <= set(br["splits"]) and set(br["gates"]) == {"stale", "fresh"}
     bn = torch.load(od / "bridge_nats.pt", weights_only=False)
-    assert set(bn["nats"]) == {"base", "stale", "fresh", "stale_wrong", "fresh_wrong"}
+    assert {"base", "stale", "fresh", "stale_wrong", "fresh_wrong", "stale_fg", "inject_fresh", "inject_stale_wrong"} <= set(bn["nats"])
+    assert bn["nats"]["inject_fresh"].shape == (2, n_eval)  # per fit seed
+    assert "fresh-fresh_wrong" in br["inject"]["splits"]["all"] and len(br["inject"]["fit"]["fresh"]) == 2
     assert max(bn["known_len"]["fresh"]) <= 3  # a fresh state lacks at most the bytes of one unfinished char
     # the caches no longer match: another donor depth, then a new plan (another sampling seed)
     c = json.loads(cfg.read_text())

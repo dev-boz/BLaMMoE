@@ -35,6 +35,10 @@ def test_trie_ranges_and_shorter_tokens():
     lo, hi, shorter = t.compatible(b"\xff")  # the range end past a 0xff byte
     assert sorted(t.order[lo:hi]) == [11, 12] and shorter == ()
     assert 0 not in t.order  # a token without bytes is in no range
+    # a vocabulary with no empty spelling (Astra review 9: the range end used to index past the table)
+    t2 = vb.ByteTrie([b"a", b"b"])
+    m = vb.MassTable(t2, [vb.compatible_mass(t2, [(b"b", 1.0)], b"")]).dense(0, 1)[0]
+    assert m.tolist() == [0.0, 1.0]
 
 
 def test_dense_mass_equals_the_definition():
@@ -104,3 +108,7 @@ def test_vocab_bytes_spell_the_text(hf_id):
     ids = tk(text, add_special_tokens=True)["input_ids"]
     assert b"".join(spell[i] for i in ids) == text.encode()
     assert all(spell[i] == b"" for i in tk.all_special_ids)
+    padded = vb.vocab_bytes(tk, len(tk) + 5)  # a head with more rows than tokens
+    assert padded[:len(tk)] == spell and padded[len(tk):] == [b""] * 5
+    with pytest.raises(ValueError):
+        vb.vocab_bytes(tk, len(tk) - 1)
