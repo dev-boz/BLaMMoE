@@ -543,9 +543,9 @@ results in `results/toy_ab_gate/<unit>/fresh_{stale,fresh}_*.{json,log,pt}`.
      `blammoe/models/hf_pair.py`, `blammoe/pilot/config.py`, `scripts/pilot_{train,audit}.py`):**
      Scaled `Link.eid_*` init from `N(0,1)` (75% initial noise variance) to `std=0.02`; zeroed `RxAdapter.out.bias`;
      guarded all-True `block_mask` rows against NaN; added `RxAdapter.init_recency_prior()` and optional
-     Flamingo `GATED XATTN-DENSE` FFN (`ffn_mult`); defaulted `rel_ends="token"` across `FusedPair`, `fresh.py`,
-     and `HFFusedPair` (fixing Gemini #10 everywhere while preserving legacy checkpoint loading); added
-     repaired `qn_mid_v2` unit to `configs/pilot_qn.yaml`.
+     Flamingo `GATED XATTN-DENSE` FFN (`ffn_mult`); added `"token"` `rel_ends` option while preserving `"closed"`
+     defaults for legacy toy/pilot reproducibility; added repaired `qn_mid_v2` and `probe_nq_zh2_v2` entries to
+     `configs/pilot_qn.yaml`.
   4. **Freshness probe & bridge (`blammoe/pilot/probe.py`, `scripts/pilot_probe.py`, `scripts/pilot_probe_bridge.py`):**
      Fixed `ProbeAdapter.tag` init (`std=0.02`, zero non-expert slot), added `d_mlp=0` support & per-channel
      `set_input_stats`, decoupled AdamW `weight_decay` (2D+ weights only), stored & applied donor `final_norm`,
@@ -556,6 +556,51 @@ results in `results/toy_ab_gate/<unit>/fresh_{stale,fresh}_*.{json,log,pt}`.
      `split_special_tokens=True` (`blammoe/models/bpc.py`); fixed `link_drop` + `reward_lam`/`disabled`
      (`blammoe/toy/fused_train.py`); fixed split-view `y` & `answer_in_mean` in `scripts/toy_fresh.py` and
      `scripts/toy_fused_hide.py`; corrected `-0.036 -> -0.029` typo in `docs/toy-dial2-results.md`.
+
+**2026-11-29 (later), fresh mid-layer downstream-propagation probe (`blammoe/pilot/midprobe.py`, `scripts/pilot_midprobe.py`, `results/pilot_qn/probe_nq_zh2/midprobe/`):**
+- Implemented Opus 5.5 review §4's causal mid-layer injection probe using exact detached-past single-token
+  propagation through Nemotron-3-Nano's frozen upper layers (Mamba2 + full attention + 4-bit quantized MoE;
+  verified `< 1e-6` against uncached full-prefix runs and `0.0` leakage on CPU float64 in `tests/test_midprobe.py`,
+  and verified against naive uncached full-prefix PyTorch hooks on 96 real 30B `std_eval` positions at `L38`:
+  naive hook `-0.0575` vs engine `-0.0501`, `fresh - mean` `-0.0702` vs `-0.0710`, median abs diff `0.014` nats).
+- Partitioned `probe_nq_zh2`'s 3,600 `zh` train sources strictly by source into **2,880 fit** (28,800 pos) /
+  **360 val** (3,600 pos, used for `lambda` and scale `s*`) / **360 untouched `virgin_test` sources** (3,600 pos,
+  never inspected in any prior round), and also scored the **64 `std_eval` sources** (3,072 pos) across Nemotron
+  depths `0.25 (L13)`, `0.50 (L24)`, and `0.75 (L38)` (vs matched final-layer `L52` on the exact same splits):
+
+  | Injection point (Nemotron) | Upper layers | Donor carrier (`x_ℓ` WP4 ridge, val-selected `s*`) | `virgin_test` (360 NEW src) `-base` | `virgin_test` `-mean` | `std_eval` (64 src) `-base` | `std_eval` `-mean` |
+  |---|---|---|---|---|---|---|
+  | `L13` (25%) | 38 (16M/4A/18MoE) | Qwen fresh final resid (`s*=0.18`) | `-0.0023 [-0.0065,+0.0022]` | `-0.0066 [-0.0108,-0.0023]` | `-0.0074 [-0.0125,-0.0023]` | `-0.0100 [-0.0151,-0.0049]` |
+  | `L24` (50%) | 27 (11M/3A/13MoE) | Qwen fresh final resid (`s*=0.25`) | **`-0.0104 [-0.0175,-0.0029]`** | **`-0.0211 [-0.0280,-0.0145]`** | **`-0.0142 [-0.0223,-0.0053]`** | **`-0.0255 [-0.0338,-0.0182]`** |
+  | **`L38` (75%)** | **13 (5M/1A/7MoE)** | **Qwen fresh final resid (`s*=0.25`)** | **`-0.0366 [-0.0482,-0.0253]`** | **`-0.0530 [-0.0637,-0.0420]`** | **`-0.0409 [-0.0557,-0.0265]`** | **`-0.0714 [-0.0866,-0.0572]`** |
+  | `L52` (final, post-norm) | 0 (head only) | Qwen fresh final resid (`a*=0.12`) | `-0.0189 [-0.0290,-0.0092]` | `-0.0609 [-0.0698,-0.0522]` | `-0.0228 [-0.0339,-0.0121]` | `-0.0694 [-0.0808,-0.0588]` |
+  | `L13 / L24 / L38` | 38 / 27 / 13 | Qwen **stale** resid (own fit) | `+0.0000 / +0.0025 / +0.0000` | — | `+0.0000 / +0.0016 / +0.0000` | — |
+  | `L13 / L24 / L38` | 38 / 27 / 13 | Qwen **fresh L23 routed slots** (`x_ℓ`, `grad`, `+IDs`, `top4cat`) | null (`-0.0061` to `+0.0018`, CIs cross 0) | — | null (`-0.0006` to `+0.0055`) | — |
+  | `L13 / L24 / L38` | 38 / 27 / 13 | Nemotron `reader_only_grad` | `-0.0017 / -0.0015 / -0.0009` | — | `-0.0046 / -0.0006 / -0.0024` | — |
+
+- **Key scientific findings:**
+  1. **Information genuinely enters Nemotron's mid-layer computation and is amplified ~2x by its frozen upper
+     layers:** Paired `L38 gain - L52 gain` is **`-0.0178 [-0.0278, -0.0073]`** on 360 untouched virgin `zh`
+     sources and **`-0.0181 [-0.0284, -0.0071]`** on `std_eval` (pure closed-form linear ridge, zero donor head,
+     zero spelling dictionary, zero CE fine-tuning). `L38 fresh_resid_x` beats `base`, `mean_donor`, `wrong_donor`
+     (`-0.0917 / -0.1155`), `stale_resid_x` (own fit, `+0.0000`), and `reader_only_grad` (`-0.0357 / -0.0384`).
+     Extended val sweep confirms `s*=0.25` is an interior optimum (`0.18: -0.0171`, `0.25: -0.0189`, `0.30: -0.0090`,
+     `0.35: +0.0116`).
+  2. **High-rank bus requirement holds at mid-layer `L38`:** SVD rank truncation of `L38 fresh_resid_x` (`s*=0.25`)
+     on `virgin_test / std_eval`: `r32: -0.0007 / +0.0142` (31.5% var), `r128: -0.0156 / -0.0057`, `r256: -0.0225 /
+     -0.0171`, `r512: -0.0311 / -0.0286`, `r1024: -0.0365 / -0.0355` (96.3% var, ~92% of full `-0.0387 / -0.0393`).
+  3. **Deterministic state target (`x_ℓ`) vastly outperforms single-token one-hot `-dCE/dx_ℓ` regression**
+     (`-0.0409` vs `-0.0045` at `L38`), because one-hot per-token gradients have `R² ≈ -0.003` (`lam=100k` maxed out)
+     whereas `x_ℓ` gives `R² = +0.351, cos = 0.722` (even though oracle `-dCE/dx_ℓ` drops CE by `-0.44 / -0.65 / -0.94`
+     bits/tok at L13/L24/L38, verifying the propagation path).
+  4. **Staleness kills 100% of transfer at every depth**, and **Qwen L23 routed-only MoE slots (`CLAUDE.md` rule 8)**
+     yield null transfer at all 3 depths across every pooling/target tested (`mean`, `+128-d IDs`, `id_shuf` null,
+     `slot0`, `exp-weighted`, `top4cat`, `x_ℓ`, `-dCE/dx_ℓ`, `orth`, `joint`).
+  5. **Sharpest remaining diagnostic before modifying `HFFusedPair`:** Disentangle the remaining donor-side 2x2
+     confound — collect fresh Qwen states at **L35 (75% depth) routed-only slots vs L35 residual vs L23 residual**
+     (and L47 routed-only slots) to determine whether Qwen's `-0.04` mid-layer transfer requires the accumulated
+     **residual stream** (challenging rule 8 at 30B cross-tokenizer scale) or simply a deeper MoE layer (L35/L47
+     routed-only slots).
 
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
