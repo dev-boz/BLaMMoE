@@ -655,6 +655,40 @@ results in `results/toy_ab_gate/<unit>/fresh_{stale,fresh}_*.{json,log,pt}`.
      isolation, (c) wide bus (`d_bus >= 512..1024`) with WP4 ridge warm-start, and (d) multi-depth uneven links
      (heavier at `50%` and `75%`, lighter early).
 
+**2026-11-29 (late night), Rung 1 — learned per-token multi-layer routing translator (`blammoe/pilot/midrouter.py`, `scripts/pilot_midrouter.py`, `midrouter.json`):**
+- Built and verified factorized per-token routers (`LayerSlotRouter` / `MultiLayerMidRouter`: `slot_probs = softmax(s_slots)`
+  over Qwen layers `{L11, L23, L35, L47}` × `g = sigmoid(s_gate(x, p_routed))` with direct geometric skip inspecting
+  `[cos, log_norm_ratio, rel_dist, log_x_norm]` + optional low-rank `d_proj=32` content bilinear scorer; verified on CPU
+  float64 in `tests/test_midrouter.py`, 3 passed including `< 1e-6` uncached hook parity, signal-vs-noise slot selection,
+  and `p_wrong` self-protection).
+- Trained 5 independent 3-layer routers (`L13, L24, L38` simultaneously, 240 steps, early-stopped on `val`) end-to-end
+  through frozen 30B Nemotron's upper layers on `probe_nq_zh2` (`fit=2,880 src`, `val=360 src`, `virgin_test=360 NEW src`,
+  `std_eval=64 src`):
+
+  | Variant (`L13+L24+L38` learned router) | Carrier type | `p_wrong` | `virgin_test` `-base` | `virgin_test` `-mean` | `virgin` `wr-base` | `std_eval` `-base` | `std_eval` `wr-base` | `vs fixed stack` (virgin/eval) |
+  |---|---|---|---|---|---|---|---|---|
+  | `moe_cum_geom` (909 params) | **100% routed MoE** | 0.00 | `-0.0258 [-0.0350,-0.0166]` | `-0.0397` | `+0.0318` | `-0.0223 [-0.0360,-0.0081]` | `+0.0439` | `+0.0058 / +0.0106` |
+  | **`moe_cum_content`** | **100% routed MoE** | 0.00 | **`-0.0381 [-0.0495,-0.0263]`** | **`-0.0656`** | `+0.0783` | **`-0.0379 [-0.0514,-0.0248]`** | `+0.0850` | **`-0.0064 [-0.0126,-0.0004]`** / `-0.0049` |
+  | **`moe_cum_safe`** | **100% routed MoE** | 0.15 | **`-0.0364 [-0.0481,-0.0248]`** | **`-0.0439`** | **`+0.0140`** | **`-0.0345 [-0.0485,-0.0205]`** | **`+0.0163`** | `-0.0048 / -0.0016` |
+  | **`resid_content`** | Full residual | 0.00 | **`-0.0502 [-0.0638,-0.0363]`** | **`-0.1001`** | `+0.1543` | **`-0.0535 [-0.0717,-0.0360]`** | `+0.1910` | `-0.0071 / -0.0072` |
+  | **`resid_safe`** | Full residual | 0.15 | **`-0.0460 [-0.0575,-0.0342]`** | **`-0.0516`** | **`+0.0065`** | **`-0.0489 [-0.0643,-0.0345]`** | **`+0.0103`** | `-0.0030 / -0.0026` |
+
+- **Emergent routing behaviors learned purely from CE (zero hand-coded layer pairings or difficulty labels):**
+  1. **Automatic diagonal depth discovery:** Both pure routed MoE and residual routers independently sharpened onto
+     `L13 -> 59-71% Q_L35`, `L24 -> 77-85% Q_L35`, `L38 -> 70-76% Q_L47/Final` (rejecting noisy `Q_L11/L23` to 3-8%).
+  2. **Per-token difficulty selectivity:** Without any difficulty supervision, gates correlate strongly with Nemotron's
+     solo surprisal (`corr = +0.35 to +0.38` at `L13`, `+0.26` at `L24`, `+0.32 to +0.34` at `L38`), opening ~2x wider on
+     hard tokens (`> 4 bits`) than easy tokens (`< 1 bit`; e.g., `resid_content` L13 p10=0.033 vs p90=0.332).
+  3. **Wrong-donor self-protection (`*_safe`):** Adding 15% self-supervised cross-window donor roll during training makes
+     `resid_safe` slash gates `0.12/0.28/0.17 -> 0.05/0.10/0.07` on disjoint wrong partners — cutting wrong-donor harm
+     **24x** (`+0.154 -> +0.0065` virgin, `+0.191 -> +0.0103` eval) while still beating the fixed-scale stack on correct
+     donors; `moe_cum_safe` cuts wrong-donor harm **5.6x** (`+0.078 -> +0.0140`) while delivering `-0.0364 / -0.0345` from
+     pure routed MoE experts alone.
+  4. **Beats forced fixed-scale stacks:** Learned per-token routing statistically beats the forced `L24+L38` fixed stack
+     on pure routed MoE (`-0.0381` vs `-0.0316`, paired `-0.0064 [-0.0126, -0.0004]`) and reaches `-0.0502` (virgin) /
+     `-0.0535` (eval) on full residuals (**2.35x** final-layer transfer, **44%** of the `-0.1205` logit bridge with zero
+     vocab dictionary and zero donor head).
+
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
   it). Pick an off-the-shelf small MoE pair that fits the CMPs, verify the registry against the real
