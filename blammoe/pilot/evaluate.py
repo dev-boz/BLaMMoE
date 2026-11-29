@@ -188,7 +188,8 @@ def evaluate_domain(pair, views_a: list[TokView], views_b: list[TokView], pad_a:
             if same:
                 raise ValueError(f"wrong partner from the same source in batch at {k}: {b}")
     dev = next(pair.parameters()).device
-    conds = {"fused": {}, "solo": {"disabled": frozenset(range(len(pair.links)))}, "wrong": {"partner_roll": 1},
+    conds = {"fused": {}, "fused_oneway": {}, "solo": {"disabled": frozenset(range(len(pair.links)))},
+             "wrong": {"partner_roll": 1},
              **{f"drop{n}": {"disabled": frozenset({n})} for n in range(len(pair.links))}}
     bits = {c: {"a": [], "b": []} for c in conds}
     by_age = {c: {"a": [], "b": []} for c in conds}  # per window {bucket: [bits, chars]}
@@ -202,7 +203,13 @@ def evaluate_domain(pair, views_a: list[TokView], views_b: list[TokView], pad_a:
         P = [{} for _ in ia]
         strata = None
         for c, kw in conds.items():
-            la, lb = run(pair, ba, bb, **kw)
+            if c in ("wrong", "fused_oneway"):
+                # One-way per side: "wrong" prevents 2-hop self-echo (A[0]->B[1]->A[0]) at eval_batch=2;
+                # "fused_oneway" gives a matched one-way correct-partner condition for apples-to-apples comparison.
+                la, _ = run(pair, ba, bb, read_sides=(True, False), **kw)
+                _, lb = run(pair, ba, bb, read_sides=(False, True), **kw)
+            else:
+                la, lb = run(pair, ba, bb, **kw)
             tn = {"a": token_nats(la, ba, skip_chars), "b": token_nats(lb, bb, skip_chars)}
             if strata is None:  # chars and ages per scored token, from the correct partner
                 strata = {side: [(token_chars(r, ts, st), state_ages(r, w, ts)) for (ts, _, st), r, w in zip(tn[side], R, W)]
@@ -262,6 +269,9 @@ def summarize(res: dict) -> dict:
                            for c in bits if c != "solo"}
         r["fused_minus_wrong"] = paired_bootstrap_diff(by_source(bits["fused"][side], src),
                                                        by_source(bits["wrong"][side], src))
+        if "fused_oneway" in bits:
+            r["fused_oneway_minus_wrong"] = paired_bootstrap_diff(by_source(bits["fused_oneway"][side], src),
+                                                                  by_source(bits["wrong"][side], src))
         if "by_age" in res:
             ages = res["by_age"]
             col = lambda c, k: by_source([w[k] for w in ages[c][side]], src)  # noqa: E731

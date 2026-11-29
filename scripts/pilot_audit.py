@@ -45,9 +45,10 @@ def main() -> int:
     t0 = time.time()
     lm_a, lm_b = load_quantized(cfg.models[u.a], "cpu").double(), load_quantized(cfg.models[u.b], "cpu").double()
     tok_a, tok_b = AutoTokenizer.from_pretrained(hf_id_of(cfg.models[u.a])), AutoTokenizer.from_pretrained(hf_id_of(cfg.models[u.b]))
-    pair = HFFusedPair(HFStack(lm_a), HFStack(lm_b), [tuple(l) for l in ck["links"]], d_bus=cfg.d_bus,
-                       n_heads=cfg.n_heads, q_chunk=cfg.q_chunk,
-                       rel_ends=ck.get("rel_ends", "closed")).double()  # checkpoints before 2026-11-09: closed
+    pair = HFFusedPair(HFStack(lm_a), HFStack(lm_b), [tuple(l) for l in ck["links"]],
+                       d_bus=ck.get("d_bus", cfg.d_bus), n_heads=cfg.n_heads, q_chunk=cfg.q_chunk,
+                       rel_ends=ck.get("rel_ends", "closed"),
+                       ffn_mult=ck.get("ffn_mult", 0)).double()  # checkpoints before 2026-11-09: closed
     pair.load_state_dict(ck["state_dict"])
     print(f"loaded in {time.time() - t0:.0f}s", flush=True)
     texts = []

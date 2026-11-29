@@ -103,3 +103,12 @@ def test_run_battery_subsamples_consistently(pairs):
     assert res.n == 300
     assert res.knn_chance == pytest.approx(chance_level(300, 10))
     assert res.mutual_knn > 0.8  # rows stayed paired through the subsample
+
+
+def test_procrustes_residual_handles_wider_source_projection():
+    """Regression: d_a > d_b exact isometric projection must score near 0 residual, not ~0.25."""
+    rng = np.random.default_rng(11)
+    X = rng.standard_normal((4000, 64))
+    Q, _ = np.linalg.qr(rng.standard_normal((64, 32)))
+    B = 2.5 * (X @ Q)
+    assert procrustes_residual(X, B, seed=0) < 0.05

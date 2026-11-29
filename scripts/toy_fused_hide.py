@@ -112,9 +112,12 @@ def main(cfg_path: str, variant: str, threads: int = 4) -> int:
         for arm, abl in arms.items():
             print(f"-- recovery fine-tune '{arm}': hide A {fmt(abl[0].hide)} from B, B {fmt(abl[1].hide)} from A, "
                   f"{hs.finetune_steps} steps", flush=True)
-            ft, r = recovery_finetune(pair, abl, tok_a, tok_b, mixed_draw(*setup.texts(cfg, "train"), L, v.get("p_split", fs.p_split), seed=4242),
+            ft, r = recovery_finetune(pair, abl, tok_a, tok_b,
+                                      mixed_draw(*setup.texts(cfg, "train"), L, v.get("p_split", fs.p_split), seed=4242 + fs.seed),
                                       splits, L, steps=hs.finetune_steps, batch_size=fs.batch_size, lr=hs.lr,
-                                      answer_weight=fs.answer_weight, warmup=hs.finetune_warmup,
+                                      answer_weight=v.get("answer_weight", fs.answer_weight),
+                                      warmup=hs.finetune_warmup,
+                                      answer_in_mean=v.get("answer_in_mean", False),
                                       log=lambda m: print("   ", m, flush=True))
             torch.save(ft.links.state_dict(), out / f"fused_{variant}_ft_{arm}.pt")
             gate = causality_gate(copy.deepcopy(ft).double().eval(), gate_docs, tok_a, tok_b, L, tol=TOL, ablate=abl)

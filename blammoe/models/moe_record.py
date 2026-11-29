@@ -221,10 +221,10 @@ class RecordingMoE(nn.Module):
             _, weights, idx = self.gate(hidden_states)
             acc = torch.zeros_like(flat, dtype=weights.dtype)
         k = idx.shape[-1]
+        run_idx = idx  # pads go to "no expert" (y = 0); the recorded idx stays the router's
+        if self.token_valid is not None:
+            run_idx = idx.masked_fill(~self.token_valid.reshape(-1, 1), self.num_experts)
         if self.grouped:
-            run_idx = idx  # pads go to "no expert" (y = 0); the recorded idx stays the router's
-            if self.token_valid is not None:
-                run_idx = idx.masked_fill(~self.token_valid.reshape(-1, 1), self.num_experts)
             y = self._experts_grouped(flat, run_idx)  # [N, k, d]
             # add a token's experts in ascending id, as HF does (Nemotron sums in float32, where the
             # order shows); the reorder is a permutation, so _Take, not gather (whose scatter-add
@@ -243,7 +243,7 @@ class RecordingMoE(nn.Module):
             return out
         slots = flat.new_zeros(flat.shape[0], k, flat.shape[-1]) if self.record else None
         with torch.no_grad():  # same visiting order as the HF loops: ascending expert id
-            mask = F.one_hot(idx, num_classes=self.num_experts + 1).permute(2, 1, 0)
+            mask = F.one_hot(run_idx, num_classes=self.num_experts + 1).permute(2, 1, 0)
             hit = torch.greater(mask.sum(dim=(-1, -2)), 0).nonzero().squeeze(-1).tolist()
         hit = [e for e in hit if e != self.num_experts]
         step = self._chunk()

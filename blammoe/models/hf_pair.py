@@ -148,12 +148,12 @@ class HFFusedPair(nn.Module):
 
     def __init__(self, A: HFStack, B: HFStack, links: list[tuple[int, int]], d_bus: int = 256,
                  n_heads: int = 8, rel_pos: bool = True, safe_mask: bool = True, checkpoint_blocks: bool = False,
-                 q_chunk: int = 0, rel_ends: str = "closed"):
-        """``rel_ends``: what the char-distance feature measures to. "closed" (the toys, and every pilot
-        run before 2026-11-09): the writer's closed end, so every token of a pre-token that has just
-        closed looks 0 chars old. "token": the writer token's own end, the chars it had actually read.
-        Either way the read mask uses closed ends, and a blocked entry's bias is -inf, so the
-        distance of a token that may not be read never reaches the output."""
+                 q_chunk: int = 0, rel_ends: str = "closed", ffn_mult: int = 0):
+        """``rel_ends``: what the char-distance feature measures to. "closed" (default for legacy
+        checkpoint compatibility): the writer's closed end. "token" (recommended for new runs):
+        the writer token's own end, the chars it had actually read. Either way the read mask uses
+        closed ends, and a blocked entry's bias is -inf, so the distance of a token that may not
+        be read never reaches the output."""
         super().__init__()
         if rel_ends not in ("closed", "token"):
             raise ValueError(f"rel_ends must be 'closed' or 'token', not {rel_ends!r}")
@@ -169,9 +169,18 @@ class HFFusedPair(nn.Module):
         self.rel_pos, self.safe_mask, self.checkpoint_blocks = rel_pos, safe_mask, checkpoint_blocks
         self.q_chunk = q_chunk  # >0: readers attend in chunks of this many queries (memory)
         self.links = nn.ModuleList(
-            Link(A.d_model, B.d_model, d_bus, n_heads, A.n_experts, B.n_experts, REL_BUCKETS if rel_pos else 0)
+            Link(A.d_model, B.d_model, d_bus, n_heads, A.n_experts, B.n_experts, REL_BUCKETS if rel_pos else 0,
+                 ffn_mult=ffn_mult)
             for _ in links
         )
+
+    @torch.no_grad()
+    def init_recency_prior(self, strong: float = 3.0, decay: float = 1.0, null_bias: float = 2.0) -> None:
+        """Initialize every link's char-distance bias with a steep recency prior (overcomes
+        log(S_far / S_near) slot-count dilution across thousands of bus entries at step 0)."""
+        for lk in self.links:
+            lk.rx_a.init_recency_prior(strong, decay, null_bias)
+            lk.rx_b.init_recency_prior(strong, decay, null_bias)
 
     def _block(self, stack: HFStack, i: int, h: torch.Tensor, ctx: dict, link_layers: set[int]) -> torch.Tensor:
         """One block; with ``checkpoint_blocks``, blocks that need grads recompute their
@@ -225,11 +234,14 @@ class HFFusedPair(nn.Module):
         *, disabled: frozenset[int] = frozenset(), partner_roll: int = 0, attn: dict | None = None,
         write_ends_a: torch.Tensor | None = None, write_ends_b: torch.Tensor | None = None,
         ablate: tuple[BusAblation, BusAblation] = (NO_ABLATION, NO_ABLATION), hidden: bool = False,
+        read_sides: tuple[bool, bool] = (True, True),
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Same contract as the toy ``FusedPair.forward``. ``ends_*`` [B, T]: chars each position
         has read; ``write_ends_*``: when each position may be read by the partner (pass
         closed-token ends: required when ``safe_mask``). ``disabled``: link numbers switched off.
         ``partner_roll``: each model hears another document's partner (wrong-partner control).
+        ``read_sides``: (a_reads_b, b_reads_a); set one side False for one-way wrong-partner controls
+        so the partner runs solo and cannot echo the reader's own inputs back at later links.
         ``hidden``: return each model's final hidden states instead of logits (for ``HFStack.ce``)."""
         if self.safe_mask and (write_ends_a is None or write_ends_b is None):
             raise ValueError("safe_mask pair needs closed-token writer ends (write_ends_a / write_ends_b)")
@@ -249,10 +261,11 @@ class HFFusedPair(nn.Module):
             rel_a, rel_b = char_distance_buckets(ends_a, db), char_distance_buckets(ends_b, da)
         next_a = next_b = 0
         links_a, links_b = {a for a, _ in self.link_layers}, {b for _, b in self.link_layers}
+        read_a, read_b = read_sides
         for n, ((la, lb), link) in enumerate(zip(self.link_layers, self.links)):
-            active = n not in disabled
+            active = n not in disabled and (read_a or read_b)
             ma, mb = A.moe[la], B.moe[lb]
-            ma.record = mb.record = active
+            ma.record, mb.record = active and read_b, active and read_a
             try:
                 for i in range(next_a, la + 1):
                     ha = self._block(A, i, ha, ctx_a, links_a)
@@ -263,23 +276,34 @@ class HFFusedPair(nn.Module):
             next_a, next_b = la + 1, lb + 1
             if not active:
                 continue
-            sa, ia = ma.last_slots.roll(partner_roll, 0), ma.last_idx.roll(partner_roll, 0)
-            sb, ib = mb.last_slots.roll(partner_roll, 0), mb.last_idx.roll(partner_roll, 0)
+            sa = ia = sb = ib = None
+            if read_b:
+                sa, ia = ma.last_slots.roll(partner_roll, 0), ma.last_idx.roll(partner_roll, 0)
+            if read_a:
+                sb, ib = mb.last_slots.roll(partner_roll, 0), mb.last_idx.roll(partner_roll, 0)
             ma.last_slots = ma.last_idx = mb.last_slots = mb.last_idx = None  # free the big tensors
             raw = (sa, sb)
-            sa, lb_mask = ablate[0].apply(n, sa, ia, mask_b)  # what B may read of A
-            sb, la_mask = ablate[1].apply(n, sb, ib, mask_a)  # what A may read of B
             dt = link.rx_a.gate.dtype
-            out_a, out_b = self._link(
-                link, ha.to(dt), hb.to(dt), sa.to(dt), sb.to(dt), la_mask, lb_mask, ia, ib,
-                attn is not None, rel_a, rel_b, ablate[0].tags, ablate[1].tags,
-            )
+            w_ab = w_ba = None
+            la_mask = lb_mask = None
+            if read_a:
+                sb, la_mask = ablate[1].apply(n, sb, ib, mask_a)  # what A may read of B
+                out_a = self._read(link.rx_a, ha.to(dt), link._bus(link.tx_b, sb.to(dt), link.eid_b, ib, ablate[1].tags),
+                                   la_mask, attn is not None, rel_a)
+                if attn is not None:
+                    out_a, w_ab = out_a
+                ha = out_a.to(ha.dtype)
+            if read_b:
+                sa, lb_mask = ablate[0].apply(n, sa, ia, mask_b)  # what B may read of A
+                out_b = self._read(link.rx_b, hb.to(dt), link._bus(link.tx_a, sa.to(dt), link.eid_a, ia, ablate[0].tags),
+                                   lb_mask, attn is not None, rel_b)
+                if attn is not None:
+                    out_b, w_ba = out_b
+                hb = out_b.to(hb.dtype)
             if attn is not None:
-                (out_a, w_ab), (out_b, w_ba) = out_a, out_b
                 attn[n] = {"a_reads_b": w_ab, "b_reads_a": w_ba, "a_expert_ids": ia, "b_expert_ids": ib,
                            "a_reads_b_blocked": la_mask, "b_reads_a_blocked": lb_mask,
                            "a_expert_out": raw[0], "b_expert_out": raw[1]}
-            ha, hb = out_a.to(ha.dtype), out_b.to(hb.dtype)
         for i in range(next_a, A.n_blocks):
             ha = self._block(A, i, ha, ctx_a, links_a)
         for i in range(next_b, B.n_blocks):

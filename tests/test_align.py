@@ -131,3 +131,17 @@ def test_fit_from_config_dispatches_on_method():
 def test_mismatched_row_counts_rejected():
     with pytest.raises(ValueError):
         fit_orthogonal(np.zeros((5, 3)), np.zeros((4, 3)))
+
+
+def test_procrustes_scale_is_exact_when_source_wider_than_target():
+    """Regression: when d_a > d_b, energy in null(R) must not enter the scale denominator."""
+    rng = np.random.default_rng(7)
+    # Build centered, column-orthonormal A0 (orthogonal to the all-ones vector) so A0^T A0 = I
+    # and the SVD cross-covariance recovers Q exactly; scale=3.0 tests the denominator directly.
+    raw = np.column_stack([np.ones(200), rng.standard_normal((200, 64))])
+    A0 = np.linalg.qr(raw)[0][:, 1:]
+    Q, _ = np.linalg.qr(rng.standard_normal((64, 32)))
+    B = 3.0 * (A0 @ Q) + rng.standard_normal(32)
+    m = fit_orthogonal(A0, B, scale=True)
+    assert np.allclose(m.W, 3.0 * Q, atol=1e-10)
+    assert residual(m, A0, B) < 1e-20

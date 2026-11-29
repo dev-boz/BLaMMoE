@@ -75,12 +75,15 @@ def train_fused(
         b1 = make_batch([x for x, _ in items], tok1, L, device=dev)
         b2 = make_batch([y for _, y in items], tok2, L, device=dev)
         dropped = frozenset(l for l in sorted(all_links) if drop_rng.random() < link_drop) if link_drop else frozenset()
-        l1, l2 = run_pair(pair, b1, b2, disabled=dropped, **run_kw) if dropped else run_pair(pair, b1, b2, **run_kw)
+        base_dis = run_kw.get("disabled", frozenset())
+        other_kw = {k: v for k, v in run_kw.items() if k != "disabled"}
+        eff_dis = base_dis | dropped
+        l1, l2 = run_pair(pair, b1, b2, disabled=eff_dis, **other_kw) if eff_dis else run_pair(pair, b1, b2, **other_kw)
         wins = (None, None)
         if reward_lam:
             with torch.no_grad():
-                s1, s2 = run_pair(pair, b1, b2, disabled=all_links, **run_kw)
-                w1, w2 = run_pair(pair, b1, b2, partner_roll=1, **run_kw)
+                s1, s2 = run_pair(pair, b1, b2, disabled=all_links, **other_kw)
+                w1, w2 = run_pair(pair, b1, b2, partner_roll=1, disabled=eff_dis, **other_kw) if eff_dis else run_pair(pair, b1, b2, partner_roll=1, **other_kw)
             wins = partner_win_mask(l1, s1, w1, b1.targets), partner_win_mask(l2, s2, w2, b2.targets)
         loss = (pair_loss(l1, b1, answer_weight, wins[0], reward_lam, answer_in_mean)
                 + pair_loss(l2, b2, answer_weight, wins[1], reward_lam, answer_in_mean))
@@ -275,7 +278,7 @@ def hide_ablation(
 def recovery_finetune(
     pair: FusedPair, ablate: tuple[BusAblation, BusAblation], tok1, tok2, draw: Callable, splits, L: int, *,
     steps: int, batch_size: int, lr: float, answer_weight: float, warmup: int = 100,
-    log: Callable[[str], None] = print,
+    answer_in_mean: bool = False, log: Callable[[str], None] = print,
 ) -> tuple[FusedPair, dict]:
     """Fine-tune a COPY of the pair's links with ``ablate`` in force during training and eval.
 
@@ -286,7 +289,8 @@ def recovery_finetune(
     ft = copy.deepcopy(pair)
     before = split_scores(ft, splits, tok1, tok2, L, ablate=ablate)
     history = train_fused(ft, tok1, tok2, draw, L, steps=steps, batch_size=batch_size, lr=lr,
-                          answer_weight=answer_weight, log=log, warmup=warmup, ablate=ablate)
+                          answer_weight=answer_weight, log=log, warmup=warmup, answer_in_mean=answer_in_mean,
+                          ablate=ablate)
     after = split_scores(ft, splits, tok1, tok2, L, ablate=ablate)
     acc = lambda r: {k: r[k]["acc"] for k in ("m1_needs_partner", "m2_needs_partner")}  # noqa: E731
     return ft, {"before": acc(before), "after": acc(after), "train": history}

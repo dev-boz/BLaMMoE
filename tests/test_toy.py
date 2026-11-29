@@ -244,6 +244,15 @@ def test_first_char_matrix_and_diversity_metrics():
     d_same = diversity(solo, solo, partner, texts, chars)
     assert d_same["changed_vs_solo"] == 0.0 and d_same["js_fused_vs_solo"] < 1e-6
 
+    # Regression: char_predictions renormalizes away pad probability so every distribution sums to 1
+    from blammoe.toy.corpus import Sample
+    from blammoe.toy.fused import char_predictions
+    b = make_batch([Sample(text="ab", blind="ab")], tb, 16)
+    logits = torch.zeros(1, b.ids.shape[1], tb.vocab_size)
+    logits[..., tb.pad_id] = 5.0  # heavy pad logit mass must not leave probabilities < 1
+    preds = char_predictions(logits, b, M)
+    assert preds and all(abs(float(v.sum()) - 1.0) < 1e-5 for v in preds.values())
+
 
 def test_char_distance_buckets():
     from blammoe.toy.fused import REL_BUCKETS, char_distance_buckets

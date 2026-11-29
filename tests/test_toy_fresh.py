@@ -76,3 +76,26 @@ def test_fresh_reader_sees_more_than_stale():
     newest = lambda w: torch.where(w[:, None, :] <= reader[:, :, None], w[:, None, :], torch.zeros(())).max(-1).values  # noqa: E731
     lag_f, lag_s = reader - newest(fresh.double()), reader - newest(stale.double())
     assert (lag_f == 0).all() and (lag_s >= 0).all() and lag_s.max() >= 3
+
+
+def test_stale_mode_tracks_true_token_ends_for_rel_pos():
+    """Regression (Gemini #10): stale PartnerStates records both closed ends (for causality mask) and
+    true token ends (for char_distance_buckets when rel_ends=='token'), matching FusedPair, while
+    preserving legacy default rel_ends=='closed'."""
+    _, ta, tb, A, B = setup_pair()
+    samples = [Sample(text=t, blind=t, kind="prose") for t in TEXTS]
+    ba, bb = make_batch(samples, ta, 128), make_batch(samples, tb, 128)
+    for rel_ends in ("closed", "token"):
+        pair = FusedPair(A, B, [0, 1], d_bus=8, n_heads=2, signal="experts", rel_pos=True,
+                         safe_mask=True, rel_ends=rel_ends).double()
+        pair.start_gates(0.9, 0.0)
+        torch.manual_seed(0)
+        for lk in pair.links.values():
+            torch.nn.init.normal_(lk.rx_a.out.weight, std=0.5)
+            torch.nn.init.normal_(lk.rx_a.rel.weight, std=0.5)
+        st = partner_states(pair.B, tb, samples, [0, 1], 128, "stale", "cpu")
+        assert st.token_ends is not None and not torch.equal(st.token_ends, st.ends)
+        with torch.no_grad():
+            want, _ = run_pair(pair, ba, bb)
+            got = read_forward(pair, ba, st)
+        assert torch.allclose(got, want, atol=1e-10)

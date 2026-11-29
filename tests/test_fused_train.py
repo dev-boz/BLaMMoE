@@ -302,3 +302,14 @@ def test_link_drop_switches_links_off_without_touching_the_torch_draws():
     hist = train_fused(pair, ta, tb, draw(), L, **kw, link_drop=1.0)
     assert all(r["dropped"] == [0, 1] for r in hist)
     assert all(torch.equal(before[k], v) for k, v in pair.links.state_dict().items())
+
+
+def test_link_drop_composes_with_reward_lam_and_explicit_disabled():
+    """Regression: combining link_drop with reward_lam and explicit disabled in run_kw must not raise
+    TypeError and must apply the merged disabled mask consistently."""
+    pair, ta, tb = pair_and_toks()
+    pair.start_gates(0.3, 0.3)
+    hist = train_fused(pair, ta, tb, mixed_draw(PROSE, CODE, L, 0.0, seed=5), L, steps=3, batch_size=2,
+                       lr=1e-2, answer_weight=0.0, log=lambda m: None, log_every=1,
+                       link_drop=0.5, link_drop_seed=1, reward_lam=2.0, disabled=frozenset({0}))
+    assert len(hist) == 3 and all("win_rate" in r and "dropped" in r for r in hist)

@@ -41,3 +41,18 @@ def test_matches_hand_computation():
     lp = torch.log_softmax(logits.double(), -1)
     want = -sum(lp[t - 1, ids[t]].item() for t in (2, 3, 4)) / math.log(2)
     assert chars == 3 and bits == pytest.approx(want)
+
+
+def test_encode_matches_pilot_nfc_and_split_special_tokens():
+    import unicodedata
+    from blammoe.pilot import data
+    tk = char_tokenizer(True)
+    # Combining NFD form normalizes to NFC; literal "<s>" inside text splits rather than inserting special id 0
+    raw = "e\u0301"
+    nfc = unicodedata.normalize("NFC", raw)
+    ids, off = encode(tk, "ab<s>cd")
+    v = data.tokenize(tk, "ab<s>cd")
+    assert ids.tolist() == v.ids and off == v.offsets
+    ids_nfd, _ = encode(tk, raw)
+    ids_nfc, _ = encode(tk, nfc)
+    assert torch.equal(ids_nfd, ids_nfc)

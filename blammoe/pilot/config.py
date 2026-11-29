@@ -25,8 +25,11 @@ class PilotUnit:
     b: str
     depths: list = field(default_factory=lambda: [0.25, 0.5, 0.75])
     seed: int = 0
-    rel_ends: str = "closed"  # char-distance feature to the writer's "closed" end or its own "token" end (HFFusedPair)
+    rel_ends: str = "closed"  # legacy default; set "token" explicitly on new units in configs/
     freeze_gates: bool = False  # keep reader gates at gate_start_* for the whole run
+    d_bus: int = 0  # 0 = inherit PilotConfig.d_bus
+    ffn_mult: int = 0  # >0 = add Flamingo GATED XATTN-DENSE FFN (arXiv 2204.14198)
+    recency_prior: bool = False  # True = bias rel distance embeddings steeply toward recent tokens
 
 
 @dataclass
@@ -43,9 +46,10 @@ class ProbeSpec:
     eval_windows: int = 64
     eval_per_window: int = 24
     seed: int = 0
-    d: int = 32  # donor path: attention width = the rank of its delta (the first fit, d 256, overfit from epoch 1)
+    d: int = 32  # legacy default; override explicitly in configs/ for wider probes (e.g. d=256)
     heads: int = 4
-    d_mlp: int = 16  # reader path: hidden width = the rank of its delta (0 is not allowed; the receiver control needs it)
+    d_mlp: int = 16  # reader-only control MLP width
+    donor_d_mlp: int = -1  # -1 = inherit d_mlp (legacy); 0 = omit competing reader MLP on donor adapters
     dropout: float = 0.1
     weight_decay: float = 0.1
     steps: int = 3000  # at most

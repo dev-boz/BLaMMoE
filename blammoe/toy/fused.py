@@ -91,13 +91,18 @@ class Link(nn.Module):
     """
 
     def __init__(self, d_a: int, d_b: int, d_bus: int, n_heads: int, n_exp_a: int = 0, n_exp_b: int = 0,
-                 n_rel_buckets: int = 0):
+                 n_rel_buckets: int = 0, ffn_mult: int = 0):
         super().__init__()
         self.tx_a, self.tx_b = TxAdapter(d_a, d_bus), TxAdapter(d_b, d_bus)
-        self.rx_a = RxAdapter(d_a, d_bus, n_heads, n_rel_buckets)
-        self.rx_b = RxAdapter(d_b, d_bus, n_heads, n_rel_buckets)
+        self.rx_a = RxAdapter(d_a, d_bus, n_heads, n_rel_buckets, ffn_mult=ffn_mult)
+        self.rx_b = RxAdapter(d_b, d_bus, n_heads, n_rel_buckets, ffn_mult=ffn_mult)
         self.eid_a = nn.Embedding(n_exp_a, d_bus) if n_exp_a else None  # tags A's experts
         self.eid_b = nn.Embedding(n_exp_b, d_bus) if n_exp_b else None
+        # Default nn.Embedding is N(0, 1), which contributes ~75% of initial bus variance over tx(h)
+        # (std ~0.58) and swamps expert content. Start small so expert outputs dominate at step 0.
+        for eid in (self.eid_a, self.eid_b):
+            if eid is not None:
+                nn.init.normal_(eid.weight, std=0.02)
 
     @staticmethod
     def _bus(tx: TxAdapter, h: torch.Tensor, eid: nn.Embedding | None, idx: torch.Tensor | None,
@@ -167,19 +172,23 @@ class FusedPair(nn.Module):
     expert-tagged bus entry (receiver decides which to read); "resid" = residual."""
 
     def __init__(self, A: ToyMoELM, B: ToyMoELM, links: list[int], d_bus: int = 64, n_heads: int = 4,
-                 signal: str = "moe", rel_pos: bool = False, safe_mask: bool = False):
+                 signal: str = "moe", rel_pos: bool = False, safe_mask: bool = False, rel_ends: str = "closed",
+                 ffn_mult: int = 0):
         super().__init__()
         if A.cfg.n_layers != B.cfg.n_layers:
             raise ValueError("lockstep fusion needs equal depth")
         if signal not in SIGNALS:
             raise ValueError(signal)
-        self.A, self.B, self.signal, self.rel_pos = A, B, signal, rel_pos
+        if rel_ends not in ("closed", "token"):
+            raise ValueError(f"rel_ends must be 'closed' or 'token', not {rel_ends!r}")
+        self.A, self.B, self.signal, self.rel_pos, self.rel_ends = A, B, signal, rel_pos, rel_ends
         self.safe_mask = safe_mask  # callers use run_pair, which then passes closed-chunk writer ends
         for p in list(A.parameters()) + list(B.parameters()):
             p.requires_grad_(False)
         ea, eb = (A.cfg.n_experts, B.cfg.n_experts) if signal == "experts" else (0, 0)
         self.links = nn.ModuleDict(
-            {str(l): Link(A.cfg.d_model, B.cfg.d_model, d_bus, n_heads, ea, eb, REL_BUCKETS if rel_pos else 0)
+            {str(l): Link(A.cfg.d_model, B.cfg.d_model, d_bus, n_heads, ea, eb, REL_BUCKETS if rel_pos else 0,
+                          ffn_mult=ffn_mult)
              for l in links}
         )
 
@@ -228,7 +237,13 @@ class FusedPair(nn.Module):
         mask_a, mask_b = read_mask(ends_a, wb), read_mask(ends_b, wa)
         rel_a = rel_b = None
         if self.rel_pos:
-            rel_a, rel_b = char_distance_buckets(ends_a, wb), char_distance_buckets(ends_b, wa)
+            da, db = wa, wb
+            if self.rel_ends == "token":
+                da = ends_a.roll(partner_roll, 0)
+                db = ends_b.roll(partner_roll, 0)
+                if experts:
+                    da, db = da.repeat_interleave(A.cfg.top_k, 1), db.repeat_interleave(B.cfg.top_k, 1)
+            rel_a, rel_b = char_distance_buckets(ends_a, db), char_distance_buckets(ends_b, da)
         for l, (blk_a, blk_b) in enumerate(zip(A.layers, B.layers)):
             active = str(l) in self.links and l not in disabled
             cap: dict[str, torch.Tensor] = {}
@@ -377,8 +392,10 @@ def first_char_matrix(tokenizer, chars: list[str]) -> torch.Tensor:
 
 @torch.no_grad()
 def char_predictions(logits: torch.Tensor, batch: Batch, M: torch.Tensor) -> dict[tuple[int, int], torch.Tensor]:
-    """{(sample, chars_read): next-char distribution} at every valid position."""
+    """{(sample, chars_read): next-char distribution} at every valid position (renormalized over
+    mapped characters so pad/unmapped mass cannot skew JS divergence)."""
     p = logits.softmax(-1) @ M.to(logits.device)
+    p = p / p.sum(-1, keepdim=True).clamp_min(1e-12)
     out = {}
     for i, full in enumerate(batch.full_offsets):
         for t in range(len(full) - 1):

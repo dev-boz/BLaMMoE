@@ -8,12 +8,14 @@ the tokenizer adds; zero-width offsets) are context, never scored.
 from __future__ import annotations
 
 import math
+import unicodedata
 
 import torch
 
 
 def encode(tokenizer, text: str) -> tuple[torch.Tensor, list[tuple[int, int]]]:
-    enc = tokenizer(text, return_offsets_mapping=True, add_special_tokens=True)
+    text = unicodedata.normalize("NFC", text)
+    enc = tokenizer(text, return_offsets_mapping=True, add_special_tokens=True, split_special_tokens=True)
     return torch.tensor(enc["input_ids"]), [tuple(o) for o in enc["offset_mapping"]]
 
 

@@ -32,10 +32,12 @@ MODES = ("stale", "fresh")
 @dataclass
 class PartnerStates:
     """B's routed expert outputs at each link layer: ``slots[l]`` [N, S, k, d], ``idx[l]`` [N, S, k],
-    and ``ends`` [N, S] = chars a reader must have read to read entry s (NEVER = padding)."""
+    ``ends`` [N, S] = chars a reader must have read to read entry s (closed end; NEVER = padding),
+    and ``token_ends`` [N, S] = actual chars read by entry s (for ``rel_ends == "token"``)."""
     slots: dict[int, torch.Tensor]
     idx: dict[int, torch.Tensor]
     ends: torch.Tensor
+    token_ends: torch.Tensor | None = None
 
 
 def _recorded(B: ToyMoELM, ids: torch.Tensor, links: list[int]) -> dict[int, tuple[torch.Tensor, torch.Tensor]]:
@@ -60,7 +62,8 @@ def partner_states(B: ToyMoELM, tok_b, samples: list[Sample], links: list[int], 
     if mode == "stale":
         b = make_batch(samples, tok_b, L, device=device)
         rec = _recorded(B, b.ids, links)
-        return PartnerStates({l: s for l, (s, _) in rec.items()}, {l: i for l, (_, i) in rec.items()}, closed_token_ends(b))
+        return PartnerStates({l: s for l, (s, _) in rec.items()}, {l: i for l, (_, i) in rec.items()},
+                             closed_token_ends(b), token_ends(b))
     if mode != "fresh":
         raise ValueError(mode)
     rows, where = [], []  # every prefix text[:p] of every sample: its tokens, and (sample, p)
@@ -88,7 +91,7 @@ def partner_states(B: ToyMoELM, tok_b, samples: list[Sample], links: list[int], 
             slots[l][n_i, p_i - 1] = sl[ar, last]
             idx[l][n_i, p_i - 1] = ii[ar, last]
         ends[n_i, p_i - 1] = p_i
-    return PartnerStates(slots, idx, ends)
+    return PartnerStates(slots, idx, ends, ends)
 
 
 def read_forward(pair: FusedPair, batch_a: Batch, st: PartnerStates, *, disabled: frozenset[int] = frozenset(),
@@ -101,7 +104,12 @@ def read_forward(pair: FusedPair, batch_a: Batch, st: PartnerStates, *, disabled
     ends_a = token_ends(batch_a)
     wb = st.ends.roll(partner_roll, 0).repeat_interleave(pair.B.cfg.top_k, 1)
     mask = read_mask(ends_a, wb)
-    rel = char_distance_buckets(ends_a, wb) if pair.rel_pos else None
+    rel = None
+    if pair.rel_pos:
+        db = wb
+        if getattr(pair, "rel_ends", "closed") == "token" and st.token_ends is not None:
+            db = st.token_ends.roll(partner_roll, 0).repeat_interleave(pair.B.cfg.top_k, 1)
+        rel = char_distance_buckets(ends_a, db)
     x = A.tok(batch_a.ids) + A.pos(torch.arange(batch_a.ids.shape[1], device=batch_a.ids.device))
     c = _causal(batch_a.ids.shape[1], batch_a.ids.device)
     for l, blk in enumerate(A.layers):

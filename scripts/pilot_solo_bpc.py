@@ -16,6 +16,7 @@ import json
 import os
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 import torch
@@ -53,10 +54,11 @@ def main() -> int:
         rows = [json.loads(l) for l in open(path)][:n]
         per = []
         for r in rows:
-            ids, off = encode(tok, r["text"])
+            text = unicodedata.normalize("NFC", r["text"])
+            ids, off = encode(tok, text)
             with torch.no_grad():
                 logits = lm(ids[None].to(device)).logits[0]
-            per.append(doc_bits(logits, ids, off, len(r["text"])))
+            per.append(doc_bits(logits, ids, off, len(text)))
         bits, chars = sum(b for b, _ in per), sum(c for _, c in per)
         res["domains"][path.stem] = {"bpc": bits / chars, "rows": per}
         print(f"{path.stem:12s} {bits / chars:.4f} bits/char ({len(per)} windows) {time.time() - t0:.0f}s", flush=True)

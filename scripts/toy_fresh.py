@@ -59,9 +59,13 @@ def main(cfg_path: str, variant: str, mode: str, threads: int = 4) -> None:
     opt = torch.optim.AdamW(pair.bridge_parameters(), lr=fs.lr, weight_decay=0.0)
     steps, history = v.get("steps", fs.steps), []
     for step in range(steps):
-        samples = [x for x, _ in draw(fs.batch_size)]
-        ba = make_batch(samples, tok_a, L, device=device)
-        loss = pair_loss(read_forward(pair, ba, states(samples)), ba, v.get("answer_weight", fs.answer_weight))
+        items = draw(fs.batch_size)
+        samples_a = [x for x, _ in items]
+        samples_b = [y for _, y in items]
+        ba = make_batch(samples_a, tok_a, L, device=device)
+        loss = pair_loss(read_forward(pair, ba, states(samples_b)), ba,
+                         v.get("answer_weight", fs.answer_weight),
+                         answer_in_mean=v.get("answer_in_mean", False))
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()

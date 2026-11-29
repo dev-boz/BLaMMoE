@@ -185,11 +185,13 @@ def test_backward_keeps_only_packed_weights(kind, grouped):
     assert any(sorted(c) == sorted(w.shape) for c in caught)  # linear saves it transposed
 
 
+@pytest.mark.parametrize("grouped", [False, True])
 @pytest.mark.parametrize("kind", sorted(MAKERS))
-def test_padding_skips_the_routed_experts_only_at_pads(kind):
+def test_padding_skips_the_routed_experts_only_at_pads(kind, grouped):
     m = build(kind)
     block = RecordingMoE(_moe_block(m))
     block.quantize(16)
+    block.grouped = grouped
     x = torch.randn(2, 11, 32, dtype=torch.float64, generator=torch.Generator().manual_seed(7))
     valid = torch.ones(2, 11, dtype=torch.bool)
     valid[0, 8:] = False  # right padding

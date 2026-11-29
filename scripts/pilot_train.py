@@ -63,10 +63,13 @@ def main() -> int:
     tok_a, tok_b = AutoTokenizer.from_pretrained(hf_id_of(cfg.models[u.a])), AutoTokenizer.from_pretrained(hf_id_of(cfg.models[u.b]))
     A, B = HFStack(lm_a), HFStack(lm_b)
     links = links_at_depths(A, B, u.depths)
+    d_bus = u.d_bus or cfg.d_bus
     torch.manual_seed(u.seed)
-    pair = HFFusedPair(A, B, links, d_bus=cfg.d_bus, n_heads=cfg.n_heads, checkpoint_blocks=cfg.checkpoint_blocks, q_chunk=cfg.q_chunk,
-                        rel_ends=u.rel_ends).to(dev)
+    pair = HFFusedPair(A, B, links, d_bus=d_bus, n_heads=cfg.n_heads, checkpoint_blocks=cfg.checkpoint_blocks, q_chunk=cfg.q_chunk,
+                        rel_ends=u.rel_ends, ffn_mult=u.ffn_mult).to(dev)
     pair.start_gates(cfg.gate_start_a, cfg.gate_start_b)
+    if u.recency_prior:
+        pair.init_recency_prior()
     log(f"unit {u.name}: {u.a}+{u.b} links {links} (depths {u.depths}) seed {u.seed}; "
         f"translator {sum(p.numel() for p in pair.parameters()) / 1e6:.1f}M params; loaded in {time.time() - t0:.0f}s")
     if dev.type == "cuda":
@@ -82,7 +85,7 @@ def main() -> int:
                     grad_clip=cfg.grad_clip, log=log, log_every=cfg.log_every, ce_chunk=cfg.ce_chunk,
                     freeze_gates=u.freeze_gates)
     torch.save({"state_dict": pair.state_dict(), "links": links, "unit": vars(u), "steps": steps,
-                "rel_ends": u.rel_ends}, out / "translator.pt")
+                "rel_ends": u.rel_ends, "d_bus": d_bus, "ffn_mult": u.ffn_mult}, out / "translator.pt")
     (out / "history.json").write_text(json.dumps(history))
     log(f"trained {steps} steps in {time.time() - t0:.0f}s")
 

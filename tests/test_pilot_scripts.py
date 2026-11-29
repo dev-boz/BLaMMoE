@@ -82,7 +82,8 @@ def test_scripts_end_to_end(tmp_path):
     assert all(g == hist[0]["gates"][0] for r in hist for g in r["gates"])  # frozen at the start value
     for d in ("dx", "dy"):
         s = res["domains"][d]["summary"]
-        assert set(s["a"]["minus_solo"]) == {"fused", "wrong", "drop0", "drop1"}
+        assert set(s["a"]["minus_solo"]) == {"fused", "fused_oneway", "wrong", "drop0", "drop1"}
+        assert "fused_oneway_minus_wrong" in s["a"]
         assert s["a"]["attraction"]["positions"] > 0
         assert res["domains"][d]["raw"]["sources"] == ["s0", "s1", "s0", "s1"]  # wrong partner = other doc
         assert s["a"]["minus_solo"]["fused"]["n_docs"] == 2  # bootstrap over documents
@@ -190,6 +191,7 @@ def test_probe_script_end_to_end(tmp_path):
     n_eval = sum(len(r["samples"]) for r in plan["eval"])
     res = json.loads((od / "probe.json").read_text())
     assert res["n_eval"] == n_eval > 0
+    assert "fresh" in res["ridge"] and "ce_refine" in res["ridge"]["fresh"]
     assert res["base_vs_native_solo"]["max_abs"] < 1e-6  # float64 here; bf16 on the real model
     for role in ("donor", "reader"):
         bc = res["batch_check"][role]
@@ -225,6 +227,7 @@ def test_probe_script_end_to_end(tmp_path):
     assert {"base", "stale", "fresh", "stale_wrong", "fresh_wrong", "stale_fg", "inject_fresh", "inject_stale_wrong"} <= set(bn["nats"])
     assert bn["nats"]["inject_fresh"].shape == (2, n_eval)  # per fit seed
     assert "fresh-fresh_wrong" in br["inject"]["splits"]["all"] and len(br["inject"]["fit"]["fresh"]) == 2
+    assert "fresh-base" in br["inject_scalar"]["splits"]["all"] and "fresh" in br["inject_scalar"]["fit"]
     assert max(bn["known_len"]["fresh"]) <= 3  # a fresh state lacks at most the bytes of one unfinished char
     # the caches no longer match: another donor depth, then a new plan (another sampling seed)
     c = json.loads(cfg.read_text())

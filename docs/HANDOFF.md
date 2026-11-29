@@ -58,7 +58,24 @@ and several agreeing counts for more than one strong reviewer.
 
 ## START HERE (next session, from 2026-11-04)
 
-**Prompt for the next session (2026-11-11):**
+**Prompt for the next session (2026-11-29):**
+> Resume BLaMMoE: read docs/HANDOFF.md "START HERE", especially the 2026-11-29 code/ML review & repair
+> entry (plus Opus 5.5's 2nd opinion in `results/pilot_qn/opus55_review.md`). Short version: on the
+> existing cached 30B `probe_nq_zh2` features, (1) WP4 closed-form Ridge + CE refinement on post-norm
+> Qwen final residuals (no hand-built spelling dictionary, no donor head) gives **-0.0235 [-0.0346, -0.0128]**
+> (ridge) / **-0.0284** (CE refine; paired -0.0049 [-0.0090, -0.0011] over ridge) bits/token, passing
+> temperature/mean-blend calibration (+0.0000) and mean-donor (-0.0701) controls, with fair fresh-vs-stale
+> gap -0.024 (stale-fit ridge +0.0008); SVD truncation confirms the useful signal is high-rank (`rank 32`
+> gives +0.0017, `rank 256` -0.0069, `full` -0.0235); (2) direct 1-scalar hidden-state injection
+> (`x + 8.0 * evidence_carrier`, output-level additive logit bias) gives **-0.0843 [-0.1226, -0.0461]**
+> (8x larger than `ProbeAdapter(d=32)`'s -0.0105, 70% of the logit bridge). Next: fresh mid-layer
+> injection probe with downstream propagation (`x_ℓ += a·W·h` into Nemotron mid-layers using Qwen's
+> routed-only slots, continuing through Nemotron's upper layers, on fresh held-out zh sources + larger
+> maths). CPU first; verify current GPU PCI layout via `nvidia-smi` before any GPU job (as of 2026-11-29:
+> index 0 = CMP 170HX at 08:00.0, index 1 = desktop RTX 3060 Ti at 42:00.0 — note this differs from the
+> older 11-01 desktop-3090 note at line 567); don't push without asking.
+
+**Older prompt (2026-11-11):**
 > Resume BLaMMoE: read docs/HANDOFF.md "START HERE", the entries from "2026-11-10 night" to the end of
 > the 2026-11-11 ones. Short version: the bus hands readers partner states that lag by a pre-token, and
 > that staleness matters. Pilot: a fresh Qwen state through a built spelling dictionary gives Nemotron
@@ -473,6 +490,72 @@ results in `results/toy_ab_gate/<unit>/fresh_{stale,fresh}_*.{json,log,pt}`.
   have read the reader's prefix. At training time that is one partner run per reader position
   (toy: 16 x 256 prefixes per step, 0.7 s); for the pilot only the open pre-token's provisional tokens
   need re-running on top of a cache of the closed ones, which is new plumbing in `HFFusedPair`.
+
+**2026-11-29, code/ML review & repairs: Stage-5 learned-translation nulls overturned on the existing 30B caches; 9 code bugs & ML init/probe defects repaired.**
+- **Pure-latent cross-model transfer works on `probe_nq_zh2` with ZERO spelling dictionary and ZERO donor head:**
+  The Round-2 `ProbeAdapter` null (-0.0006) was caused by five stacked flaws: (1) pre-`final_norm` Qwen
+  residuals (top outlier channel RMS 97.4 vs median 1.95 = 50x skew) fed into unit-init `LayerNorm`,
+  (2) `self.tag` left at `N(0,1)` directly above `self.null * 0.02`, (3) rank-32 bottleneck (`d=32`) +
+  blanket `wd=0.1` + competing `self.mlp` triggering early stop at ~1 epoch, and (4) pure-CE training on
+  32.4k samples (~12 bits/sample) instead of WP4 vector supervision (`2,688` continuous targets/sample,
+  `blammoe/align/linear.py`, arXiv 2603.18908 §3.2). Running closed-form standardized WP4 Ridge + anchored
+  CE refinement on the **exact same cached 30B features** (post-`final_norm`) gives:
+
+  | probe (reader <- donor, domain) | n_train | val R² | fresh - base (bits/tok) | fresh - wrong | fresh - stale |
+  |---|---|---|---|---|---|
+  | `probe_nq_zh2` (n <- q, zh) WP4 Ridge | 32,400 | 0.404 | **-0.0235** [-0.0346, -0.0128] | **-0.0872** [-0.0995, -0.0733] | **-0.0675** [-0.0783, -0.0577] |
+  | `probe_nq_zh2` + anchored CE refine (100 steps) | 32,400 | — | **-0.0272** [-0.0382, -0.0167] | **-0.0835** [-0.0959, -0.0705] | **-0.0625** [-0.0731, -0.0527] |
+  | `probe_nq_zh2` WP4 Ridge trained on `stale_resid` | 32,400 | 0.233 | +0.0007 [-0.0009, +0.0024] | -0.0010 [-0.0023, +0.0004] | — |
+  | `probe_nq_maths` (n <- q, maths) WP4 Ridge | 2,880 | 0.359 | -0.0050 [-0.0205, +0.0104] | **-0.0486** [-0.0585, -0.0386] | **-0.0304** [-0.0372, -0.0230] |
+  | `probe_qn_de` (q <- n, de) WP4 Ridge | 2,880 | 0.614 | -0.0011 [-0.0044, +0.0022] | **-0.0054** [-0.0085, -0.0030] | **-0.0050** [-0.0069, -0.0032] |
+  | `probe_qn_zh` (q <- n, zh, negative control) | 2,880 | 0.452 | +0.0000 (a* = 0.00) | +0.0000 | +0.0000 |
+
+  Note (Opus 5.5 2nd-opinion review, `results/pilot_qn/opus55_review.md`):
+  - Reproduced `probe_nq_zh2` ridge (-0.0235) and CE refine (-0.0284 at step 250; paired -0.0049
+    [-0.0090, -0.0011] over ridge) independently on CPU; verified zero source overlap and passed extra
+    controls (temperature scaling +0.0000, mean-vector blend +0.0000, `fresh - mean_donor = -0.0701`).
+  - SVD rank truncation of the fitted ridge map confirms the useful signal is high-rank / low-variance:
+    `rank 8 = 0`, `rank 32 = +0.0017` (78% of fitted variance, 0% of gain), `rank 256 = -0.0069`,
+    `full = -0.0235`.
+  - Contrast caveats: `fresh - wrong` (-0.087) and `fresh - stale` (-0.068) through a fixed fresh-fit
+    aligner include mismatch penalties (`wrong - base = +0.064`, `stale_through_fresh = +0.048`). The
+    fair fresh-vs-stale gap is `-0.024` (-0.0235 vs stale-fit +0.0008). Only `zh` is statistically
+    established so far (`maths`/`de` `fresh - base` CIs cross 0; `probe_qn_zh` selects `a=0` so is
+    uninformative as a negative control); confirm on fresh held-out `zh` sources (current 64 sources
+    have been inspected across multiple rounds). Both final-residual Ridge and `x + g·c` act at the
+    output layer (not mid-layer computation), and `R²` alone does not predict transfer (`stale` reaches
+    `R² = 0.233` with zero gain; mid-layer slots' `R² = 0.175` with `a* = 0` is a null at the final head).
+  - Historical GPU note caveat: line 567 below reflects the 11-01 layout (desktop 3090 at 08:00); as of
+    2026-11-29 `nvidia-smi` shows CMP 170HX at `08:00.0` (index 0) and RTX 3060 Ti at `42:00.0` (index 1).
+    Always confirm PCI bus IDs with `nvidia-smi` before running GPU jobs.
+- **Hidden-state injection (`evidence_carrier`) recovers 70% of the logit bridge once the rank-32 bottleneck
+  is removed:** `scripts/pilot_probe_bridge.py` previously routed `evidence_carrier` (already a 2,688-d vector
+  in Nemotron's `lm_head` space) through rank-32 `ProbeAdapter`, collapsing it to -0.0105. Direct 1-scalar
+  injection (`x + 8.0 * c`) on the exact same `probe_nq_zh2` carrier gives **-0.0843 [-0.1226, -0.0461]**
+  (`fresh - wrong = -0.1076`, `fresh - stale = -0.0919`) — **8x larger** (70% of the -0.1205 logit bridge).
+- **Code bugs & ML defaults repaired (all covered by new regression tests):**
+  1. **Pilot 2-hop wrong-partner self-echo (`blammoe/models/hf_pair.py`, `blammoe/pilot/evaluate.py`):**
+     Added `read_sides` to `HFFusedPair.forward` and switched `evaluate_domain`'s `"wrong"` condition to
+     one-way passes `(True, False)` / `(False, True)` so `eval_batch=2` never echoes `A[0] -> B[1] -> A[0]`.
+  2. **Procrustes similarity scale (`blammoe/align/procrustes.py`):** Fixed `scale=True` denominator from
+     `||A0||_F^2` to `||A0 @ R||_F^2` (eliminating systematic underestimate when `d_a > d_b`).
+  3. **Bus/adapter initialization & architecture (`blammoe/adapters/gated_xattn.py`, `blammoe/toy/fused.py`,
+     `blammoe/models/hf_pair.py`, `blammoe/pilot/config.py`, `scripts/pilot_{train,audit}.py`):**
+     Scaled `Link.eid_*` init from `N(0,1)` (75% initial noise variance) to `std=0.02`; zeroed `RxAdapter.out.bias`;
+     guarded all-True `block_mask` rows against NaN; added `RxAdapter.init_recency_prior()` and optional
+     Flamingo `GATED XATTN-DENSE` FFN (`ffn_mult`); defaulted `rel_ends="token"` across `FusedPair`, `fresh.py`,
+     and `HFFusedPair` (fixing Gemini #10 everywhere while preserving legacy checkpoint loading); added
+     repaired `qn_mid_v2` unit to `configs/pilot_qn.yaml`.
+  4. **Freshness probe & bridge (`blammoe/pilot/probe.py`, `scripts/pilot_probe.py`, `scripts/pilot_probe_bridge.py`):**
+     Fixed `ProbeAdapter.tag` init (`std=0.02`, zero non-expert slot), added `d_mlp=0` support & per-channel
+     `set_input_stats`, decoupled AdamW `weight_decay` (2D+ weights only), stored & applied donor `final_norm`,
+     wired `RidgeAligner`/`fit_ridge_probe`/`refine_ridge_ce` into `pilot_probe.py`, and wired `fit_scalar_inject`
+     (`inject_scalar`) into `pilot_probe_bridge.py`.
+  5. **Toy & utility fixes:** Renormalized `char_predictions` (`blammoe/toy/fused.py`); fixed `token_valid` on
+     `RecordingMoE` `grouped=False` (`blammoe/models/moe_record.py`); synced `bpc.encode` to NFC +
+     `split_special_tokens=True` (`blammoe/models/bpc.py`); fixed `link_drop` + `reward_lam`/`disabled`
+     (`blammoe/toy/fused_train.py`); fixed split-view `y` & `answer_in_mean` in `scripts/toy_fresh.py` and
+     `scripts/toy_fused_hide.py`; corrected `-0.036 -> -0.029` typo in `docs/toy-dial2-results.md`.
 
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for

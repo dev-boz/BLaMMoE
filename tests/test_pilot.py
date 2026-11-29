@@ -175,7 +175,8 @@ def test_eval_open_gates_shift_the_models(toks, real_pair):
     s = evaluate.summarize(res)
     for side in ("a", "b"):
         assert s[side]["attraction"]["shift"] > 0 and s[side]["attraction"]["dependence"] > 0
-        assert set(s[side]["minus_solo"]) == {"fused", "wrong", "drop0", "drop1"}
+        assert set(s[side]["minus_solo"]) == {"fused", "fused_oneway", "wrong", "drop0", "drop1"}
+        assert "fused_oneway_minus_wrong" in s[side]
 
 
 def test_shared_boundaries_and_first_chars(toks):
@@ -441,3 +442,41 @@ def test_query_chunked_readers_match_and_keep_grads():
             out = data.run(pair, data.make_batch(va, 0), data.make_batch(va, 0), attn=attn)
         assert all(torch.allclose(o, r, rtol=0, atol=1e-12) for o, r in zip(out, ref_out))
         assert torch.allclose(attn[0]["a_reads_b"], attn_ref[0]["a_reads_b"], rtol=0, atol=1e-12)
+
+
+def test_wrong_partner_one_way_has_no_two_hop_self_echo_at_batch_2():
+    """Regression: at eval_batch=2 with 2+ links, bidirectional partner_roll=1 creates a 2-hop loop
+    A[0]->B[1]->A[0] from link 1 on. One-way read_sides=(True, False) keeps B[1] strictly independent
+    of A[0] at every link."""
+    _, _, pair = tiny_pair(gate=0.6, links=((0, 1), (1, 3)))
+    va = char_views(["abc defgh abc", "hgf edc ba ab"])
+    vb = char_views(["abc defgh abc", "hgf edc ba ab"])
+    ba, bb = data.make_batch(va, 0), data.make_batch(vb, 0)
+    ba2 = data.make_batch(char_views(["zzz yyyxx zzz", "hgf edc ba ab"]), 0)
+    att1, att2 = {}, {}
+    with torch.no_grad():
+        data.run(pair, ba, bb, partner_roll=1, read_sides=(True, False), attn=att1)
+        data.run(pair, ba2, bb, partner_roll=1, read_sides=(True, False), attn=att2)
+    assert float((att1[0]["b_expert_out"][0] - att2[0]["b_expert_out"][0]).abs().max()) == 0.0
+    assert float((att1[1]["b_expert_out"][0] - att2[1]["b_expert_out"][0]).abs().max()) == 0.0
+    # Positive control: bidirectional roll=1 at batch=2 DOES echo back at link 1
+    bi1, bi2 = {}, {}
+    with torch.no_grad():
+        data.run(pair, ba, bb, partner_roll=1, attn=bi1)
+        data.run(pair, ba2, bb, partner_roll=1, attn=bi2)
+    assert float((bi1[1]["b_expert_out"][0] - bi2[1]["b_expert_out"][0]).abs().max()) > 1e-6
+
+
+def test_nested_checkpointing_with_quantized_non_link_moe_matches_plain():
+    """Regression: checkpoint_blocks=True over a 4-bit quantized non-link MoE block matches the
+    uncheckpointed path in both loss and translator gradients."""
+    va = char_views(["abc defgh abc", "hgf edc ba ab cc"])
+    _, _, plain = tiny_pair(gate=0.4, links=((0, 1),))  # block 1 (q) and block 3 (n) are non-link MoE blocks
+    for st in (plain.A, plain.B):
+        for b in st.moe.values():
+            b.quantize(16)
+    ref_loss, ref_grads = _loss_and_grads(plain, va, va, chunk=5)
+    plain.checkpoint_blocks = True
+    loss, grads = _loss_and_grads(plain, va, va, chunk=5)
+    assert torch.allclose(loss, ref_loss, rtol=0, atol=1e-12)
+    assert all(torch.allclose(g, r, rtol=0, atol=1e-12) for g, r in zip(grads, ref_grads))

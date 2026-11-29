@@ -221,3 +221,81 @@ def test_planted_carrier_is_found_by_the_fit_and_scales_with_alpha():
     base = float(probe.adapter_nats(None, xv, None, None, tv, w, None).mean())
     # pure noise only lets the reader path learn the target prior; the planted answer is found
     assert got[3.0] < 0.05 * got[0.0] and 0.7 * base < got[0.0] <= base
+
+
+def test_probe_adapter_handles_zero_d_mlp_outliers_and_multi_slot_experts():
+    """Regression: d_mlp=0 disables the competing reader MLP; set_input_stats absorbs 100x pre-norm
+    outlier channels; expert tags start small (0.02, zero for non-expert) and learn over k>1 slots."""
+    gen = torch.Generator().manual_seed(7)
+    w = torch.randn(6, 8, generator=gen)
+    code = torch.randn(6, 6, generator=gen) * 2.0
+    n_tr, n_va, n_ev = 500, 150, 200
+    def make_multi(n):
+        c = torch.randint(0, 6, (n,), generator=gen)
+        # 4 routed slots; slot 1 carries the signal under expert id 2, plus a 100x outlier on channel 0
+        slots = 0.2 * torch.randn(n, 4, 6, generator=gen)
+        slots[:, 1] = code[c]
+        slots[:, :, 0] += 100.0 * torch.randn(n, 4, generator=gen)
+        idx = torch.tensor([0, 2, 1, 3]).expand(n, 4).clone()
+        x = torch.randn(n, 8, generator=gen)
+        x[:, 0] += 100.0 * torch.randn(n, generator=gen)
+        return x, slots, idx, c
+
+    tr, va, ev = make_multi(n_tr), make_multi(n_va), make_multi(n_ev)
+    torch.manual_seed(0)
+    ad = probe.ProbeAdapter(8, 6, 4, d=16, heads=2, d_mlp=0)
+    assert ad.mlp is None
+    assert float(ad.tag.weight[:4].detach().std()) < 0.1 and torch.all(ad.tag.weight[4] == 0)
+    ad.set_input_stats(tr[0], tr[1])
+    assert torch.equal(ad(ev[0], ev[1], ev[2]), ev[0])  # still exact identity at step 0
+    probe.fit_adapter(ad, tr, w, None, steps=250, lr=1e-2, batch=64, seed=0, val=va, val_every=25)
+    base = float(probe.adapter_nats(None, ev[0], None, None, ev[3], w, None).mean())
+    ok = float(probe.adapter_nats(ad, ev[0], ev[1], ev[2], ev[3], w, None).mean())
+    wr = float(probe.adapter_nats(ad, ev[0], ev[1].roll(1, 0), ev[2], ev[3], w, None).mean())
+    assert ok < 0.5 * base and ok < 0.5 * wr
+
+
+def test_wp4_ridge_probe_refine_and_scalar_inject_recover_signal_under_outliers():
+    """WP4 RidgeAligner + CE refinement recovers rotated cross-model transfer under 100x outliers
+    where pure-CE low-rank probes stall; fit_scalar_inject recovers direct head-space injection."""
+    gen = torch.Generator().manual_seed(9)
+    V, d_r, d_d = 32, 24, 20
+    w = torch.randn(V, d_r, generator=gen)
+    Q, _ = torch.linalg.qr(torch.randn(d_r, d_d, generator=gen))
+    def make_split(n):
+        z = torch.randn(n, d_r, generator=gen)
+        # Reader sees weak noisy view of z; donor sees rotated stronger view + 100x outlier channel 0
+        x = 0.4 * z + 0.5 * torch.randn(n, d_r, generator=gen)
+        h = (1.5 * z) @ Q + 0.2 * torch.randn(n, d_d, generator=gen)
+        h[:, 0] += 100.0 * torch.randn(n, generator=gen)
+        probs = (2.5 * z @ w.T).softmax(-1)
+        t = torch.multinomial(probs, 1, generator=gen)[:, 0]
+        return x, h, t
+
+    (xt, ht, tt), (xv, hv, tv), (xe, he, te) = make_split(800), make_split(250), make_split(400)
+    base = float(probe._linear_nats(xe, te, w, None).mean())
+    al, info = probe.fit_ridge_probe(ht, xt, hv, xv, tv, w, None)
+    assert info["val_r2"] > 0.2 and info["alpha"] > 0
+    ok = float(probe._linear_nats(al(xe, he), te, w, None).mean())
+    wr = float(probe._linear_nats(al(xe, he.roll(1, 0)), te, w, None).mean())
+    assert ok < base - 0.1 and ok < wr - 0.3
+    ref = probe.refine_ridge_ce(al, ht, xt, tt, hv, xv, tv, w, None, steps=100, batch=64, val_every=25, patience=3)
+    ok_ref = float(probe._linear_nats(al(xe, he), te, w, None).mean())
+    assert ok_ref <= ok + 0.05 and ref["val"][1] <= ref["val"][0]
+    # Direct 1-scalar hidden-state injection on an exact head-space carrier
+    cv = w[tv] + 0.5 * torch.randn(len(tv), d_r, generator=gen)
+    ce = w[te] + 0.5 * torch.randn(len(te), d_r, generator=gen)
+    g, sc = probe.fit_scalar_inject(xv, cv, tv, w, None)
+    assert g > 0 and sc["val_nats"] < sc["val_base"] - 0.5
+    assert float(probe._linear_nats(xe + g * ce, te, w, None).mean()) < base - 0.5
+    # Regression (Opus 5.5 catch): when ridge starts at a=0 and CE refine never improves on pure noise,
+    # refine_ridge_ce must restore exact a=0 (not the nudged 0.05) matching val[0] == val[1].
+    h_noise_t = torch.randn(len(xt), d_d, generator=gen)
+    h_noise_v = torch.randn(len(xv), d_d, generator=gen)
+    al0 = probe.RidgeAligner(d_d, d_r)
+    with torch.no_grad():
+        al0.alpha.zero_()
+    r0 = probe.refine_ridge_ce(al0, h_noise_t, xt, tt, h_noise_v, xv, tv, w, None,
+                               steps=40, batch=64, val_every=20, patience=2)
+    if r0["best_step"] == 0:
+        assert r0["alpha"] == 0.0 and r0["val"][1] == pytest.approx(r0["val"][0])

@@ -122,10 +122,12 @@ def stack_states(stack, rows: list[list[int]], pos: list[list[int]], layer: int 
 
 
 class ProbeAdapter(nn.Module):
-    """x -> x + MLP(LN x) + out(Attn(LN x -> [null; LN slots + expert tag])). Both outputs start at
-    zero, so an untrained adapter is the reader alone. ``idx`` < 0 marks a slot that is no expert
-    (the final residual carrier, or a zeroed donor). The reader path has rank <= ``d_mlp`` (None: d)
-    and the donor path rank <= ``d``; ``dropout`` acts on both hidden layers (training only)."""
+    """x -> x + MLP(LN(std(x))) + out(Attn(LN(std(x)) -> [null; LN(std(slots)) + expert tag])).
+    Both outputs start at zero, so an untrained adapter is the reader alone. ``idx`` < 0 marks a
+    slot that is no expert (the final residual carrier, or a zeroed donor). ``d_mlp`` == 0 omits
+    the reader MLP path (useful for donor-only adapters so a reader-only MLP cannot trigger early
+    stopping before the donor path trains). ``set_input_stats`` registers train-split per-channel
+    mean/std so LLM residual outlier channels do not crush ``LayerNorm``."""
 
     def __init__(self, d_reader: int, d_donor: int, n_experts: int, d: int = 256, heads: int = 4,
                  d_mlp: int | None = None, dropout: float = 0.0):
@@ -133,21 +135,44 @@ class ProbeAdapter(nn.Module):
         if d % heads:
             raise ValueError("d must divide by heads")
         self.n_experts, self.heads = n_experts, heads
+        self.register_buffer("x_mean", torch.zeros(d_reader))
+        self.register_buffer("x_std", torch.ones(d_reader))
+        self.register_buffer("s_mean", torch.zeros(d_donor))
+        self.register_buffer("s_std", torch.ones(d_donor))
         self.ln_x, self.ln_s = nn.LayerNorm(d_reader), nn.LayerNorm(d_donor)
         d_mlp = d if d_mlp is None else d_mlp
-        self.mlp = nn.Sequential(nn.Linear(d_reader, d_mlp), nn.GELU(), nn.Dropout(dropout), nn.Linear(d_mlp, d_reader))
+        self.mlp = (nn.Sequential(nn.Linear(d_reader, d_mlp), nn.GELU(), nn.Dropout(dropout), nn.Linear(d_mlp, d_reader))
+                    if d_mlp > 0 else None)
         self.drop = nn.Dropout(dropout)
         self.q, self.k, self.v = nn.Linear(d_reader, d), nn.Linear(d_donor, d), nn.Linear(d_donor, d)
         self.tag = nn.Embedding(n_experts + 1, d)  # the last tag: not an expert
+        # Match null's 0.02 scale (default N(0,1) swamps v(s) by ~3x in energy); keep the non-expert
+        # tag at zero so resid/carrier inputs do not receive constant random noise at step 0.
+        nn.init.normal_(self.tag.weight, std=0.02)
+        with torch.no_grad():
+            self.tag.weight[n_experts].zero_()
         self.null = nn.Parameter(torch.randn(2, d) * 0.02)
         self.out = nn.Linear(d, d_reader)
-        for m in (self.mlp[-1], self.out):
+        zero_mods = (self.mlp[-1], self.out) if self.mlp is not None else (self.out,)
+        for m in zero_mods:
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
 
+    @torch.no_grad()
+    def set_input_stats(self, x: torch.Tensor, slots: torch.Tensor, eps: float = 1e-5) -> None:
+        """Register train-split per-channel mean and std for reader ``x`` [N, d_r] and donor
+        ``slots`` [N, k, d_d] (falls back to unit std when a channel is constant, e.g. zeroed)."""
+        self.x_mean.copy_(x.mean(0).to(self.x_mean.dtype))
+        xs = x.std(0)
+        self.x_std.copy_(torch.where(xs > eps, xs, torch.ones_like(xs)).to(self.x_std.dtype))
+        self.s_mean.copy_(slots.mean((0, 1)).to(self.s_mean.dtype))
+        ss = slots.std((0, 1))
+        self.s_std.copy_(torch.where(ss > eps, ss, torch.ones_like(ss)).to(self.s_std.dtype))
+
     def forward(self, x: torch.Tensor, slots: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
         n, k, _ = slots.shape
-        z, s = self.ln_x(x), self.ln_s(slots)
+        z = self.ln_x((x - self.x_mean) / self.x_std)
+        s = self.ln_s((slots - self.s_mean) / self.s_std)
         tag = self.tag(torch.where(idx < 0, self.n_experts, idx))
         K = torch.cat([self.null[0].expand(n, 1, -1), self.k(s) + tag], 1)  # [n, 1 + k, d]
         V = torch.cat([self.null[1].expand(n, 1, -1), self.v(s) + tag], 1)
@@ -155,7 +180,10 @@ class ProbeAdapter(nn.Module):
         Q = self.q(z).view(n, H, dh)
         att = torch.einsum("nhd,nshd->nhs", Q, K.view(n, k + 1, H, dh)) / math.sqrt(dh)
         o = torch.einsum("nhs,nshd->nhd", att.softmax(-1), V.view(n, k + 1, H, dh)).reshape(n, H * dh)
-        return x + self.mlp(z) + self.out(self.drop(o))
+        delta = self.out(self.drop(o))
+        if self.mlp is not None:
+            delta = self.mlp(z) + delta
+        return x + delta
 
 
 def head_nats(x: torch.Tensor, target: torch.Tensor, w: torch.Tensor, b: torch.Tensor | None) -> torch.Tensor:
@@ -173,7 +201,10 @@ def fit_adapter(ad: ProbeAdapter, train: tuple, w, b, *, steps: int, lr: float, 
     scorings in a row without a new best (0: never) and the best-val weights are restored. Returns
     {"steps": [...], "track": [...], "val": [...], "best_step": k, "stopped": last step run} (mean nats;
     step 0 = before training)."""
-    opt = torch.optim.AdamW(ad.parameters(), lr=lr, weight_decay=weight_decay)
+    decay = [p for n, p in ad.named_parameters() if p.requires_grad and p.ndim >= 2 and not n.startswith(("tag.", "null"))]
+    nodecay = [p for n, p in ad.named_parameters() if p.requires_grad and (p.ndim < 2 or n.startswith(("tag.", "null")))]
+    opt = torch.optim.AdamW([{"params": decay, "weight_decay": weight_decay},
+                             {"params": nodecay, "weight_decay": 0.0}], lr=lr)
     gen = torch.Generator().manual_seed(seed)
 
     def score(d):
@@ -335,3 +366,170 @@ def planted_carrier(w: torch.Tensor, target: torch.Tensor, d_donor: int, alpha: 
     sig = F.normalize(w[target.cpu()].float().cpu() @ P, dim=-1)
     noise = torch.randn(len(target), d_donor, generator=torch.Generator().manual_seed(seed)) / math.sqrt(d_donor)
     return (scale * (alpha * sig + noise))[:, None]
+
+
+class RidgeAligner(nn.Module):
+    """WP4 full-rank vector aligner ``h_donor -> x_reader`` with per-channel donor standardization and
+    a scalar blend ``(1 - a) * x + a * pred`` (arXiv 2603.18908 §3.2; spec 1.4 Rung 3)."""
+
+    def __init__(self, d_donor: int, d_reader: int):
+        super().__init__()
+        self.register_buffer("h_mean", torch.zeros(d_donor))
+        self.register_buffer("h_std", torch.ones(d_donor))
+        self.lin = nn.Linear(d_donor, d_reader)
+        self.alpha = nn.Parameter(torch.zeros(1))
+
+    def predict(self, h: torch.Tensor) -> torch.Tensor:
+        return self.lin((h - self.h_mean) / self.h_std)
+
+    def forward(self, x: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+        a = torch.tanh(self.alpha)
+        return (1.0 - a) * x + a * self.predict(h)
+
+
+@torch.no_grad()
+def _linear_nats(x: torch.Tensor, target: torch.Tensor, w: torch.Tensor, b: torch.Tensor | None,
+                 batch: int = 256) -> torch.Tensor:
+    out = []
+    for s in range(0, len(x), batch):
+        out.append(head_nats(x[s:s + batch], target[s:s + batch], w, b).double().cpu())
+    return torch.cat(out)
+
+
+def fit_ridge_probe(
+    h_tr: torch.Tensor, x_tr: torch.Tensor, h_va: torch.Tensor, x_va: torch.Tensor, t_va: torch.Tensor,
+    w: torch.Tensor, b: torch.Tensor | None, *,
+    lambdas: tuple[float, ...] = (10.0, 100.0, 500.0, 2000.0, 5000.0, 10000.0, 25000.0),
+    alphas: tuple[float, ...] = (0.0, 0.02, 0.04, 0.06, 0.08, 0.10, 0.12, 0.15, 0.20, 0.25, 0.35),
+) -> tuple[RidgeAligner, dict]:
+    """Closed-form standardized WP4 ridge regression ``h_tr -> x_tr``. Selects ``lambda`` on
+    head-column-norm-weighted val MSE and scalar blend ``a`` on val CE."""
+    dev = x_tr.device
+    mu_h = h_tr.mean(0, keepdim=True)
+    sd_h = h_tr.std(0, keepdim=True)
+    sd_h = torch.where(sd_h > 1e-5, sd_h, torch.ones_like(sd_h))
+    A = ((h_tr - mu_h) / sd_h).double()
+    Av = ((h_va - mu_h) / sd_h).double()
+    mu_x = x_tr.mean(0, keepdim=True)
+    B = (x_tr - mu_x).double()
+    AtA, AtB = A.T @ A, A.T @ B
+    eye = torch.eye(A.shape[1], dtype=torch.float64, device=dev)
+    col_w = w.norm(dim=0, keepdim=True)
+    best_lam, best_mse, best_W = lambdas[0], float("inf"), None
+    for lam in lambdas:
+        W = torch.linalg.solve(AtA + lam * eye, AtB).float()
+        pv = Av.float() @ W + mu_x
+        mse = float(((pv - x_va) * col_w).pow(2).mean())
+        if mse < best_mse:
+            best_lam, best_mse, best_W = lam, mse, W
+    pv = Av.float() @ best_W + mu_x
+    denom = float((x_va - mu_x).pow(2).sum())
+    r2 = 1.0 - float((pv - x_va).pow(2).sum()) / max(denom, 1e-30)
+    val_base = float(_linear_nats(x_va, t_va, w, b).mean())
+    best_a, best_vn = 0.0, val_base
+    for a in alphas:
+        if a == 0.0:
+            continue
+        vn = float(_linear_nats((1.0 - a) * x_va + a * pv, t_va, w, b).mean())
+        if vn < best_vn:
+            best_a, best_vn = a, vn
+    aligner = RidgeAligner(h_tr.shape[-1], x_tr.shape[-1]).to(dev)
+    with torch.no_grad():
+        aligner.h_mean.copy_(mu_h[0])
+        aligner.h_std.copy_(sd_h[0])
+        aligner.lin.weight.copy_(best_W.T)
+        aligner.lin.bias.copy_(mu_x[0])
+        aligner.alpha.fill_(math.atanh(best_a))
+    aligner.eval()
+    return aligner, {"lambda": best_lam, "val_r2": r2, "alpha": best_a, "val_base": val_base, "val_nats": best_vn}
+
+
+def refine_ridge_ce(
+    aligner: RidgeAligner, h_tr: torch.Tensor, x_tr: torch.Tensor, t_tr: torch.Tensor,
+    h_va: torch.Tensor, x_va: torch.Tensor, t_va: torch.Tensor, w: torch.Tensor, b: torch.Tensor | None, *,
+    steps: int = 600, lr: float = 1e-4, alpha_lr: float = 5e-3, anchor: float = 0.05,
+    weight_decay: float = 0.05, batch: int = 256, val_every: int = 50, patience: int = 6, seed: int = 0,
+) -> dict:
+    """Fine-tune a WP4 ``RidgeAligner`` on CE while anchoring ``W, b`` toward the closed-form ridge
+    solution (normalized Frobenius drift ``anchor * ||dW||_F^2 / ||W0||_F^2``) so sparse next-token
+    CE refines rather than destroys the vector alignment."""
+    W0 = aligner.lin.weight.detach().clone()
+    b0 = aligner.lin.bias.detach().clone()
+    w0_norm2 = W0.pow(2).sum().clamp_min(1e-12)
+    b0_norm2 = b0.pow(2).sum().clamp_min(1e-12)
+    with torch.no_grad():
+        best_v = float(_linear_nats(aligner(x_va, h_va), t_va, w, b).mean())
+    # Snapshot BEFORE nudging a=0 -> 0.05 so restoring best_st preserves exact identity if no step beats val0.
+    best_st = {k: v.clone() for k, v in aligner.state_dict().items()}
+    with torch.no_grad():
+        if float(torch.tanh(aligner.alpha.detach())) == 0.0:
+            aligner.alpha.fill_(math.atanh(0.05))
+    opt = torch.optim.AdamW([
+        {"params": [aligner.lin.weight], "lr": lr, "weight_decay": weight_decay},
+        {"params": [aligner.lin.bias], "lr": lr, "weight_decay": 0.0},
+        {"params": [aligner.alpha], "lr": alpha_lr, "weight_decay": 0.0},
+    ])
+    gen = torch.Generator().manual_seed(seed)
+    best_step = step = bad = 0
+    val0 = best_v
+    while step < steps and bad < patience:
+        for ix in torch.randperm(len(x_tr), generator=gen).split(batch):
+            ix = ix.to(x_tr.device)
+            aligner.train()
+            ce = head_nats(aligner(x_tr[ix], h_tr[ix]), t_tr[ix], w, b).mean()
+            reg = anchor * ((aligner.lin.weight - W0).pow(2).sum() / w0_norm2
+                            + (aligner.lin.bias - b0).pow(2).sum() / b0_norm2)
+            loss = ce + reg
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+            step += 1
+            if step % val_every == 0 or step == steps:
+                aligner.eval()
+                with torch.no_grad():
+                    vn = float(_linear_nats(aligner(x_va, h_va), t_va, w, b).mean())
+                if vn < best_v:
+                    best_v, best_step, bad = vn, step, 0
+                    best_st = {k: v.clone() for k, v in aligner.state_dict().items()}
+                else:
+                    bad += 1
+            if step >= steps or bad >= patience:
+                break
+    aligner.load_state_dict(best_st)
+    aligner.eval()
+    return {"best_step": best_step, "stopped": step, "alpha": float(torch.tanh(aligner.alpha.detach())),
+            "val": [val0, best_v]}
+
+
+@torch.no_grad()
+def fit_scalar_inject(
+    x_va: torch.Tensor, c_va: torch.Tensor, t_va: torch.Tensor, w: torch.Tensor, b: torch.Tensor | None, *,
+    grid: tuple[float, ...] = (0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0),
+) -> tuple[float, dict]:
+    """Fit a single scalar hidden-state injection gate ``g`` minimizing val CE of ``x + g * c``
+    (with golden-section refinement around the best grid point)."""
+    c2 = c_va[:, 0] if c_va.ndim == 3 else c_va
+    score = lambda g: float(_linear_nats(x_va + g * c2, t_va, w, b).mean())  # noqa: E731
+    scores = [score(g) for g in grid]
+    best_i = min(range(len(grid)), key=lambda i: scores[i])
+    lo = grid[max(0, best_i - 1)]
+    hi = grid[min(len(grid) - 1, best_i + 1)]
+    best_g, best_v = grid[best_i], scores[best_i]
+    if hi > lo:
+        phi = (math.sqrt(5.0) - 1.0) / 2.0
+        a, d = lo, hi
+        c1, c2_ = d - phi * (d - a), a + phi * (d - a)
+        f1, f2 = score(c1), score(c2_)
+        for _ in range(8):
+            if f1 < f2:
+                d, c2_, f2 = c2_, c1, f1
+                c1 = d - phi * (d - a)
+                f1 = score(c1)
+            else:
+                a, c1, f1 = c1, c2_, f2
+                c2_ = a + phi * (d - a)
+                f2 = score(c2_)
+        for cand_g, cand_v in ((c1, f1), (c2_, f2)):
+            if cand_v < best_v:
+                best_g, best_v = cand_g, cand_v
+    return best_g, {"g": best_g, "val_base": scores[0], "val_nats": best_v}

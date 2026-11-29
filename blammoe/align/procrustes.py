@@ -27,6 +27,9 @@ def fit_orthogonal(
     U, S, Vt = np.linalg.svd(A0.T @ B0, full_matrices=False)
     R = U @ Vt
     if scale:
-        norm_a = np.sum(A0**2)
-        R = R * (S.sum() / norm_a if norm_a > 0 else 0.0)
+        # Optimal s = tr((A0 R)^T B0) / ||A0 R||_F^2 = S.sum() / ||A0 R||_F^2.
+        # Equals S.sum() / ||A0||_F^2 when d_a <= d_b (R R^T = I), but when d_a > d_b
+        # energy in null(R) must be excluded from the denominator.
+        norm_proj = np.sum((A0 @ R) ** 2)
+        R = R * (S.sum() / norm_proj if norm_proj > 0 else 0.0)
     return LinearMap(W=R, mu_a=mu_a, mu_b=mu_b, method="orthogonal_procrustes")

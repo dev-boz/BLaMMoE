@@ -87,7 +87,7 @@ Putting both parts together, for B's side (the direction that works):
 |---|---|---|---|
 | Nothing forced | -0.101 | 13-34% | small |
 | Forced 0.05, fair | -0.050 | 90-91% | small |
-| Forced 0.15, fair | -0.036 | 97-100% | small |
+| Forced 0.15, fair | -0.029 *(corrected from -0.036; mean of -0.060, -0.023, -0.004)* | 97-100% | small |
 | Forced, old weighting | -0.008 to -0.016 | on/off per seed | 2-3x |
 | Reward λ 5-50 | -0.002 to -0.038, with everything worse | chance | grows fast |
 

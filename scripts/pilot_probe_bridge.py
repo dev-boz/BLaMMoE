@@ -151,7 +151,7 @@ def main() -> int:
         nats[st] = vb.bridge_nats(gate, xe, te, w, b, tables["eval", st])
         nats[f"{st}_wrong"] = vb.bridge_nats(gate, xe, te, w, b, mass["eval", st](wrong))
         res["gates"][st] = {"g": float(gate.g.detach()), "eps": float(gate.log_eps.detach().exp()), "train_nats": [tr0, tr1]}
-        print(f"{st}: g {float(gate.g):.3f}, eps {float(gate.log_eps.exp()):.2e}, train nats {tr0:.4f} -> {tr1:.4f} ({time.time() - t0:.0f}s)",
+        print(f"{st}: g {float(gate.g.detach()):.3f}, eps {float(gate.log_eps.detach().exp()):.2e}, train nats {tr0:.4f} -> {tr1:.4f} ({time.time() - t0:.0f}s)",
               flush=True)
     nats["stale_fg"] = vb.bridge_nats(gates["fresh"], xe, te, w, b, tables["eval", "stale"])
     max_train = max(s[1] for r in P["train"] for s in r["samples"])
@@ -186,14 +186,24 @@ def main() -> int:
     xt, tt = data["train"]
     none = lambda n: torch.full((n, 1), -1, device=dev)  # noqa: E731
     inj: dict[str, list] = {}
+    inj_sc: dict[str, torch.Tensor] = {}
     res["inject"] = {"n_train": len(tr_i), "n_val": len(va_i), "fit": {}}
+    res["inject_scalar"] = {"fit": {}, "splits": {}}
     for st in ("fresh", "stale"):
         ct, ce = evidence_carrier(tables["train", st], w), evidence_carrier(tables["eval", st], w)
         cw = evidence_carrier(mass["eval", st](wrong), w)
+        # Direct 1-scalar hidden-state injection x + g * c (carrier already lives in reader head space;
+        # avoids low-rank ProbeAdapter bottlenecking an identity-aligned 2688-d vector).
+        g_sc, sc_info = probe.fit_scalar_inject(xt[va_i], ct[va_i], tt[va_i], w, b)
+        res["inject_scalar"]["fit"][st] = sc_info
+        inj_sc[st] = probe._linear_nats(xe + g_sc * ce[:, 0], te, w, b)
+        inj_sc[f"{st}_wrong"] = probe._linear_nats(xe + g_sc * cw[:, 0], te, w, b)
         inj[st], inj[f"{st}_wrong"], res["inject"]["fit"][st] = [], [], []
+        donor_mlp = spec.d_mlp if spec.donor_d_mlp < 0 else spec.donor_d_mlp
         for sd in spec.fit_seeds:
             torch.manual_seed(sd)
-            ad = probe.ProbeAdapter(xe.shape[-1], w.shape[1], 1, spec.d, spec.heads, spec.d_mlp, spec.dropout).to(dev)
+            ad = probe.ProbeAdapter(xe.shape[-1], w.shape[1], 1, spec.d, spec.heads, donor_mlp, spec.dropout).to(dev)
+            ad.set_input_stats(xt[tr_i], ct[tr_i])
             h = probe.fit_adapter(ad, (xt[tr_i], ct[tr_i], none(len(tr_i)), tt[tr_i]), w, b, steps=spec.steps, lr=spec.lr,
                                   batch=spec.batch, seed=sd, val=(xt[va_i], ct[va_i], none(len(va_i)), tt[va_i]),
                                   weight_decay=spec.weight_decay, val_every=spec.val_every, patience=spec.patience,
@@ -202,8 +212,21 @@ def main() -> int:
             inj[st].append(probe.adapter_nats(ad, xe, ce, none(n), te, w, b))
             inj[f"{st}_wrong"].append(probe.adapter_nats(ad, xe, cw, none(n), te, w, b))
         f = res["inject"]["fit"][st]
-        print(f"inject {st}: val nats {f[0]['val'][0]:.4f} -> " + ", ".join(f"{x['val'][1]:.4f}" for x in f)
+        print(f"inject {st}: scalar g={g_sc:.2f} (val {sc_info['val_base']:.4f}->{sc_info['val_nats']:.4f}) | "
+              f"adapter val nats {f[0]['val'][0]:.4f} -> " + ", ".join(f"{x['val'][1]:.4f}" for x in f)
               + f" (best step {[x['best_step'] for x in f]}) ({time.time() - t0:.0f}s)", flush=True)
+    inj_sc["base"] = nats["base"]
+    for name in ("all", "stale", "age0", "matched"):
+        keep = split.get(name)
+        if not keep:
+            continue
+        r = {f"{x}-{y}": probe.seed_doc_bootstrap(inj_sc[x][None], inj_sc[y][None], clusters if "_wrong" in x + y else sources, keep)
+             for x, y in (("fresh", "base"), ("stale", "base"), ("fresh", "stale"), ("fresh", "fresh_wrong"),
+                          ("stale", "stale_wrong"), ("fresh_wrong", "base"))}
+        res["inject_scalar"]["splits"][name] = r
+        f = lambda k: f"{r[k]['diff']:+.4f} [{r[k]['lo']:+.4f},{r[k]['hi']:+.4f}]"  # noqa: E731
+        print(f"inject_scalar {name:8s} | fresh-base {f('fresh-base')} | stale-base {f('stale-base')} | fresh-stale {f('fresh-stale')} | "
+              f"fresh-wrong {f('fresh-fresh_wrong')} | stale-wrong {f('stale-stale_wrong')} | wrong-base {f('fresh_wrong-base')}", flush=True)
     inj = {k: torch.stack(v) for k, v in inj.items()}
     inj["base"] = nats["base"].expand(len(spec.fit_seeds), -1)
     res["inject"]["splits"] = {}

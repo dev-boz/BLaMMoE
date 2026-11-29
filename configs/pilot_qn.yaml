@@ -33,6 +33,10 @@ units:
   - {name: qn_mid_s1, a: q, b: n, depths: [0.25, 0.5, 0.75], seed: 1}
   - {name: qn_mid_s2, a: q, b: n, depths: [0.25, 0.5, 0.75], seed: 2}
   - {name: qn_mid_fz, a: q, b: n, depths: [0.25, 0.5, 0.75], rel_ends: token, freeze_gates: true}
+  # Repaired pilot unit (post-audit): wider bus, Flamingo gated FFN, recency prior, token rel_ends,
+  # std=0.02 eid tags, zero out.bias, and one-way leak-free wrong-partner eval.
+  - {name: qn_mid_v2, a: q, b: n, depths: [0.25, 0.5, 0.75], rel_ends: token, d_bus: 1024, ffn_mult: 1,
+     recency_prior: true}
 # Freshness probe (blammoe/pilot/probe.py, Astra review 4, 2026-11-10): does a Qwen state that has read
 # exactly Nemotron's prefix help Nemotron on zh, where the freshest closed state (what the bus reads) does
 # not? Cached features, small adapters; GPU only to collect (one model per card).
@@ -45,6 +49,9 @@ probes:
   # (~255 steps).
   - {name: probe_nq_zh2, reader: n, donor: q, domain: zh, depth: 0.5, train_windows: 3600, train_per_window: 10,
      eval_per_window: 48, val_every: 50, fit_seeds: [0, 1, 2, 3, 4]}
+  - {name: probe_nq_zh2_v2, reader: n, donor: q, domain: zh, depth: 0.5, train_windows: 3600, train_per_window: 10,
+     eval_per_window: 48, d: 256, donor_d_mlp: 0, lr: 5.0e-4, weight_decay: 0.01, dropout: 0.05, val_every: 50,
+     fit_seeds: [0, 1, 2, 3, 4]}
   # bridge-only probes (scripts/pilot_probe_bridge.py: two fitted numbers, so few train samples are enough):
   # does the zh result (fresh donor state worth a lot through a built dictionary, stale ~0) hold on another
   # domain and in the other direction?

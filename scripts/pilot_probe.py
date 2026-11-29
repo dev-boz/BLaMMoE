@@ -210,14 +210,17 @@ def collect(cfg, spec, role: str, out: Path, check_only: bool = False) -> None:
             stale, fresh = [], []
             for s in range(0, len(wins), B):
                 chunk = wins[s:s + B]
-                stale.append({n: _store(v) for n, v in probe.stack_states(
-                    stack, [views[r["window"]].ids for r in chunk], [[x[2] for x in r["samples"]] for r in chunk], layer, pad).items()})
+                st = probe.stack_states(
+                    stack, [views[r["window"]].ids for r in chunk], [[x[2] for x in r["samples"]] for r in chunk], layer, pad)
+                st["resid_norm"] = stack.final_norm(st["resid"])
+                stale.append({n: _store(v) for n, v in st.items()})
             pre = [probe.prefix_ids(tok, texts[r["window"]], x[1]) for r in wins for x in r["samples"]]
             order = sorted(range(len(pre)), key=lambda i: len(pre[i]))  # similar lengths share a batch
             got: dict[int, dict] = {}
             for s in range(0, len(order), B):
                 ix = order[s:s + B]
                 st = probe.stack_states(stack, [pre[i] for i in ix], [[len(pre[i]) - 1] for i in ix], layer, pad)
+                st["resid_norm"] = stack.final_norm(st["resid"])
                 for j, i in enumerate(ix):
                     got[i] = {n: _store(v[j:j + 1]) for n, v in st.items()}
             fresh = [got[i] for i in range(len(pre))]
@@ -248,6 +251,23 @@ def _rows(P: dict, split: str) -> list[dict]:
     return [r for r in P[split] if r["samples"]]
 
 
+def _donor_final_norm(qdir: str, dev: torch.device):
+    """Load the donor's final RMSNorm weight + eps from ``dense.pt`` when legacy ``donor.pt`` caches
+    lack ``resid_norm``."""
+    p = Path(qdir)
+    dense_p = p / "dense.pt"
+    if not dense_p.exists():
+        return None
+    mcfg = json.loads((p / "config.json").read_text())
+    eps = mcfg.get("rms_norm_eps", mcfg.get("layer_norm_epsilon", 1e-6))
+    dense = torch.load(dense_p, map_location="cpu", weights_only=True)
+    key = next((k for k in dense if k.endswith(("model.norm.weight", "norm_f.weight"))), None)
+    if key is None:
+        return None
+    nw = dense[key].float().to(dev)
+    return lambda h: h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + eps) * nw
+
+
 def fit(cfg, spec, out: Path) -> None:
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     P = json.loads((out / "plan.json").read_text())
@@ -255,6 +275,7 @@ def fit(cfg, spec, out: Path) -> None:
     _check_stamps(cfg, spec, P, D, R, H)
     w = H["w"].float().to(dev)
     b = None if H["b"] is None else H["b"].float().to(dev)
+    donor_norm = None if "resid_norm" in D["train"]["fresh"] else _donor_final_norm(cfg.models[spec.donor], dev)
     t0 = time.time()
     data = {}
     for k in ("train", "eval"):
@@ -263,7 +284,10 @@ def fit(cfg, spec, out: Path) -> None:
         for state in ("stale", "fresh"):
             d = D[k][state]
             car[f"{state}_slots"] = (d["slots"].float().to(dev), d["idx"].to(dev))
-            car[f"{state}_resid"] = (d["resid"].float().to(dev)[:, None], torch.full((len(x), 1), -1, device=dev))
+            r_h = d["resid_norm"].float().to(dev) if "resid_norm" in d else d["resid"].float().to(dev)
+            if "resid_norm" not in d and donor_norm is not None:
+                r_h = donor_norm(r_h)
+            car[f"{state}_resid"] = (r_h[:, None], torch.full((len(x), 1), -1, device=dev))
         car["receiver"] = (torch.zeros(len(x), 1, D["d"], device=dev), torch.full((len(x), 1), -1, device=dev))
         data[k] = (x, tgt, car)
 
@@ -304,14 +328,21 @@ def fit(cfg, spec, out: Path) -> None:
                                                            .any(-1).double().mean())}
     nats = {"base": base, "native_solo": solo}
     pairings = {sd: probe.pair_partner(windows, {r["window"]: r["source"] for r in ev_rows}, sd) for sd in spec.pair_seeds}
-    make = lambda sd: (torch.manual_seed(sd),  # noqa: E731  (the same init for every adapter of a seed)
-                       probe.ProbeAdapter(xe.shape[-1], D["d"], D["n_experts"], spec.d, spec.heads, spec.d_mlp, spec.dropout).to(dev))[1]
+    def make(sd: int, name: str):
+        torch.manual_seed(sd)  # same init for every adapter of a seed
+        donor_mlp = spec.d_mlp if spec.donor_d_mlp < 0 else spec.donor_d_mlp
+        d_mlp = spec.d_mlp if name == "receiver" else donor_mlp
+        ad = probe.ProbeAdapter(xe.shape[-1], D["d"], D["n_experts"], spec.d, spec.heads, d_mlp, spec.dropout).to(dev)
+        x_tr, s_tr, _, _ = part(name, tr_i)
+        ad.set_input_stats(x_tr, s_tr)
+        return ad
+
     seed_nats: dict[int, dict] = {sd: {} for sd in spec.fit_seeds}
     for name in ("receiver", "stale_slots", "fresh_slots", "stale_resid", "fresh_resid"):
         s, i = ce[name]
         res["fit"][name] = []
         for sd in spec.fit_seeds:
-            ad = make(sd)
+            ad = make(sd, name)
             res["fit"][name].append(probe.fit_adapter(
                 ad, part(name, tr_i), w, b, steps=spec.steps, lr=spec.lr, batch=spec.batch, seed=sd,
                 track=part(name, sub_i), val=part(name, va_i), weight_decay=spec.weight_decay,
@@ -325,7 +356,7 @@ def fit(cfg, spec, out: Path) -> None:
         for k in seed_nats[spec.fit_seeds[0]]:
             if k.split("_wrong")[0] == name:
                 nats[k] = torch.stack([seed_nats[sd][k] for sd in spec.fit_seeds]).mean(0)
-        h = probe.fit_adapter(make(spec.fit_seeds[0]), part(name, sub_i), w, b, steps=spec.overfit_steps, lr=spec.lr,
+        h = probe.fit_adapter(make(spec.fit_seeds[0], name), part(name, sub_i), w, b, steps=spec.overfit_steps, lr=spec.lr,
                               batch=spec.batch, seed=spec.fit_seeds[0], track=part(name, sub_i),
                               weight_decay=spec.weight_decay, val_every=spec.overfit_steps, warmup=spec.warmup)
         res["overfit"][name] = {"start": h["track"][0], "end": h["track"][-1]}
@@ -345,6 +376,43 @@ def fit(cfg, spec, out: Path) -> None:
                          for x, y in keys}
     main_nats = {k: v for k, v in nats.items() if "@" not in k}
     res["summary"] = probe.summarize(main_nats, sources, ages, pairings[spec.pair_seeds[0]][1])
+    # WP4 vector-supervised full-rank ridge alignment (h_donor -> x_reader) + anchored CE refinement:
+    # avoids sparse-CE overfitting on 2048->2688 cross-model alignment without using any vocab dictionary.
+    wrong0, cl0 = pairings[spec.pair_seeds[0]]
+    wt0 = torch.tensor(wrong0, device=dev)
+    xt_all, tt_all, car_tr = data["train"]
+    res["ridge"] = {}
+    for st in ("fresh", "stale"):
+        h_tr_s, h_va_s = car_tr[f"{st}_resid"][0][tr_i, 0], car_tr[f"{st}_resid"][0][va_i, 0]
+        h_ev_s = ce[f"{st}_resid"][0][:, 0]
+        al, rinfo = probe.fit_ridge_probe(h_tr_s, xt_all[tr_i], h_va_s, xt_all[va_i], tt_all[va_i], w, b)
+        with torch.no_grad():
+            ok_r = probe._linear_nats(al(xe, h_ev_s), te, w, b)
+            wr_r = probe._linear_nats(al(xe, h_ev_s[wt0]), te, w, b)
+        entry = {"fit": rinfo,
+                 "ok-base": probe.seed_doc_bootstrap(ok_r[None], base[None], sources),
+                 "ok-wrong": probe.seed_doc_bootstrap(ok_r[None], wr_r[None], cl0)}
+        if st == "fresh":
+            with torch.no_grad():
+                st_r = probe._linear_nats(al(xe, ce["stale_resid"][0][:, 0]), te, w, b)
+            entry["fresh-stale"] = probe.seed_doc_bootstrap(ok_r[None], st_r[None], sources)
+            ref_info = probe.refine_ridge_ce(
+                al, h_tr_s, xt_all[tr_i], tt_all[tr_i], h_va_s, xt_all[va_i], tt_all[va_i], w, b,
+                steps=min(600, spec.steps), batch=spec.batch, val_every=spec.val_every,
+                patience=spec.patience, seed=spec.fit_seeds[0])
+            with torch.no_grad():
+                ok_c = probe._linear_nats(al(xe, h_ev_s), te, w, b)
+                wr_c = probe._linear_nats(al(xe, h_ev_s[wt0]), te, w, b)
+                st_c = probe._linear_nats(al(xe, ce["stale_resid"][0][:, 0]), te, w, b)
+            entry["ce_refine"] = {"fit": ref_info,
+                                  "ok-base": probe.seed_doc_bootstrap(ok_c[None], base[None], sources),
+                                  "ok-wrong": probe.seed_doc_bootstrap(ok_c[None], wr_c[None], cl0),
+                                  "fresh-stale": probe.seed_doc_bootstrap(ok_c[None], st_c[None], sources)}
+            print(f"ridge {st}: lam={rinfo['lambda']:.0f} R2={rinfo['val_r2']:.3f} a={rinfo['alpha']:.2f} | "
+                  f"ok-base {entry['ok-base']['diff']:+.4f} ok-wrong {entry['ok-wrong']['diff']:+.4f} "
+                  f"fresh-stale {entry['fresh-stale']['diff']:+.4f} | +CE ok-base {entry['ce_refine']['ok-base']['diff']:+.4f}",
+                  flush=True)
+        res["ridge"][st] = entry
     res["pairing_sensitivity"] = {}
     for sd in spec.pair_seeds[1:]:
         alt = {k: v for k, v in main_nats.items() if not k.endswith("_wrong")}
