@@ -602,6 +602,59 @@ results in `results/toy_ab_gate/<unit>/fresh_{stale,fresh}_*.{json,log,pt}`.
      **residual stream** (challenging rule 8 at 30B cross-tokenizer scale) or simply a deeper MoE layer (L35/L47
      routed-only slots).
 
+**2026-11-29 (night), multi-depth Qwen donor 2x2 matrix + simultaneous multi-layer stacking (`mid_donor.pt`, `midprobe_multi.json`):**
+- Implemented exact windowed multi-depth donor collection (`collect_donor_multi_windowed`) and simultaneous
+  multi-layer injection (`eval_mid_multi_injections`) in `blammoe/pilot/midprobe.py` / `scripts/pilot_midprobe.py`
+  (verified `< 1e-10` and `< 1e-6` on CPU float64 in `tests/test_midprobe.py`, 6 passed).
+- **Exact-prefix sharing speedup:** On `probe_nq_zh2`, **85.1%** of fresh `zh` train prefixes (`83.5%` eval) are
+  exact prefixes of Qwen's full window (`tail == 0`), and only ~15% diverge by 1–2 tokens at the open pre-token.
+  This let us collect ALL 36,000 train + 3,072 eval fresh Qwen states at `L11 (25%)`, `L23 (50%)`, `L35 (75%)`,
+  and `L47 (100%)` in 30 min, capturing **100% routed-only MoE outputs** (single-layer router-weighted `moe_sum`,
+  unweighted `slots_mean`, and cumulative routed-only `cum_moe_sum = sum_{j<=l} moe_out[j]` — zero attention, zero
+  embeddings, zero shared expert, rule 8) alongside full post-block residuals (`resid`) and `resid_norm`.
+- **Headline 2x2 donor + multi-layer stacking results** (same 2,880 fit / 360 val / **360 untouched `virgin_test`** /
+  **64 `std_eval`** split; closed-form `x_l` WP4 ridge, `s*` selected strictly on `val`, zero donor head / vocab
+  dictionary / CE fine-tuning):
+
+  | Nemotron target | Qwen donor carrier | Carrier type | `virgin_test` (360 NEW src) `-base` | `virgin_test` `-mean` | `std_eval` (64 src) `-base` | `std_eval` `-mean` |
+  |---|---|---|---|---|---|---|
+  | `L13` (25%) | `qL35_cum_moe` (0..35) | **100% routed MoE** | **`-0.0089 [-0.0146,-0.0029]`** | `-0.0143` | **`-0.0146 [-0.0219,-0.0078]`** | `-0.0172` |
+  | `L13` (25%) | `qL35_resid` | Full residual | `-0.0088 [-0.0144,-0.0032]` | `-0.0142` | `-0.0163 [-0.0235,-0.0095]` | `-0.0189` |
+  | `L24` (50%) | `qL23_cum_moe` (50% matched) | **100% routed MoE** | **`-0.0091 [-0.0152,-0.0024]`** | `-0.0182` | **`-0.0091 [-0.0164,-0.0019]`** | `-0.0182` |
+  | `L24` (50%) | `qL23_resid` (50% matched) | Full residual | `-0.0092 [-0.0157,-0.0022]` | `-0.0183` | `-0.0092 [-0.0165,-0.0017]` | `-0.0183` |
+  | `L24` (50%) | `qL35_cum_moe` (0..35) | **100% routed MoE** | **`-0.0131 [-0.0199,-0.0063]`** | `-0.0220` | **`-0.0207 [-0.0278,-0.0135]`** | `-0.0295` |
+  | `L24` (50%) | `qL35_resid` | Full residual | **`-0.0201 [-0.0267,-0.0132]`** | `-0.0290` | **`-0.0254 [-0.0328,-0.0178]`** | `-0.0341` |
+  | `L38` (75%) | `qL35_slots_mean` (1 layer) | **Single-layer MoE** | **`-0.0056 [-0.0084,-0.0027]`** | `-0.0030` | **`-0.0030 [-0.0058,-0.0002]`** | `-0.0046` |
+  | `L38` (75%) | `qL47_moe_sum` (1 layer) | **Single-layer MoE** | **`-0.0100 [-0.0143,-0.0057]`** | `-0.0066` | **`-0.0070 [-0.0112,-0.0031]`** | `-0.0089` |
+  | `L38` (75%) | `qL47_slots_mean` (1 layer) | **Single-layer MoE** | **`-0.0110 [-0.0150,-0.0068]`** | `-0.0076` | **`-0.0064 [-0.0107,-0.0020]`** | `-0.0084` |
+  | `L38` (75%) | `qL35_cum_moe` (75% matched) | **100% routed MoE** | **`-0.0177 [-0.0232,-0.0123]`** | `-0.0145` | **`-0.0122 [-0.0179,-0.0068]`** | `-0.0185` |
+  | `L38` (75%) | `qL47_cum_moe` (0..47) | **100% routed MoE** | **`-0.0258 [-0.0335,-0.0180]`** | `-0.0282` | **`-0.0209 [-0.0300,-0.0121]`** | `-0.0363` |
+  | `L38` (75%) | `qFinal_resid_norm` | Full residual | `-0.0345 [-0.0426,-0.0265]` | `-0.0370` | `-0.0339 [-0.0449,-0.0238]` | `-0.0494` |
+  | **`L24+L38` stack** | **`qL35_cum_moe` + `qL47_cum_moe`** | **100% routed MoE** | **`-0.0304 [-0.0402,-0.0204]`** | **`-0.0464`** | **`-0.0332 [-0.0451,-0.0218]`** | **`-0.0572`** |
+  | **`L24+L38` stack** | **`qL35_resid` + `qFinal_resid`** | **Full residual** | **`-0.0404 [-0.0509,-0.0298]`** | **`-0.0567`** | **`-0.0476 [-0.0605,-0.0350]`** | **`-0.0709`** |
+
+- **What this settles:**
+  1. **Routed-only MoE experts DO transfer at 30B scale (`CLAUDE.md` rule 8 validated):** Even a *single* deeper
+     Qwen MoE layer (`L35` or `L47`, 8 routed experts only) transfers significantly on both untouched virgin and
+     eval sources (`-0.0056 / -0.0030` at L35; `-0.0110 / -0.0070` at L47; all `-base` and `-mean` CIs strictly
+     `< 0`). Our earlier slot null was purely because `donor.pt` sampled a single mid-stack layer (`L23`), where
+     any single layer's routed delta is tiny.
+  2. **70–100% of Qwen's transferable `zh` knowledge lives in its routed MoE experts, spread across layers:**
+     Accumulating Qwen's routed-only MoE outputs across layers (`cum_moe`, zero attention, zero embeddings) matches
+     `99–100%` of the full residual stream at `L13` and `L24` (`-0.0091` vs `-0.0092` at matched 50%→50%) and
+     `62–75%` at `L38` (`-0.0258` vs `-0.0345`).
+  3. **Diagonal-shifted depth alignment + multi-layer stacking beats every single layer alone:** Nemotron `L13/L24`
+     receive best from Qwen `L35` (mid-stack semantic space), while `L38` receives best from Qwen `L47`. Stacking
+     `L24(0.15) + L38(0.18)` strictly outperforms every single layer on BOTH pure routed-only MoE (**`-0.0304`**
+     virgin / **`-0.0332`** eval — `1.5–1.6x` final-layer full-residual transfer using *routed MoE experts alone*)
+     and full residuals (**`-0.0404`** virgin / **`-0.0476`** eval — `2.1x` final-layer transfer, ~40% of the
+     `-0.1205` vocab-dictionary logit bridge with zero donor head and zero CE training).
+  4. **Clear blueprint for live `HFFusedPair`:** (a) Fresh prefix-honest states via causal `lcp` tail-replay (~85%
+     exact-prefix cache hit rate on `zh`, only 1–2 provisional tokens on the remaining ~15%), (b) accumulate or
+     connect routed-only MoE outputs across multiple layers rather than reading a single mid-layer's 8 slots in
+     isolation, (c) wide bus (`d_bus >= 512..1024`) with WP4 ridge warm-start, and (d) multi-depth uneven links
+     (heavier at `50%` and `75%`, lighter early).
+
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
   it). Pick an off-the-shelf small MoE pair that fits the CMPs, verify the registry against the real

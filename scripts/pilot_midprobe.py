@@ -495,14 +495,404 @@ def run(
     return results
 
 
+def collect_donor(
+    cfg: PilotConfig, spec, out: Path, donor_depths: list[float], *,
+    win_batch: int = 16, prefix_batch: int = 24,
+) -> None:
+    """Collect multi-depth fresh donor states (routed-only ``moe_sum``, unweighted ``slots_mean``,
+    cumulative routed-only ``cum_moe_sum``, full ``resid``, ``idx``, and final ``resid_norm``) across
+    all train + eval samples using exact windowed prefix sharing."""
+    from blammoe.models.loader import load_quantized
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    t0 = time.time()
+    stack = HFStack(load_quantized(cfg.models[spec.donor], dev))
+    tok = AutoTokenizer.from_pretrained(hf_id_of(cfg.models[spec.donor]))
+    pad = pad_id(tok)
+    layers = [nearest_moe_block(stack, d) for d in donor_depths]
+    P = json.loads((out / "plan.json").read_text())
+    _check_data(cfg, spec, P)
+    stamp = _stamp(cfg, spec, P, "donor", tok) | {"donor_depths": donor_depths, "donor_layers": layers}
+    print(f"midprobe collect_donor donor={spec.donor} loaded in {time.time() - t0:.1f}s, "
+          f"depths={donor_depths} -> layers={layers}", flush=True)
+
+    store_dtype = torch.bfloat16 if next(stack.lm.parameters()).dtype == torch.bfloat16 else None
+    res: dict = {"stamp": stamp, "depths": donor_depths, "layers": layers, "d": stack.d_model, "n_experts": stack.n_experts}
+    sp = splits(cfg, spec)
+    for k in ("train", "eval"):
+        jl, _, texts, _ = sp[k]
+        views = load_views(views_path(jl, spec.donor))
+        wins = _rows(P, k)
+        full_rows = [views[r["window"]].ids for r in wins]
+        win_of, prefixes = [], []
+        for wi, r in enumerate(wins):
+            txt = texts[r["window"]]
+            for x in r["samples"]:
+                win_of.append(wi)
+                prefixes.append(probe.prefix_ids(tok, txt, x[1]))
+        t1 = time.time()
+        print(f"collecting donor {k}: {len(wins)} windows, {len(prefixes)} samples...", flush=True)
+        col = midprobe.collect_donor_multi_windowed(
+            stack, full_rows, win_of, prefixes, layers, pad,
+            win_batch=win_batch, prefix_batch=prefix_batch, store_dtype=store_dtype,
+            progress_every=max(win_batch * 15, 64),
+        )
+        print(f"  donor {k} done in {time.time() - t1:.1f}s | tail={col['n_tail']}/{col['n_total']} "
+              f"({col['n_tail'] / max(1, col['n_total']):.1%})", flush=True)
+        res[k] = col
+    mid_dir = out / "midprobe"
+    mid_dir.mkdir(parents=True, exist_ok=True)
+    torch.save(res, mid_dir / "mid_donor.pt")
+    if dev.type == "cuda":
+        print(f"peak VRAM {torch.cuda.max_memory_allocated(dev) / 1e9:.1f} GB", flush=True)
+    print(f"MIDPROBE-COLLECT-DONOR-DONE {spec.name} {time.time() - t0:.1f}s", flush=True)
+
+
+def _donor_multi_carriers(D_sp: dict, d_layers: list[int]) -> dict[str, torch.Tensor]:
+    """Build the 2x2+ donor feature dictionary from one split of ``mid_donor.pt``."""
+    L = D_sp["layers"]
+    out: dict[str, torch.Tensor] = {}
+    for dl in d_layers:
+        out[f"qL{dl}_moe_sum"] = L[dl]["moe_sum"].float()
+        out[f"qL{dl}_cum_moe"] = L[dl]["cum_moe_sum"].float()
+        out[f"qL{dl}_resid"] = L[dl]["resid"].float()
+    # Unweighted slots_mean at the upper two donor layers (matches legacy donor.pt pooling)
+    for dl in d_layers[-2:]:
+        out[f"qL{dl}_slots_mean"] = L[dl]["slots_mean"].float()
+    # Concatenated routed-only MoE outputs across all 4 sampled depths (100% rule 8)
+    out["qALL_moe_cat"] = torch.cat([L[dl]["moe_sum"].float() for dl in d_layers], dim=-1)
+    out["qFinal_resid_norm"] = D_sp["resid_norm"].float()
+    return out
+
+
+def run_multi(
+    cfg: PilotConfig, spec, out: Path, depths: list[float], *,
+    val_frac: float = 0.1, virgin_frac: float = 0.1, max_samples: int = 140, cond_batch: int = 10,
+    stack=None,
+) -> dict:
+    """Multi-depth 2x2 donor matrix (routed-only MoE vs cumulative MoE vs residual across donor
+    depths) AND simultaneous multi-layer injection stacking (L13 + L24 + L38 together)."""
+    from blammoe.models.loader import load_quantized
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    t0 = time.time()
+    mid_dir = out / "midprobe"
+    P = json.loads((out / "plan.json").read_text())
+    _check_data(cfg, spec, P)
+    MD = torch.load(mid_dir / "mid_donor.pt", map_location="cpu", weights_only=False)
+    MR = torch.load(mid_dir / "mid_reader.pt", map_location="cpu", weights_only=False)
+    if MD.get("stamp", {}).get("plan_hash") != P["hash"] or MR.get("stamp", {}).get("plan_hash") != P["hash"]:
+        raise SystemExit("mid_donor.pt or mid_reader.pt plan_hash mismatch with plan.json")
+
+    tok_r = AutoTokenizer.from_pretrained(hf_id_of(cfg.models[spec.reader]))
+    pad = pad_id(tok_r)
+    if stack is None:
+        stack = HFStack(load_quantized(cfg.models[spec.reader], dev))
+    r_layers = [nearest_moe_block(stack, d) for d in depths]
+    d_layers = list(MD["layers"])
+
+    tr_wins, ev_wins = _rows(P, "train"), _rows(P, "eval")
+    win_split, samp_split = _split_train_sources(tr_wins, spec.seed, val_frac, virgin_frac)
+    fit_i, val_i, vir_i = samp_split["fit"], samp_split["val"], samp_split["virgin"]
+    val_wins = [tr_wins[i] for i in win_split["val"]]
+    vir_wins = [tr_wins[i] for i in win_split["virgin"]]
+
+    sp = splits(cfg, spec)
+    tr_views = load_views(views_path(sp["train"][0], spec.reader))
+    ev_views = load_views(views_path(sp["eval"][0], spec.reader))
+    val_rows, val_pos, val_tgts = _window_inputs(val_wins, tr_views)
+    vir_rows, vir_pos, vir_tgts = _window_inputs(vir_wins, tr_views)
+    ev_rows, ev_pos, ev_tgts = _window_inputs(ev_wins, ev_views)
+
+    vir_wlist = [r["window"] for r in vir_wins for _ in r["samples"]]
+    vir_wrong, vir_clusters = probe.pair_partner(vir_wlist, {r["window"]: r["source"] for r in vir_wins}, spec.pair_seeds[0])
+    ev_wlist = [r["window"] for r in ev_wins for _ in r["samples"]]
+    ev_wrong, ev_clusters = probe.pair_partner(ev_wlist, {r["window"]: r["source"] for r in ev_wins}, spec.pair_seeds[0])
+    vir_wt = torch.tensor(vir_wrong, dtype=torch.long)
+    ev_wt = torch.tensor(ev_wrong, dtype=torch.long)
+    vir_srcs = [r["source"] for r in vir_wins for _ in r["samples"]]
+    ev_srcs = [r["source"] for r in ev_wins for _ in r["samples"]]
+
+    c_tr_all = _donor_multi_carriers(MD["train"], d_layers)
+    c_ev = _donor_multi_carriers(MD["eval"], d_layers)
+    c_fit = {k: v[fit_i] for k, v in c_tr_all.items()}
+    c_val = {k: v[val_i] for k, v in c_tr_all.items()}
+    c_vir = {k: v[vir_i] for k, v in c_tr_all.items()}
+    carrier_names = list(c_fit.keys())
+    print(f"midprobe run_multi: donor_layers={d_layers}, reader_layers={r_layers}, "
+          f"carriers={len(carrier_names)} ({carrier_names})", flush=True)
+
+    results: dict = {
+        "probe": spec.name,
+        "donor_depths": MD["depths"],
+        "donor_layers": d_layers,
+        "reader_depths": depths,
+        "reader_layers": r_layers,
+        "carriers": carrier_names,
+        "by_layer": {},
+        "multi_layer": {},
+    }
+    all_nats: dict = {"by_layer": {}, "multi_layer": {}}
+    # Keep fitted models & val-selected scales across layers for Experiment B (multi-layer stacking)
+    saved_models: dict[tuple[int, str], dict] = {}
+    saved_scales: dict[tuple[int, str], float] = {}
+
+    # === Experiment A: 2x2+ donor matrix at every Nemotron depth ===
+    for depth, ell in zip(depths, r_layers):
+        tl = time.time()
+        print(f"\n=== [Exp A] Nemotron L{ell} (depth {depth:.2f}) ===", flush=True)
+        x_tr = MR["train"]["layers"][ell]["x"].float()
+        x_fit, x_val, x_vir = x_tr[fit_i], x_tr[val_i], x_tr[vir_i]
+        x_ev = MR["eval"]["layers"][ell]["x"].float()
+
+        models_l, stats_l = {}, {}
+        for cname in carrier_names:
+            mod, st = midprobe.fit_mid_ridge(
+                c_fit[cname].to(dev), x_fit.to(dev), c_val[cname].to(dev), x_val.to(dev),
+                lambdas=(500.0, 2000.0, 5000.0, 10000.0, 25000.0, 50000.0, 100000.0),
+            )
+            models_l[cname] = {k: v.cpu() for k, v in mod.items()}
+            stats_l[cname] = st
+            saved_models[(ell, cname)] = models_l[cname]
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+
+        # Val scale sweep for all carriers
+        val_deltas = {}
+        for cname in carrier_names:
+            pv = midprobe.predict_mid_ridge(models_l[cname], c_val[cname])
+            dv = pv - x_val
+            for sc in X_SCALES:
+                val_deltas[f"{cname}@{sc}"] = sc * dv
+        print(f"  val scale sweep ({len(val_deltas)} conds on {len(val_i)} samples)...", flush=True)
+        vn = midprobe.eval_mid_injections(
+            stack, val_rows, val_pos, val_tgts, ell, val_deltas, pad,
+            batch_windows=_auto_bw(val_wins, max_samples=max_samples), cond_batch=cond_batch,
+        )
+        del val_deltas
+        vb = float(vn["base"].mean())
+        chosen = {}
+        for cname in carrier_names:
+            curve = {"0.0": 0.0}
+            best_s, best_m = 0.0, vb
+            for sc in X_SCALES:
+                ms = float(vn[f"{cname}@{sc}"].mean())
+                curve[str(sc)] = (ms - vb) / LN2
+                if ms < best_m:
+                    best_s, best_m = sc, ms
+            saved_scales[(ell, cname)] = best_s
+            chosen[cname] = {
+                "scale": best_s,
+                "val_gain_bits": (best_m - vb) / LN2,
+                "val_curve_bits": curve,
+                "ridge": stats_l[cname],
+            }
+            print(f"    {cname:18s} lam={stats_l[cname]['lambda']:7.0f} R2={stats_l[cname]['val_r2']:+.4f} "
+                  f"cos={stats_l[cname]['val_cos']:+.4f} -> s*={best_s:.2f} val={chosen[cname]['val_gain_bits']:+.4f} b/t",
+                  flush=True)
+
+        def _eval_a(sp_name, wins_s, rows_s, pos_s, tgts_s, x_s, c_s, wt_s, cl_s):
+            deltas_s, zeros = {}, []
+            for cname in carrier_names:
+                sc = chosen[cname]["scale"]
+                if sc == 0.0:
+                    zeros.extend([cname, f"{cname}_mean", f"{cname}_wrong"])
+                    continue
+                mod = models_l[cname]
+                deltas_s[cname] = sc * (midprobe.predict_mid_ridge(mod, c_s[cname]) - x_s)
+                hm = c_fit[cname].mean(0, keepdim=True).expand_as(c_s[cname])
+                deltas_s[f"{cname}_mean"] = sc * (midprobe.predict_mid_ridge(mod, hm) - x_s)
+                deltas_s[f"{cname}_wrong"] = sc * (midprobe.predict_mid_ridge(mod, c_s[cname][wt_s]) - x_s)
+            print(f"  evaluating {sp_name} ({len(deltas_s)} active, {len(zeros)} s*=0)...", flush=True)
+            ns = midprobe.eval_mid_injections(
+                stack, rows_s, pos_s, tgts_s, ell, deltas_s, pad,
+                batch_windows=_auto_bw(wins_s, max_samples=max_samples), cond_batch=cond_batch,
+            )
+            for z in zeros:
+                ns[z] = ns["base"].clone()
+            return ns, _summarize_split(ns, wins_s, cl_s, carrier_names)
+
+        vir_n, vir_s = _eval_a("virgin_test", vir_wins, vir_rows, vir_pos, vir_tgts, x_vir, c_vir, vir_wt, vir_clusters)
+        ev_n, ev_s = _eval_a("std_eval", ev_wins, ev_rows, ev_pos, ev_tgts, x_ev, c_ev, ev_wt, ev_clusters)
+        results["by_layer"][str(ell)] = {
+            "depth": depth, "layer": ell, "carriers": chosen, "virgin_test": vir_s, "std_eval": ev_s,
+        }
+        all_nats["by_layer"][ell] = {"virgin_test": vir_n, "std_eval": ev_n}
+        for sp_name, sm in (("virgin_test", vir_s), ("std_eval", ev_s)):
+            da = sm["diffs_all"]
+            print(f"  [{sp_name:11s}] base={sm['bits']['base']:.4f}", flush=True)
+            for cn in carrier_names:
+                b_ci = da[f"{cn}-base"]
+                m_ci = da[f"{cn}-{cn}_mean"]
+                print(f"    {cn:18s}: -base {b_ci['diff']:+.4f} [{b_ci['lo']:+.4f},{b_ci['hi']:+.4f}] | "
+                      f"-mean {m_ci['diff']:+.4f} [{m_ci['lo']:+.4f},{m_ci['hi']:+.4f}]", flush=True)
+        print(f"  layer {ell} finished in {time.time() - tl:.1f}s", flush=True)
+        (mid_dir / "midprobe_multi.json").write_text(json.dumps(results, indent=2))
+
+    # === Experiment B: Simultaneous multi-layer stacking (L13 + L24 + L38 together) ===
+    if len(r_layers) >= 2:
+        tb = time.time()
+        print(f"\n=== [Exp B] Simultaneous Multi-Layer Injection ({r_layers}) ===", flush=True)
+        # Define 4 multi-layer bus families mapping each reader layer to its donor carrier:
+        # 1) matched_resid: qL11->L13, qL23->L24, qL35->L38
+        # 2) matched_cum_moe: qL11_cum_moe->L13, qL23_cum_moe->L24, qL35_cum_moe->L38 (100% routed-only MoE!)
+        # 3) final_resid_all: qFinal_resid_norm -> L13, L24, L38
+        # 4) best_cum_moe_all: qL47_cum_moe -> L13, L24, L38 (100% routed-only MoE!)
+        families = {
+            "matched_resid": {r_layers[i]: f"qL{d_layers[i]}_resid" for i in range(len(r_layers))},
+            "matched_moe_sum": {r_layers[i]: f"qL{d_layers[i]}_moe_sum" for i in range(len(r_layers))},
+            "matched_cum_moe": {r_layers[i]: f"qL{d_layers[i]}_cum_moe" for i in range(len(r_layers))},
+            "final_resid_all": {ell: "qFinal_resid_norm" for ell in r_layers},
+            "all_cum_moe_L47": {ell: f"qL{d_layers[-1]}_cum_moe" for ell in r_layers},
+            "all_4moe_cat": {ell: "qALL_moe_cat" for ell in r_layers},
+        }
+        # Precompute unit deltas (pred - x_l) on val, virgin, eval for each (ell, carrier) used
+        needed = {(ell, cn) for fam in families.values() for ell, cn in fam.items()}
+        unit_val, unit_vir, unit_ev = {}, {}, {}
+        unit_vir_mean, unit_ev_mean, unit_vir_wrong, unit_ev_wrong = {}, {}, {}, {}
+        for ell, cn in needed:
+            x_tr = MR["train"]["layers"][ell]["x"].float()
+            x_v, x_vi = x_tr[val_i], x_tr[vir_i]
+            x_e = MR["eval"]["layers"][ell]["x"].float()
+            mod = saved_models[(ell, cn)]
+            unit_val[(ell, cn)] = midprobe.predict_mid_ridge(mod, c_val[cn]) - x_v
+            unit_vir[(ell, cn)] = midprobe.predict_mid_ridge(mod, c_vir[cn]) - x_vi
+            unit_ev[(ell, cn)] = midprobe.predict_mid_ridge(mod, c_ev[cn]) - x_e
+            hm_v = c_fit[cn].mean(0, keepdim=True).expand_as(c_vir[cn])
+            hm_e = c_fit[cn].mean(0, keepdim=True).expand_as(c_ev[cn])
+            unit_vir_mean[(ell, cn)] = midprobe.predict_mid_ridge(mod, hm_v) - x_vi
+            unit_ev_mean[(ell, cn)] = midprobe.predict_mid_ridge(mod, hm_e) - x_e
+            unit_vir_wrong[(ell, cn)] = midprobe.predict_mid_ridge(mod, c_vir[cn][vir_wt]) - x_vi
+            unit_ev_wrong[(ell, cn)] = midprobe.predict_mid_ridge(mod, c_ev[cn][ev_wt]) - x_e
+
+        # Candidate joint weight profiles (relative to each layer's individual s*, plus gentle early-layer weights)
+        def _fam_profiles(fam: dict[int, str]) -> dict[str, dict[int, float]]:
+            # Individual best single-layer scales (with small nonzero fallback for early layers to test stacking)
+            s_ind = {ell: saved_scales[(ell, cn)] for ell, cn in fam.items()}
+            profs: dict[str, dict[int, float]] = {}
+            for ell in r_layers:
+                if s_ind[ell] > 0:
+                    profs[f"only_L{ell}"] = {ell: s_ind[ell]}
+            # Stack combinations: full individual s*, dampened (0.7x, 0.5x), and gentle early+strong late
+            if len(r_layers) == 3:
+                l0, l1, l2 = r_layers
+                s0, s1, s2 = s_ind[l0], s_ind[l1], s_ind[l2]
+                for tag, (w0, w1, w2) in (
+                    ("stack_1x", (s0, s1, s2)),
+                    ("stack_07x", (0.7 * s0, 0.7 * s1, 0.7 * s2)),
+                    ("stack_05x", (0.5 * s0, 0.5 * s1, 0.5 * s2)),
+                    ("stack_taperA", (max(s0, 0.04), max(s1, 0.10), max(s2, 0.20))),
+                    ("stack_taperB", (0.04, 0.12, 0.25)),
+                    ("stack_taperC", (0.08, 0.18, 0.25)),
+                    ("stack_top2", (0.0, max(s1, 0.12), max(s2, 0.22))),
+                ):
+                    d = {l: w for l, w in ((l0, w0), (l1, w1), (l2, w2)) if w > 0}
+                    if len(d) >= 2:
+                        profs[tag] = d
+            return profs
+
+        val_multi_d: dict[str, dict[int, torch.Tensor]] = {}
+        fam_profs = {fn: _fam_profiles(fam) for fn, fam in families.items()}
+        for fn, profs in fam_profs.items():
+            fam = families[fn]
+            for pname, wmap in profs.items():
+                val_multi_d[f"{fn}:{pname}"] = {ell: w * unit_val[(ell, fam[ell])] for ell, w in wmap.items()}
+        print(f"  val multi-layer sweep ({len(val_multi_d)} profiles on {len(val_i)} samples)...", flush=True)
+        vm_nats = midprobe.eval_mid_multi_injections(
+            stack, val_rows, val_pos, val_tgts, r_layers, val_multi_d, pad,
+            batch_windows=_auto_bw(val_wins, max_samples=max_samples), cond_batch=cond_batch,
+        )
+        del val_multi_d
+        vmb = float(vm_nats["base"].mean())
+
+        # Pick best single layer & best multi-layer stack per family strictly on val
+        chosen_multi = {}
+        for fn, profs in fam_profs.items():
+            best_single_k, best_single_m = None, vmb
+            best_stack_k, best_stack_m = None, vmb
+            val_scores = {}
+            for pname in profs:
+                m = float(vm_nats[f"{fn}:{pname}"].mean())
+                val_scores[pname] = (m - vmb) / LN2
+                if pname.startswith("only_"):
+                    if m < best_single_m:
+                        best_single_k, best_single_m = pname, m
+                else:
+                    if m < best_stack_m:
+                        best_stack_k, best_stack_m = pname, m
+            chosen_multi[fn] = {
+                "mapping": {str(k): v for k, v in families[fn].items()},
+                "best_single": None if best_single_k is None else {"profile": best_single_k, "weights": profs[best_single_k], "val_gain_bits": (best_single_m - vmb) / LN2},
+                "best_stack": None if best_stack_k is None else {"profile": best_stack_k, "weights": profs[best_stack_k], "val_gain_bits": (best_stack_m - vmb) / LN2},
+                "val_scores": val_scores,
+            }
+            print(f"    {fn:18s}: best_single={best_single_k} ({(best_single_m - vmb)/LN2:+.4f}) | "
+                  f"best_stack={best_stack_k} ({(best_stack_m - vmb)/LN2:+.4f})", flush=True)
+
+        # Evaluate best_single + best_stack (+ mean & wrong controls for best_stack) on virgin_test & std_eval
+        def _eval_b(sp_name, wins_s, rows_s, pos_s, tgts_s, u_ok, u_mn, u_wr, srcs_s, cl_s):
+            dd = {}
+            for fn, info in chosen_multi.items():
+                fam = families[fn]
+                if info["best_single"] is not None:
+                    wmap = info["best_single"]["weights"]
+                    dd[f"{fn}:single"] = {ell: w * u_ok[(ell, fam[ell])] for ell, w in wmap.items()}
+                if info["best_stack"] is not None:
+                    wmap = info["best_stack"]["weights"]
+                    dd[f"{fn}:stack"] = {ell: w * u_ok[(ell, fam[ell])] for ell, w in wmap.items()}
+                    dd[f"{fn}:stack_mean"] = {ell: w * u_mn[(ell, fam[ell])] for ell, w in wmap.items()}
+                    dd[f"{fn}:stack_wrong"] = {ell: w * u_wr[(ell, fam[ell])] for ell, w in wmap.items()}
+            print(f"  evaluating multi-layer {sp_name} ({len(dd)} conds)...", flush=True)
+            ns = midprobe.eval_mid_multi_injections(
+                stack, rows_s, pos_s, tgts_s, r_layers, dd, pad,
+                batch_windows=_auto_bw(wins_s, max_samples=max_samples), cond_batch=cond_batch,
+            )
+            sm = {"base_bits": float(ns["base"].mean()) / LN2, "families": {}}
+            for fn in chosen_multi:
+                fres = {}
+                if f"{fn}:single" in ns:
+                    fres["single-base"] = _ci(ns[f"{fn}:single"], ns["base"], srcs_s)
+                if f"{fn}:stack" in ns:
+                    fres["stack-base"] = _ci(ns[f"{fn}:stack"], ns["base"], srcs_s)
+                    fres["stack-mean"] = _ci(ns[f"{fn}:stack"], ns[f"{fn}:stack_mean"], srcs_s)
+                    fres["stack-wrong"] = _ci(ns[f"{fn}:stack"], ns[f"{fn}:stack_wrong"], cl_s)
+                    if f"{fn}:single" in ns:
+                        fres["stack-single"] = _ci(ns[f"{fn}:stack"], ns[f"{fn}:single"], srcs_s)
+                sm["families"][fn] = fres
+                if "stack-base" in fres:
+                    sb = fres["stack-base"]
+                    smn = fres["stack-mean"]
+                    ss = fres.get("stack-single")
+                    ss_str = f" | -single {ss['diff']:+.4f} [{ss['lo']:+.4f},{ss['hi']:+.4f}]" if ss else ""
+                    print(f"    [{sp_name:11s}] {fn:18s}: stack-base {sb['diff']:+.4f} [{sb['lo']:+.4f},{sb['hi']:+.4f}] | "
+                          f"-mean {smn['diff']:+.4f} [{smn['lo']:+.4f},{smn['hi']:+.4f}]{ss_str}", flush=True)
+            return ns, sm
+
+        vir_mn, vir_ms = _eval_b("virgin_test", vir_wins, vir_rows, vir_pos, vir_tgts,
+                                 unit_vir, unit_vir_mean, unit_vir_wrong, vir_srcs, vir_clusters)
+        ev_mn, ev_ms = _eval_b("std_eval", ev_wins, ev_rows, ev_pos, ev_tgts,
+                               unit_ev, unit_ev_mean, unit_ev_wrong, ev_srcs, ev_clusters)
+        results["multi_layer"] = {"chosen": chosen_multi, "virgin_test": vir_ms, "std_eval": ev_ms}
+        all_nats["multi_layer"] = {"virgin_test": vir_mn, "std_eval": ev_mn}
+        print(f"  Exp B finished in {time.time() - tb:.1f}s", flush=True)
+
+    (mid_dir / "midprobe_multi.json").write_text(json.dumps(results, indent=2))
+    torch.save(all_nats, mid_dir / "midprobe_multi_nats.pt")
+    if dev.type == "cuda":
+        print(f"\npeak VRAM {torch.cuda.max_memory_allocated(dev) / 1e9:.1f} GB", flush=True)
+    print(f"MIDPROBE-RUN-MULTI-DONE {spec.name} {time.time() - t0:.1f}s", flush=True)
+    return results
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Fresh mid-layer downstream-propagation probe.")
     ap.add_argument("config", help="Path to pilot YAML config")
     ap.add_argument("probe", help="Probe name in config")
-    ap.add_argument("stage", choices=("collect", "run"))
-    ap.add_argument("--depths", default="0.25,0.5,0.75", help="Comma-separated relative depths")
+    ap.add_argument("stage", choices=("collect", "run", "collect_donor", "run_multi"))
+    ap.add_argument("--depths", default="0.25,0.5,0.75", help="Comma-separated reader relative depths")
+    ap.add_argument("--donor-depths", default="0.25,0.5,0.75,1.0", help="Comma-separated donor relative depths")
     ap.add_argument("--max-samples", type=int, default=160, help="Target samples per window batch")
     ap.add_argument("--cond-batch", type=int, default=12, help="Conditions propagated together in eval")
+    ap.add_argument("--win-batch", type=int, default=16, help="Windows per batch for donor collect")
+    ap.add_argument("--prefix-batch", type=int, default=24, help="Tail prefixes per batch for donor collect")
     ap.add_argument("--val-frac", type=float, default=0.1, help="Fraction of train sources for val")
     ap.add_argument("--virgin-frac", type=float, default=0.1, help="Fraction of train sources for untouched virgin test")
     args = ap.parse_args()
@@ -513,9 +903,15 @@ def main() -> int:
     depths = _parse_depths(args.depths)
     if args.stage == "collect":
         collect(cfg, spec, out, depths, max_samples=args.max_samples)
-    else:
+    elif args.stage == "collect_donor":
+        collect_donor(cfg, spec, out, _parse_depths(args.donor_depths),
+                      win_batch=args.win_batch, prefix_batch=args.prefix_batch)
+    elif args.stage == "run":
         run(cfg, spec, out, depths, val_frac=args.val_frac, virgin_frac=args.virgin_frac,
             max_samples=args.max_samples, cond_batch=args.cond_batch)
+    else:
+        run_multi(cfg, spec, out, depths, val_frac=args.val_frac, virgin_frac=args.virgin_frac,
+                  max_samples=args.max_samples, cond_batch=args.cond_batch)
     return 0
 
 

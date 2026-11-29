@@ -393,6 +393,315 @@ def eval_mid_injections(
     return {k: torch.cat(v) for k, v in out_nats.items()}
 
 
+@torch.no_grad()
+def eval_mid_multi_injections(
+    stack,
+    rows: Sequence[list[int]],
+    pos: Sequence[Sequence[int]],
+    targets: Sequence[Sequence[int]],
+    layers: Sequence[int],
+    deltas_by_cond: dict[str, dict[int, torch.Tensor]],
+    pad: int,
+    *,
+    batch_windows: int = 4,
+    cond_batch: int = 8,
+) -> dict[str, torch.Tensor]:
+    """Propagate simultaneous multi-layer additive perturbations ``x_l[t] += delta_l`` (for all
+    ``l`` present in ``deltas_by_cond[name]``) through frozen upper layers ``min(layers)+1..N-1``
+    using detached clean past states ``< t``. Always includes ``"base"`` (all-zero deltas)."""
+    dev = next(stack.lm.parameters()).device
+    layers = sorted(set(layers))
+    min_l = layers[0]
+    layer_set = set(layers)
+    names = ["base"] + [k for k in deltas_by_cond if k != "base"]
+    out_nats = {k: [] for k in names}
+    nonempty = [(r, ps, ts) for r, ps, ts in zip(rows, pos, targets, strict=True) if ps]
+    offset = 0
+    for s in range(0, len(nonempty), batch_windows):
+        chunk = nonempty[s:s + batch_windows]
+        rows_b = [c[0] for c in chunk]
+        pos_b = [c[1] for c in chunk]
+        tgts_b = torch.tensor([t for c in chunk for t in c[2]], dtype=torch.long, device=dev)
+        M = len(tgts_b)
+        x_clean, past, _, win_idx, pos_idx = _clean_pass_with_past(
+            stack, rows_b, pos_b, [min_l], min_l + 1, pad
+        )
+        base_h = x_clean[min_l]  # [M, D]
+        for cs in range(0, len(names), cond_batch):
+            c_names = names[cs:cs + cond_batch]
+            C_b = len(c_names)
+            def _layer_delta(ell: int) -> torch.Tensor | None:
+                has_any = any(name != "base" and ell in deltas_by_cond[name] for name in c_names)
+                if not has_any:
+                    return None
+                ds = torch.zeros(C_b, M, base_h.shape[-1], device=dev, dtype=base_h.dtype)
+                for ci, name in enumerate(c_names):
+                    if name != "base" and ell in deltas_by_cond[name]:
+                        ds[ci] = deltas_by_cond[name][ell][offset:offset + M].to(device=dev, dtype=base_h.dtype)
+                return ds
+            d0 = _layer_delta(min_l)
+            h = base_h.unsqueeze(0).expand(C_b, -1, -1) if d0 is None else (base_h.unsqueeze(0) + d0)
+            for li in range(min_l + 1, stack.n_blocks):
+                h = _step_block_1tok(stack, li, h, past.get(li), win_idx, pos_idx)
+                if li in layer_set:
+                    dl = _layer_delta(li)
+                    if dl is not None:
+                        h = h + dl
+            for ci, name in enumerate(c_names):
+                logits = stack.head(h[ci]).double()
+                out_nats[name].append(F.cross_entropy(logits, tgts_b, reduction="none").cpu())
+            del h
+        del past, x_clean, base_h
+        offset += M
+    return {k: torch.cat(v) for k, v in out_nats.items()}
+
+
+@torch.no_grad()
+def collect_donor_multi(
+    stack,
+    rows: Sequence[list[int]],
+    layers: Sequence[int],
+    pad: int,
+    *,
+    batch: int = 24,
+    store_dtype: torch.dtype | None = None,
+    progress_every: int = 0,
+) -> dict:
+    """Run donor ``stack`` on length-sorted prefix token lists ``rows``, capturing at the final
+    token of every prefix (strictly prefix-honest):
+    - for every ``l`` in ``layers`` (must be MoE blocks):
+      - ``moe_sum``: exact router-weighted routed-only MoE output ``sum_k w_k * E_k(x)`` (rule 8);
+      - ``slots_mean``: unweighted mean of the ``k`` routed expert outputs;
+      - ``idx``: active expert IDs ``[N, k]`` (int16);
+      - ``cum_moe_sum``: running sum of routed-only MoE outputs across all MoE layers ``0..l``
+        (100% routed-only MoE outputs: zero attention, zero embeddings, zero shared expert);
+      - ``resid``: full post-block residual stream after block ``l``;
+    - ``resid_norm``: final post-norm residual stream (``stack.final_norm(h_last)``)."""
+    dev = next(stack.lm.parameters()).device
+    layers = sorted(set(layers))
+    for l in layers:
+        if l not in stack.moe:
+            raise ValueError(f"donor layer {l} is not a RecordingMoE block")
+    layer_set = set(layers)
+    n = len(rows)
+    order = sorted(range(n), key=lambda i: len(rows[i]))
+    out_dtype = store_dtype or next(stack.lm.parameters()).dtype
+    per_l = {
+        l: {
+            "moe_sum": torch.empty(n, stack.d_model, dtype=out_dtype),
+            "slots_mean": torch.empty(n, stack.d_model, dtype=out_dtype),
+            "cum_moe_sum": torch.empty(n, stack.d_model, dtype=out_dtype),
+            "resid": torch.empty(n, stack.d_model, dtype=out_dtype),
+            "idx": torch.empty(n, stack.top_k, dtype=torch.int16),
+        }
+        for l in layers
+    }
+    resid_norm = torch.empty(n, stack.d_model, dtype=out_dtype)
+
+    # Register lightweight hooks on ALL MoE blocks to capture exact routed-only MoE output at last pos
+    cur_ar = cur_last = None
+    last_moe_out: dict[int, torch.Tensor] = {}
+    hooks = []
+    for li, moe in stack.moe.items():
+        def _mk_hook(layer_i, moe_mod):
+            def _hk(_mod, inp, out):
+                routed = out[cur_ar, cur_last]
+                if moe_mod.shared is not None:
+                    routed = routed - moe_mod.shared(inp[0][cur_ar, cur_last])
+                last_moe_out[layer_i] = routed.detach()
+            return _hk
+        hooks.append(moe.register_forward_hook(_mk_hook(li, moe)))
+
+    done = 0
+    try:
+        for s in range(0, n, batch):
+            ix = order[s:s + batch]
+            rb = [rows[i] for i in ix]
+            T = max(len(r) for r in rb)
+            x = torch.full((len(rb), T), pad, dtype=torch.long, device=dev)
+            valid = torch.zeros((len(rb), T), dtype=torch.bool, device=dev)
+            last_list = []
+            for j, r in enumerate(rb):
+                x[j, :len(r)] = torch.tensor(r, dtype=torch.long, device=dev)
+                valid[j, :len(r)] = True
+                last_list.append(len(r) - 1)
+            cur_ar = torch.arange(len(rb), device=dev)
+            cur_last = torch.tensor(last_list, dtype=torch.long, device=dev)
+            idx_t = torch.tensor(ix, dtype=torch.long)
+
+            h, ctx = stack.start(x, valid)
+            cum_moe = torch.zeros(len(rb), stack.d_model, dtype=torch.float32, device=dev)
+            for li in range(stack.n_blocks):
+                moe = stack.moe.get(li)
+                want_slots = li in layer_set
+                if want_slots:
+                    moe.record = True
+                try:
+                    h = stack.block(li, h, ctx)
+                finally:
+                    if want_slots:
+                        moe.record = False
+                if li in last_moe_out:
+                    routed_l = last_moe_out.pop(li)
+                    cum_moe = cum_moe + routed_l.float()
+                if want_slots:
+                    sl_mean = moe.last_slots[cur_ar, cur_last].float().mean(dim=1)
+                    sl_idx = moe.last_idx[cur_ar, cur_last].to(torch.int16)
+                    moe.last_slots = moe.last_idx = None
+                    per_l[li]["moe_sum"][idx_t] = routed_l.to(out_dtype).cpu()
+                    per_l[li]["slots_mean"][idx_t] = sl_mean.to(out_dtype).cpu()
+                    per_l[li]["cum_moe_sum"][idx_t] = cum_moe.to(out_dtype).cpu()
+                    per_l[li]["resid"][idx_t] = h[cur_ar, cur_last].to(out_dtype).cpu()
+                    per_l[li]["idx"][idx_t] = sl_idx.cpu()
+            resid_norm[idx_t] = stack.final_norm(h[cur_ar, cur_last]).to(out_dtype).cpu()
+            done += len(rb)
+            if progress_every and (done % progress_every < batch or done == n):
+                print(f"  donor_multi {done}/{n} prefixes", flush=True)
+    finally:
+        for hk in hooks:
+            hk.remove()
+        for moe in stack.moe.values():
+            moe.record = False
+            moe.last_slots = moe.last_idx = None
+    return {"layers": per_l, "resid_norm": resid_norm, "n_experts": stack.n_experts, "d": stack.d_model}
+
+
+@torch.no_grad()
+def collect_donor_multi_windowed(
+    stack,
+    full_rows: Sequence[list[int]],
+    win_of_sample: Sequence[int],
+    sample_prefixes: Sequence[list[int]],
+    layers: Sequence[int],
+    pad: int,
+    *,
+    win_batch: int = 16,
+    prefix_batch: int = 24,
+    store_dtype: torch.dtype | None = None,
+    progress_every: int = 0,
+) -> dict:
+    """Exact prefix-honest multi-depth donor collection exploiting exact-prefix sharing:
+    samples whose causal prefix ``pre_i`` is an exact prefix of ``full_rows[win_of_sample[i]]``
+    are extracted in ONE causal full-window pass per window; only samples whose open pre-token
+    diverges from the full window (``~12%`` on ``zh``) are run as standalone prefixes via
+    ``collect_donor_multi``. Mathematically identical to running every prefix standalone."""
+    dev = next(stack.lm.parameters()).device
+    layers = sorted(set(layers))
+    for l in layers:
+        if l not in stack.moe:
+            raise ValueError(f"donor layer {l} is not a RecordingMoE block")
+    layer_set = set(layers)
+    n = len(sample_prefixes)
+    out_dtype = store_dtype or next(stack.lm.parameters()).dtype
+    per_l = {
+        l: {
+            "moe_sum": torch.empty(n, stack.d_model, dtype=out_dtype),
+            "slots_mean": torch.empty(n, stack.d_model, dtype=out_dtype),
+            "cum_moe_sum": torch.empty(n, stack.d_model, dtype=out_dtype),
+            "resid": torch.empty(n, stack.d_model, dtype=out_dtype),
+            "idx": torch.empty(n, stack.top_k, dtype=torch.int16),
+        }
+        for l in layers
+    }
+    resid_norm = torch.empty(n, stack.d_model, dtype=out_dtype)
+
+    by_win: dict[int, list[tuple[int, int]]] = {}
+    tail_idx: list[int] = []
+    for i, (w, pre) in enumerate(zip(win_of_sample, sample_prefixes, strict=True)):
+        full = full_rows[w]
+        if len(pre) <= len(full) and full[:len(pre)] == pre:
+            by_win.setdefault(w, []).append((i, len(pre) - 1))
+        else:
+            tail_idx.append(i)
+
+    # 1) Exact-prefix samples: ONE causal pass per window
+    win_ids = sorted(by_win.keys(), key=lambda w: len(full_rows[w]))
+    cur_b = cur_t = None
+    last_moe_out: dict[int, torch.Tensor] = {}
+    hooks = []
+    for li, moe in stack.moe.items():
+        def _mk_hook(layer_i, moe_mod):
+            def _hk(_mod, inp, out):
+                routed = out[cur_b, cur_t]
+                if moe_mod.shared is not None:
+                    routed = routed - moe_mod.shared(inp[0][cur_b, cur_t])
+                last_moe_out[layer_i] = routed.detach()
+            return _hk
+        hooks.append(moe.register_forward_hook(_mk_hook(li, moe)))
+
+    done_w = 0
+    try:
+        for s in range(0, len(win_ids), win_batch):
+            wb = win_ids[s:s + win_batch]
+            rb = [full_rows[w] for w in wb]
+            T = max(len(r) for r in rb)
+            x = torch.full((len(rb), T), pad, dtype=torch.long, device=dev)
+            valid = torch.zeros((len(rb), T), dtype=torch.bool, device=dev)
+            b_list, t_list, out_i_list = [], [], []
+            for j, (w, r) in enumerate(zip(wb, rb)):
+                x[j, :len(r)] = torch.tensor(r, dtype=torch.long, device=dev)
+                valid[j, :len(r)] = True
+                for si, pos in by_win[w]:
+                    b_list.append(j)
+                    t_list.append(pos)
+                    out_i_list.append(si)
+            cur_b = torch.tensor(b_list, dtype=torch.long, device=dev)
+            cur_t = torch.tensor(t_list, dtype=torch.long, device=dev)
+            out_i = torch.tensor(out_i_list, dtype=torch.long)
+
+            h, ctx = stack.start(x, valid)
+            cum_moe = torch.zeros(len(out_i_list), stack.d_model, dtype=torch.float32, device=dev)
+            for li in range(stack.n_blocks):
+                moe = stack.moe.get(li)
+                want_slots = li in layer_set
+                if want_slots:
+                    moe.record = True
+                try:
+                    h = stack.block(li, h, ctx)
+                finally:
+                    if want_slots:
+                        moe.record = False
+                if li in last_moe_out:
+                    routed_l = last_moe_out.pop(li)
+                    cum_moe = cum_moe + routed_l.float()
+                if want_slots:
+                    sl_mean = moe.last_slots[cur_b, cur_t].float().mean(dim=1)
+                    sl_idx = moe.last_idx[cur_b, cur_t].to(torch.int16)
+                    moe.last_slots = moe.last_idx = None
+                    per_l[li]["moe_sum"][out_i] = routed_l.to(out_dtype).cpu()
+                    per_l[li]["slots_mean"][out_i] = sl_mean.to(out_dtype).cpu()
+                    per_l[li]["cum_moe_sum"][out_i] = cum_moe.to(out_dtype).cpu()
+                    per_l[li]["resid"][out_i] = h[cur_b, cur_t].to(out_dtype).cpu()
+                    per_l[li]["idx"][out_i] = sl_idx.cpu()
+            resid_norm[out_i] = stack.final_norm(h[cur_b, cur_t]).to(out_dtype).cpu()
+            done_w += len(wb)
+            if progress_every and (done_w % progress_every < win_batch or done_w == len(win_ids)):
+                print(f"  donor_windowed {done_w}/{len(win_ids)} windows", flush=True)
+    finally:
+        for hk in hooks:
+            hk.remove()
+        for moe in stack.moe.values():
+            moe.record = False
+            moe.last_slots = moe.last_idx = None
+
+    # 2) Divergent open-pre-token samples (~12% on zh): run exact standalone prefixes
+    if tail_idx:
+        if progress_every:
+            print(f"  donor_windowed tail prefixes: {len(tail_idx)}/{n} ({len(tail_idx)/max(1,n):.1%})", flush=True)
+        tail_res = collect_donor_multi(
+            stack, [sample_prefixes[i] for i in tail_idx], layers, pad,
+            batch=prefix_batch, store_dtype=out_dtype, progress_every=progress_every * 10 if progress_every else 0,
+        )
+        ti = torch.tensor(tail_idx, dtype=torch.long)
+        resid_norm[ti] = tail_res["resid_norm"]
+        for l in layers:
+            for k in per_l[l]:
+                per_l[l][k][ti] = tail_res["layers"][l][k]
+
+    return {"layers": per_l, "resid_norm": resid_norm, "n_experts": stack.n_experts, "d": stack.d_model,
+            "n_tail": len(tail_idx), "n_total": n}
+
+
 def slot_features(slots: torch.Tensor, idx: torch.Tensor, n_experts: int, *, with_ids: bool = False) -> torch.Tensor:
     """Build donor feature vectors from routed-only MoE slots ``[N, k, d]`` and expert IDs ``[N, k]``."""
     mean_s = slots.float().mean(dim=1)

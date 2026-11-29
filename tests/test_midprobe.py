@@ -206,3 +206,144 @@ def test_pilot_midprobe_split_and_controls():
         assert key in sm["diffs_all"]
         assert sm["diffs_all"][key]["diff"] < 0
 
+
+def test_eval_mid_multi_injections_matches_simultaneous_uncached_hooks():
+    """Simultaneous multi-layer injection (L1 + L3 together, plus single-layer subsets) must match
+    naive uncached full-prefix runs with simultaneous PyTorch forward hooks to < 1e-6."""
+    stack = _tiny_nemotron5(9)
+    m = stack.lm
+    g = torch.Generator().manual_seed(10)
+    rows = [
+        torch.randint(1, 97, (17,), generator=g).tolist(),
+        torch.randint(1, 97, (13,), generator=g).tolist(),
+    ]
+    pos = [[2, 7, 13], [4, 10]]
+    tgts = [[rows[i][t + 1] for t in pos[i]] for i in range(2)]
+    N = sum(len(p) for p in pos)
+    d1 = torch.randn(N, 32, generator=g, dtype=torch.float64) * 0.35
+    d3 = torch.randn(N, 32, generator=g, dtype=torch.float64) * 0.35
+    conds = {"l1_only": {1: d1}, "l3_only": {3: d3}, "both": {1: d1, 3: d3}}
+    got = midprobe.eval_mid_multi_injections(stack, rows, pos, tgts, [1, 3], conds, pad=0, batch_windows=2, cond_batch=4)
+    assert set(got) == {"base", "l1_only", "l3_only", "both"}
+
+    idx = 0
+    for r, ps, ts in zip(rows, pos, tgts):
+        for t, tgt in zip(ps, ts):
+            ids = torch.tensor([r[:t + 1]], dtype=torch.long)
+            for name in ("base", "l1_only", "l3_only", "both"):
+                hooks = []
+                if name != "base":
+                    for ell, dtens in conds[name].items():
+                        dv = dtens[idx]
+                        def mk(dv=dv):
+                            def hk(_mod, _inp, out):
+                                o = out.clone()
+                                o[0, t] = o[0, t] + dv
+                                return o
+                            return hk
+                        hooks.append(m.model.layers[ell].register_forward_hook(mk()))
+                with torch.no_grad():
+                    logits = m(ids, use_cache=False).logits[0, -1].double()
+                for h in hooks:
+                    h.remove()
+                want = float(F.cross_entropy(logits, torch.tensor(tgt)))
+                assert abs(float(got[name][idx]) - want) < 1e-6, (name, idx, float(got[name][idx]), want)
+            idx += 1
+
+
+def test_collect_donor_multi_routed_only_and_cum_moe_sum():
+    """collect_donor_multi captures exact routed-only moe_sum (excluding shared expert on Nemotron),
+    unweighted slots_mean, cum_moe_sum across all MoE layers, resid, and resid_norm."""
+    from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+
+    # 1) Tiny Qwen3-MoE (3 MoE layers, no shared expert)
+    torch.manual_seed(12)
+    qcfg = Qwen3MoeConfig(
+        vocab_size=97, hidden_size=32, intermediate_size=64, moe_intermediate_size=16,
+        num_hidden_layers=3, num_attention_heads=4, num_key_value_heads=2, head_dim=8,
+        num_experts=6, num_experts_per_tok=2, decoder_sparse_step=1, norm_topk_prob=True,
+        max_position_embeddings=64,
+    )
+    qm = Qwen3MoeForCausalLM(qcfg).double().eval()
+    for b in install_recording(qm).values():
+        b.grouped = True
+    qstack = HFStack(qm)
+    g = torch.Generator().manual_seed(13)
+    rows = [torch.randint(1, 97, (L,), generator=g).tolist() for L in (9, 5, 12, 7)]
+    got = midprobe.collect_donor_multi(qstack, rows, [0, 2], pad=0, batch=2, store_dtype=torch.float64)
+
+    # Verify each prefix alone against manual forward
+    for i, r in enumerate(rows):
+        ids = torch.tensor([r], dtype=torch.long)
+        moe_outs = {}
+        hooks = []
+        for li in range(3):
+            qstack.moe[li].record = True
+            def mk(li=li):
+                def hk(_m, _inp, out):
+                    moe_outs[li] = out[0, -1].detach().clone()
+                return hk
+            hooks.append(qstack.moe[li].register_forward_hook(mk()))
+        with torch.no_grad():
+            h, ctx = qstack.start(ids, torch.ones_like(ids, dtype=torch.bool))
+            resids = {}
+            slots_m = {}
+            for li in range(3):
+                h = qstack.block(li, h, ctx)
+                resids[li] = h[0, -1].clone()
+                slots_m[li] = qstack.moe[li].last_slots[0, -1].mean(0).clone()
+                qstack.moe[li].record = False
+            rn = qstack.final_norm(h[0, -1])
+        for hk in hooks:
+            hk.remove()
+        assert torch.allclose(got["resid_norm"][i], rn, atol=1e-10)
+        assert torch.allclose(got["layers"][0]["moe_sum"][i], moe_outs[0], atol=1e-10)
+        assert torch.allclose(got["layers"][0]["cum_moe_sum"][i], moe_outs[0], atol=1e-10)
+        assert torch.allclose(got["layers"][2]["moe_sum"][i], moe_outs[2], atol=1e-10)
+        assert torch.allclose(got["layers"][2]["cum_moe_sum"][i], moe_outs[0] + moe_outs[1] + moe_outs[2], atol=1e-10)
+        assert torch.allclose(got["layers"][2]["slots_mean"][i], slots_m[2], atol=1e-10)
+        assert torch.allclose(got["layers"][2]["resid"][i], resids[2], atol=1e-10)
+
+    # 2) Tiny Nemotron-H (shared expert MUST be excluded from moe_sum / cum_moe_sum per rule 8)
+    nstack = _tiny_nemotron5(14)
+    ngot = midprobe.collect_donor_multi(nstack, rows[:2], [1, 4], pad=0, batch=2, store_dtype=torch.float64)
+    # Check at layer 1 that moe_sum == out - shared(inp) (strictly routed-only)
+    ids0 = torch.tensor([rows[0]], dtype=torch.long)
+    cap = {}
+    def hk_n(mod, inp, out):
+        cap["routed"] = (out[0, -1] - mod.shared(inp[0][0, -1])).detach()
+    h = nstack.moe[1].register_forward_hook(hk_n)
+    with torch.no_grad():
+        hh, cctx = nstack.start(ids0, torch.ones_like(ids0, dtype=torch.bool))
+        for li in range(2):
+            hh = nstack.block(li, hh, cctx)
+    h.remove()
+    assert torch.allclose(ngot["layers"][1]["moe_sum"][0], cap["routed"], atol=1e-10)
+
+    # 3) collect_donor_multi_windowed matches standalone collect_donor_multi identically for both
+    #    exact-prefix (tail==0) and divergent-tail (tail>0) samples
+    full_rows = [
+        torch.randint(1, 97, (14,), generator=g).tolist(),
+        torch.randint(1, 97, (11,), generator=g).tolist(),
+    ]
+    sample_pre = [
+        full_rows[0][:5],                         # tail == 0
+        full_rows[0][:9] + [95],                  # tail > 0 (divergent open pre-token)
+        full_rows[0][:12],                        # tail == 0
+        full_rows[1][:4],                         # tail == 0
+        full_rows[1][:7] + [94, 93],              # tail > 0
+    ]
+    win_of = [0, 0, 0, 1, 1]
+    ref = midprobe.collect_donor_multi(qstack, sample_pre, [0, 2], pad=0, batch=2, store_dtype=torch.float64)
+    got_w = midprobe.collect_donor_multi_windowed(
+        qstack, full_rows, win_of, sample_pre, [0, 2], pad=0, win_batch=2, prefix_batch=2, store_dtype=torch.float64
+    )
+    assert got_w["n_tail"] == 2 and got_w["n_total"] == 5
+    assert torch.allclose(got_w["resid_norm"], ref["resid_norm"], atol=1e-10)
+    for l in (0, 2):
+        for k in ("moe_sum", "slots_mean", "cum_moe_sum", "resid"):
+            assert torch.allclose(got_w["layers"][l][k], ref["layers"][l][k], atol=1e-10)
+        assert torch.equal(got_w["layers"][l]["idx"], ref["layers"][l]["idx"])
+
+
+
