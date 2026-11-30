@@ -219,3 +219,84 @@ def test_p_wrong_learns_self_protection_when_wrong_donor_hurts():
     open_wr = 1.0 - float(te_w["wr"][3][:, 0].mean())
     assert float(te_nats["ok"].mean()) < float(te_nats["base"].mean()) - 0.1
     assert open_wr < open_ok - 0.25, (open_ok, open_wr)
+
+
+def test_slot_projector_masked_views_and_checkpoint_parity():
+    """SlotProjector (ok / mean / wrong) matches materialized preds; MaskedRouterView & mixed
+    active-layer batches match standalone sub-layer routers identically; use_checkpoint=True
+    produces identical gradients and validation trajectory to use_checkpoint=False."""
+    stack = _tiny_nemotron5(11)
+    g = torch.Generator().manual_seed(12)
+    rows = [torch.randint(1, 97, (14,), generator=g).tolist() for _ in range(8)]
+    pos = [[2, 6, 10] for _ in rows]
+    tgts = [[r[t + 1] for t in ps] for r, ps in zip(rows, pos)]
+    N = len(rows) * 3
+    layers = [1, 3, 4]
+
+    # Build synthetic donor H [N, K=2, D_in=16] and affine maps W_eff, b_eff -> D_out=32
+    H = torch.randn(N, 2, 16, generator=g, dtype=torch.float64)
+    W_eff = {l: torch.randn(2, 16, 32, generator=g, dtype=torch.float64) * 0.2 for l in layers}
+    b_eff = {l: torch.randn(2, 32, generator=g, dtype=torch.float64) * 0.1 for l in layers}
+    H_mean = H.mean(dim=0, keepdim=True)
+    perm = torch.roll(torch.arange(N), 5)
+
+    proj_ok = midrouter.SlotProjector(H, W_eff, b_eff)
+    proj_mn = midrouter.SlotProjector(H_mean, W_eff, b_eff, is_constant=True)
+    proj_wr = midrouter.SlotProjector(H, W_eff, b_eff, index_map=perm)
+    mat_ok = {l: torch.einsum("nkd,kdo->nko", H, W_eff[l]) + b_eff[l][None] for l in layers}
+    mat_mn = {l: (torch.einsum("nkd,kdo->nko", H_mean, W_eff[l]) + b_eff[l][None]).expand(N, -1, -1) for l in layers}
+    mat_wr = {l: mat_ok[l][perm] for l in layers}
+
+    torch.manual_seed(13)
+    rtr = midrouter.MultiLayerMidRouter(layers, 32, n_slots=2, geom_only=False, d_proj=8, d_hidden=8, null_bias_init=0.5)
+    for l in layers:
+        with torch.no_grad():
+            rtr.routers[str(l)].slot_geom[-1].weight.normal_(0, 0.2)
+            rtr.routers[str(l)].gate_geom[-1].weight.normal_(0, 0.2)
+            rtr.routers[str(l)].content_scale.fill_(0.3)
+
+    # 1) SlotProjector + MaskedRouterView parity vs materialized dicts & standalone sub-routers
+    r_only13 = midrouter.MultiLayerMidRouter([1, 3], 32, n_slots=2, geom_only=False, d_proj=8, d_hidden=8, null_bias_init=0.5)
+    r_only13.load_state_dict({k: v for k, v in rtr.state_dict().items() if not k.startswith("routers.4.")})
+    n_proj, w_proj = midrouter.eval_mid_routers(
+        stack,
+        {"ok": rtr, "mn": rtr, "wr": rtr, "m_13": rtr.masked_view([1, 3]), "m_none": rtr.masked_view([])},
+        rows, pos, tgts, layers,
+        {"ok": proj_ok, "mn": proj_mn, "wr": proj_wr, "m_13": proj_ok, "m_none": proj_ok},
+        pad=0, batch_windows=4, cond_batch=5,
+    )
+    n_mat, w_mat = midrouter.eval_mid_routers(
+        stack,
+        {"ok": rtr, "mn": rtr, "wr": rtr, "sub_13": r_only13},
+        rows, pos, tgts, layers,
+        {"ok": mat_ok, "mn": mat_mn, "wr": mat_wr, "sub_13": mat_ok},
+        pad=0, batch_windows=4, cond_batch=4,
+    )
+    for k in ("base", "ok", "mn", "wr"):
+        assert torch.allclose(n_proj[k], n_mat[k], atol=1e-12)
+    assert torch.allclose(n_proj["m_13"], n_mat["sub_13"], atol=1e-12)
+    assert torch.allclose(n_proj["m_none"], n_proj["base"], atol=1e-12)
+    assert torch.allclose(w_proj["m_13"][4][:, 0], torch.ones(N), atol=1e-12)
+
+    # 2) Train parity: SlotProjector + use_checkpoint=True vs materialized + use_checkpoint=False
+    r_a = midrouter.MultiLayerMidRouter(layers, 32, n_slots=2, geom_only=True, d_hidden=8, dropout=0.0, null_bias_init=1.0)
+    r_b = midrouter.MultiLayerMidRouter(layers, 32, n_slots=2, geom_only=True, d_hidden=8, dropout=0.0, null_bias_init=1.0)
+    r_b.load_state_dict(r_a.state_dict())
+    proj_tr = midrouter.SlotProjector(H[:18], W_eff, b_eff)
+    proj_va = midrouter.SlotProjector(H[18:], W_eff, b_eff)
+    mat_tr = {l: mat_ok[l][:18] for l in layers}
+    mat_va = {l: mat_ok[l][18:] for l in layers}
+    midrouter.train_mid_routers(
+        stack, {"r": r_a}, rows[:6], pos[:6], tgts[:6], {"r": mat_tr},
+        rows[6:], pos[6:], tgts[6:], {"r": mat_va}, layers, pad=0,
+        steps=4, batch_windows=3, val_batch_windows=2, lr=1e-2, warmup=1, val_every=2, seed=0,
+        use_checkpoint=False,
+    )
+    midrouter.train_mid_routers(
+        stack, {"r": r_b}, rows[:6], pos[:6], tgts[:6], {"r": proj_tr},
+        rows[6:], pos[6:], tgts[6:], {"r": proj_va}, layers, pad=0,
+        steps=4, batch_windows=3, val_batch_windows=2, lr=1e-2, warmup=1, val_every=2, seed=0,
+        use_checkpoint=True,
+    )
+    for (n1, p1), (n2, p2) in zip(r_a.named_parameters(), r_b.named_parameters()):
+        assert n1 == n2 and torch.allclose(p1, p2, atol=1e-6), (n1, float((p1 - p2).abs().max()))

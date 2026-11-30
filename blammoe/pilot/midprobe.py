@@ -340,6 +340,61 @@ def collect_mid_states_and_grads(
 
 
 @torch.no_grad()
+def collect_mid_states_only(
+    stack,
+    rows: Sequence[list[int]],
+    pos: Sequence[Sequence[int]],
+    targets: Sequence[Sequence[int]],
+    layers: Sequence[int],
+    pad: int,
+    *,
+    batch_windows: int = 16,
+    store_dtype: torch.dtype | None = None,
+    progress_every: int = 0,
+) -> dict:
+    """Fast Pass-1-only (``no_grad``) collection of clean residual states ``x_l[t]`` at any set of
+    layers (e.g. ALL 23 MoE layers of Nemotron) plus exact ``solo_nats``. Works on any ``HFStack``
+    with zero past-state or autograd overhead."""
+    dev = next(stack.lm.parameters()).device
+    layers = sorted(set(layers))
+    layer_set = set(layers)
+    xs = {l: [] for l in layers}
+    solo_nats = []
+    nonempty = [(r, ps, ts) for r, ps, ts in zip(rows, pos, targets, strict=True) if ps]
+    done = 0
+    for s in range(0, len(nonempty), batch_windows):
+        chunk = nonempty[s:s + batch_windows]
+        rows_b = [c[0] for c in chunk]
+        pos_b = [c[1] for c in chunk]
+        tgts_b = torch.tensor([t for c in chunk for t in c[2]], dtype=torch.long, device=dev)
+        T = max(len(r) for r in rows_b)
+        x_ids = torch.full((len(rows_b), T), pad, dtype=torch.long, device=dev)
+        valid = torch.zeros((len(rows_b), T), dtype=torch.bool, device=dev)
+        for i, r in enumerate(rows_b):
+            x_ids[i, :len(r)] = torch.tensor(r, dtype=torch.long, device=dev)
+            valid[i, :len(r)] = True
+        win_idx = torch.tensor([i for i, ps in enumerate(pos_b) for _ in ps], dtype=torch.long, device=dev)
+        pos_idx = torch.tensor([t for ps in pos_b for t in ps], dtype=torch.long, device=dev)
+
+        h, ctx = stack.start(x_ids, valid)
+        for li in range(stack.n_blocks):
+            h = stack.block(li, h, ctx)
+            if li in layer_set:
+                xc = h[win_idx, pos_idx].detach()
+                xs[li].append((xc if store_dtype is None else xc.to(store_dtype)).cpu())
+        solo_logits = stack.head(h[win_idx, pos_idx])
+        solo_nats.append(F.cross_entropy(solo_logits.double(), tgts_b, reduction="none").cpu())
+        del h, ctx, x_ids, valid, solo_logits
+        done += len(chunk)
+        if progress_every and (done % progress_every < batch_windows or done == len(nonempty)):
+            print(f"  collect_states {done}/{len(nonempty)} windows", flush=True)
+    return {
+        "layers": {l: {"x": torch.cat(xs[l])} for l in layers},
+        "solo_nats": torch.cat(solo_nats),
+    }
+
+
+@torch.no_grad()
 def eval_mid_injections(
     stack,
     rows: Sequence[list[int]],
@@ -466,6 +521,7 @@ def collect_donor_multi(
     batch: int = 24,
     store_dtype: torch.dtype | None = None,
     progress_every: int = 0,
+    capture_pre_moe_layers: Sequence[int] = (),
 ) -> dict:
     """Run donor ``stack`` on length-sorted prefix token lists ``rows``, capturing at the final
     token of every prefix (strictly prefix-honest):
@@ -476,12 +532,17 @@ def collect_donor_multi(
       - ``cum_moe_sum``: running sum of routed-only MoE outputs across all MoE layers ``0..l``
         (100% routed-only MoE outputs: zero attention, zero embeddings, zero shared expert);
       - ``resid``: full post-block residual stream after block ``l``;
+      - ``pre_moe_in`` (optional, for ``l in capture_pre_moe_layers``): normalized pre-MoE input ``inp[0]``;
     - ``resid_norm``: final post-norm residual stream (``stack.final_norm(h_last)``)."""
     dev = next(stack.lm.parameters()).device
     layers = sorted(set(layers))
+    pre_moe_set = set(capture_pre_moe_layers)
     for l in layers:
         if l not in stack.moe:
             raise ValueError(f"donor layer {l} is not a RecordingMoE block")
+    for l in pre_moe_set:
+        if l not in stack.moe or l not in set(layers):
+            raise ValueError(f"capture_pre_moe_layers entry {l} must be in layers and stack.moe")
     layer_set = set(layers)
     n = len(rows)
     order = sorted(range(n), key=lambda i: len(rows[i]))
@@ -493,7 +554,7 @@ def collect_donor_multi(
             "cum_moe_sum": torch.empty(n, stack.d_model, dtype=out_dtype),
             "resid": torch.empty(n, stack.d_model, dtype=out_dtype),
             "idx": torch.empty(n, stack.top_k, dtype=torch.int16),
-        }
+        } | ({"pre_moe_in": torch.empty(n, stack.d_model, dtype=out_dtype)} if l in pre_moe_set else {})
         for l in layers
     }
     resid_norm = torch.empty(n, stack.d_model, dtype=out_dtype)
@@ -501,6 +562,7 @@ def collect_donor_multi(
     # Register lightweight hooks on ALL MoE blocks to capture exact routed-only MoE output at last pos
     cur_ar = cur_last = None
     last_moe_out: dict[int, torch.Tensor] = {}
+    last_pre_moe: dict[int, torch.Tensor] = {}
     hooks = []
     for li, moe in stack.moe.items():
         def _mk_hook(layer_i, moe_mod):
@@ -509,6 +571,8 @@ def collect_donor_multi(
                 if moe_mod.shared is not None:
                     routed = routed - moe_mod.shared(inp[0][cur_ar, cur_last])
                 last_moe_out[layer_i] = routed.detach()
+                if layer_i in pre_moe_set:
+                    last_pre_moe[layer_i] = inp[0][cur_ar, cur_last].detach()
             return _hk
         hooks.append(moe.register_forward_hook(_mk_hook(li, moe)))
 
@@ -553,6 +617,8 @@ def collect_donor_multi(
                     per_l[li]["cum_moe_sum"][idx_t] = cum_moe.to(out_dtype).cpu()
                     per_l[li]["resid"][idx_t] = h[cur_ar, cur_last].to(out_dtype).cpu()
                     per_l[li]["idx"][idx_t] = sl_idx.cpu()
+                    if li in pre_moe_set:
+                        per_l[li]["pre_moe_in"][idx_t] = last_pre_moe.pop(li).to(out_dtype).cpu()
             resid_norm[idx_t] = stack.final_norm(h[cur_ar, cur_last]).to(out_dtype).cpu()
             done += len(rb)
             if progress_every and (done % progress_every < batch or done == n):
@@ -579,6 +645,7 @@ def collect_donor_multi_windowed(
     prefix_batch: int = 24,
     store_dtype: torch.dtype | None = None,
     progress_every: int = 0,
+    capture_pre_moe_layers: Sequence[int] = (),
 ) -> dict:
     """Exact prefix-honest multi-depth donor collection exploiting exact-prefix sharing:
     samples whose causal prefix ``pre_i`` is an exact prefix of ``full_rows[win_of_sample[i]]``
@@ -587,9 +654,13 @@ def collect_donor_multi_windowed(
     ``collect_donor_multi``. Mathematically identical to running every prefix standalone."""
     dev = next(stack.lm.parameters()).device
     layers = sorted(set(layers))
+    pre_moe_set = set(capture_pre_moe_layers)
     for l in layers:
         if l not in stack.moe:
             raise ValueError(f"donor layer {l} is not a RecordingMoE block")
+    for l in pre_moe_set:
+        if l not in stack.moe or l not in set(layers):
+            raise ValueError(f"capture_pre_moe_layers entry {l} must be in layers and stack.moe")
     layer_set = set(layers)
     n = len(sample_prefixes)
     out_dtype = store_dtype or next(stack.lm.parameters()).dtype
@@ -600,7 +671,7 @@ def collect_donor_multi_windowed(
             "cum_moe_sum": torch.empty(n, stack.d_model, dtype=out_dtype),
             "resid": torch.empty(n, stack.d_model, dtype=out_dtype),
             "idx": torch.empty(n, stack.top_k, dtype=torch.int16),
-        }
+        } | ({"pre_moe_in": torch.empty(n, stack.d_model, dtype=out_dtype)} if l in pre_moe_set else {})
         for l in layers
     }
     resid_norm = torch.empty(n, stack.d_model, dtype=out_dtype)
@@ -618,6 +689,7 @@ def collect_donor_multi_windowed(
     win_ids = sorted(by_win.keys(), key=lambda w: len(full_rows[w]))
     cur_b = cur_t = None
     last_moe_out: dict[int, torch.Tensor] = {}
+    last_pre_moe: dict[int, torch.Tensor] = {}
     hooks = []
     for li, moe in stack.moe.items():
         def _mk_hook(layer_i, moe_mod):
@@ -626,6 +698,8 @@ def collect_donor_multi_windowed(
                 if moe_mod.shared is not None:
                     routed = routed - moe_mod.shared(inp[0][cur_b, cur_t])
                 last_moe_out[layer_i] = routed.detach()
+                if layer_i in pre_moe_set:
+                    last_pre_moe[layer_i] = inp[0][cur_b, cur_t].detach()
             return _hk
         hooks.append(moe.register_forward_hook(_mk_hook(li, moe)))
 
@@ -673,6 +747,8 @@ def collect_donor_multi_windowed(
                     per_l[li]["cum_moe_sum"][out_i] = cum_moe.to(out_dtype).cpu()
                     per_l[li]["resid"][out_i] = h[cur_b, cur_t].to(out_dtype).cpu()
                     per_l[li]["idx"][out_i] = sl_idx.cpu()
+                    if li in pre_moe_set:
+                        per_l[li]["pre_moe_in"][out_i] = last_pre_moe.pop(li).to(out_dtype).cpu()
             resid_norm[out_i] = stack.final_norm(h[cur_b, cur_t]).to(out_dtype).cpu()
             done_w += len(wb)
             if progress_every and (done_w % progress_every < win_batch or done_w == len(win_ids)):
@@ -690,7 +766,9 @@ def collect_donor_multi_windowed(
             print(f"  donor_windowed tail prefixes: {len(tail_idx)}/{n} ({len(tail_idx)/max(1,n):.1%})", flush=True)
         tail_res = collect_donor_multi(
             stack, [sample_prefixes[i] for i in tail_idx], layers, pad,
-            batch=prefix_batch, store_dtype=out_dtype, progress_every=progress_every * 10 if progress_every else 0,
+            batch=prefix_batch, store_dtype=out_dtype,
+            progress_every=progress_every * 10 if progress_every else 0,
+            capture_pre_moe_layers=capture_pre_moe_layers,
         )
         ti = torch.tensor(tail_idx, dtype=torch.long)
         resid_norm[ti] = tail_res["resid_norm"]
@@ -748,3 +826,78 @@ def fit_mid_ridge(
 
 def predict_mid_ridge(model: dict, h: torch.Tensor) -> torch.Tensor:
     return ((h - model["mu_h"]) / model["sd_h"]) @ model["W"] + model["mu_y"]
+
+
+def fold_mid_ridge(model: dict) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fold standardized ridge ``((h - mu_h) / sd_h) @ W + mu_y`` into a single affine map
+    ``h @ W_eff + b_eff`` in float64, returning float32 ``(W_eff [D_in, D_out], b_eff [D_out])``."""
+    mu_h = model["mu_h"].double()
+    sd_h = model["sd_h"].double()
+    W = model["W"].double()
+    mu_y = model["mu_y"].double()
+    W_eff = W / sd_h.T
+    b_eff = mu_y[0] - (mu_h[0] / sd_h[0]) @ W
+    return W_eff.float(), b_eff.float()
+
+
+@torch.no_grad()
+def fit_mid_ridge_multi(
+    h_tr: torch.Tensor,
+    y_tr_by_l: dict[int, torch.Tensor],
+    h_va: torch.Tensor,
+    y_va_by_l: dict[int, torch.Tensor],
+    *,
+    lambdas: Sequence[float] = (500.0, 2000.0, 5000.0, 10000.0, 25000.0, 50000.0),
+) -> tuple[dict[int, tuple[torch.Tensor, torch.Tensor]], dict[int, dict]]:
+    """Eigendecomposition-accelerated exact WP4 ridge regression from ONE donor matrix ``h`` onto
+    ALL target layers ``y_by_l`` simultaneously (selecting each layer's optimal ``lambda`` by
+    lowest validation MSE). Mathematically identical to calling ``fit_mid_ridge`` per layer while
+    factorizing ``A^T A`` only once.
+
+    Returns ``(affine_by_l, stats_by_l)`` where ``affine_by_l[l] = (W_eff, b_eff)``."""
+    dev = h_tr.device
+    mu_h = h_tr.mean(0, keepdim=True)
+    sd_h = h_tr.std(0, keepdim=True)
+    sd_h = torch.where(sd_h > 1e-5, sd_h, torch.ones_like(sd_h))
+    A = ((h_tr - mu_h) / sd_h).double()
+    Av = ((h_va - mu_h) / sd_h).double()
+    AtA = A.T @ A
+    evals, Q = torch.linalg.eigh(AtA)
+    evals = evals.clamp_min(0.0)
+    AvQ = (Av @ Q).float()
+    Qt = Q.T
+    mu_h_d = mu_h.double()
+    sd_h_d = sd_h.double()
+
+    affine_by_l: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    stats_by_l: dict[int, dict] = {}
+    for l, y_tr_cpu in y_tr_by_l.items():
+        y_tr = y_tr_cpu.to(device=dev, dtype=torch.float32)
+        y_va = y_va_by_l[l].to(device=dev, dtype=torch.float32)
+        mu_y = y_tr.mean(0, keepdim=True)
+        B = (y_tr - mu_y).double()
+        QtAtB = Qt @ (A.T @ B)  # [D_in, D_out] float64
+
+        best_lam, best_mse, best_pv = lambdas[0], float("inf"), None
+        for lam in lambdas:
+            inv = (1.0 / (evals + float(lam)))[:, None]
+            pv = AvQ @ (inv * QtAtB).float() + mu_y
+            mse = float((pv - y_va).pow(2).mean())
+            if mse < best_mse:
+                best_lam, best_mse, best_pv = float(lam), mse, pv
+        W_d = Q @ ((1.0 / (evals + best_lam))[:, None] * QtAtB)  # [D_in, D_out] float64
+        W_eff = (W_d / sd_h_d.T).float()
+        b_eff = (mu_y.double()[0] - (mu_h_d[0] / sd_h_d[0]) @ W_d).float()
+        denom = float((y_va - mu_y).pow(2).sum())
+        r2 = 1.0 - float((best_pv - y_va).pow(2).sum()) / max(denom, 1e-30)
+        cos = float(F.cosine_similarity(best_pv, y_va, dim=-1).mean())
+        affine_by_l[l] = (W_eff.cpu(), b_eff.cpu())
+        stats_by_l[l] = {
+            "lambda": best_lam,
+            "val_mse": best_mse,
+            "val_r2": r2,
+            "val_cos": cos,
+            "pred_norm": float(best_pv.norm(dim=-1).mean()),
+            "target_norm": float(y_va.norm(dim=-1).mean()),
+        }
+    return affine_by_l, stats_by_l

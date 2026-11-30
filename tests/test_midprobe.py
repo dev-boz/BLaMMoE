@@ -334,9 +334,12 @@ def test_collect_donor_multi_routed_only_and_cum_moe_sum():
         full_rows[1][:7] + [94, 93],              # tail > 0
     ]
     win_of = [0, 0, 0, 1, 1]
-    ref = midprobe.collect_donor_multi(qstack, sample_pre, [0, 2], pad=0, batch=2, store_dtype=torch.float64)
+    ref = midprobe.collect_donor_multi(
+        qstack, sample_pre, [0, 2], pad=0, batch=2, store_dtype=torch.float64, capture_pre_moe_layers=[2]
+    )
     got_w = midprobe.collect_donor_multi_windowed(
-        qstack, full_rows, win_of, sample_pre, [0, 2], pad=0, win_batch=2, prefix_batch=2, store_dtype=torch.float64
+        qstack, full_rows, win_of, sample_pre, [0, 2], pad=0, win_batch=2, prefix_batch=2,
+        store_dtype=torch.float64, capture_pre_moe_layers=[2],
     )
     assert got_w["n_tail"] == 2 and got_w["n_total"] == 5
     assert torch.allclose(got_w["resid_norm"], ref["resid_norm"], atol=1e-10)
@@ -344,6 +347,44 @@ def test_collect_donor_multi_routed_only_and_cum_moe_sum():
         for k in ("moe_sum", "slots_mean", "cum_moe_sum", "resid"):
             assert torch.allclose(got_w["layers"][l][k], ref["layers"][l][k], atol=1e-10)
         assert torch.equal(got_w["layers"][l]["idx"], ref["layers"][l]["idx"])
+    assert "pre_moe_in" not in got_w["layers"][0]
+    assert torch.allclose(got_w["layers"][2]["pre_moe_in"], ref["layers"][2]["pre_moe_in"], atol=1e-10)
+
+
+def test_collect_mid_states_only_and_fit_mid_ridge_multi_parity():
+    """collect_mid_states_only matches collect_mid_states_and_grads bit-for-bit on x_l and solo_nats;
+    fit_mid_ridge_multi matches fit_mid_ridge + predict_mid_ridge across multiple target layers."""
+    stack = _tiny_nemotron5(15)
+    g = torch.Generator().manual_seed(16)
+    rows = [torch.randint(1, 97, (16,), generator=g).tolist() for _ in range(6)]
+    pos = [[1, 4, 8, 12] for _ in rows]
+    tgts = [[r[t + 1] for t in ps] for r, ps in zip(rows, pos)]
+    layers = [0, 1, 2, 3, 4]
+    ref = midprobe.collect_mid_states_and_grads(stack, rows, pos, tgts, layers, pad=0, batch_windows=3)
+    got = midprobe.collect_mid_states_only(stack, rows, pos, tgts, layers, pad=0, batch_windows=3)
+    assert torch.allclose(got["solo_nats"], ref["solo_nats"], atol=1e-12)
+    for l in layers:
+        assert torch.allclose(got["layers"][l]["x"], ref["layers"][l]["x"], atol=1e-12)
+
+    # Parity between fit_mid_ridge_multi (eigendecomposition) and fit_mid_ridge (per-layer solve)
+    h = torch.randn(40, 20, generator=g)
+    y_by_l = {l: torch.randn(40, 16, generator=g) + (0.5 * (l + 1)) * h[:, :16] for l in (1, 3, 4)}
+    h_tr, h_va = h[:30], h[30:]
+    y_tr_by_l = {l: y[:30] for l, y in y_by_l.items()}
+    y_va_by_l = {l: y[30:] for l, y in y_by_l.items()}
+    lams = (0.1, 1.0, 10.0, 100.0)
+    aff_m, stats_m = midprobe.fit_mid_ridge_multi(h_tr, y_tr_by_l, h_va, y_va_by_l, lambdas=lams)
+    for l in y_by_l:
+        mod, st = midprobe.fit_mid_ridge(h_tr, y_tr_by_l[l], h_va, y_va_by_l[l], lambdas=lams)
+        assert stats_m[l]["lambda"] == st["lambda"]
+        assert abs(stats_m[l]["val_mse"] - st["val_mse"]) < 1e-5
+        assert abs(stats_m[l]["val_r2"] - st["val_r2"]) < 1e-5
+        p_ref = midprobe.predict_mid_ridge(mod, h_va)
+        W_eff, b_eff = aff_m[l]
+        W_f, b_f = midprobe.fold_mid_ridge(mod)
+        assert torch.allclose(W_eff, W_f, atol=1e-4)
+        assert torch.allclose(b_eff, b_f, atol=1e-4)
+        assert torch.allclose(h_va @ W_eff + b_eff, p_ref, atol=1e-4)
 
 
 

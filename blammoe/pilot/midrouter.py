@@ -141,6 +141,99 @@ class LayerSlotRouter(nn.Module):
         return x + delta, w
 
 
+class SlotProjector:
+    """Memory-efficient on-the-fly batched affine projector from raw donor features ``H``
+    (``[N, K, D_in]``) into per-layer reader spaces ``[M, K, D_out]`` via folded WP4 ridge maps
+    ``W_eff[l]: [K, D_in, D_out]`` and ``b_eff[l]: [K, D_out]``.
+
+    Multiple evaluation views (``ok``, constant ``mean``, index-remapped ``wrong``) can share one
+    ``(W_eff, b_eff)`` dictionary with zero extra tensor copies, avoiding ``O(L * K * N * D_out)``
+    materialization when scaling to all 23 MoE layers."""
+
+    def __init__(
+        self,
+        H: torch.Tensor,
+        W_eff: dict[int, torch.Tensor],
+        b_eff: dict[int, torch.Tensor],
+        *,
+        is_constant: bool = False,
+        index_map: torch.Tensor | None = None,
+    ):
+        self.H = H
+        self.W_eff = W_eff
+        self.b_eff = b_eff
+        self.is_constant = is_constant
+        self.index_map = index_map
+
+    def for_batch(
+        self, layers: Sequence[int], idx: torch.Tensor | slice, device: torch.device, dtype: torch.dtype
+    ) -> dict[int, torch.Tensor]:
+        if self.is_constant:
+            M = (idx.stop - idx.start) if isinstance(idx, slice) else len(idx)
+            Hb = self.H.to(device=device, dtype=dtype)  # [1, K, D_in]
+            out: dict[int, torch.Tensor] = {}
+            for l in layers:
+                if l not in self.W_eff:
+                    continue
+                Wl = self.W_eff[l].to(device=device, dtype=dtype)
+                bl = self.b_eff[l].to(device=device, dtype=dtype)
+                p1 = torch.einsum("mkd,kdo->mko", Hb, Wl) + bl[None, :, :]
+                out[l] = p1.expand(M, -1, -1)
+            return out
+        sel = self.index_map[idx] if self.index_map is not None else idx
+        Hb = self.H[sel].to(device=device, dtype=dtype)  # [M, K, D_in]
+        out = {}
+        for l in layers:
+            if l not in self.W_eff:
+                continue
+            Wl = self.W_eff[l].to(device=device, dtype=dtype)
+            bl = self.b_eff[l].to(device=device, dtype=dtype)
+            out[l] = torch.einsum("mkd,kdo->mko", Hb, Wl) + bl[None, :, :]
+        return out
+
+
+def _batch_preds(
+    src: dict[int, torch.Tensor] | SlotProjector,
+    layers: Sequence[int],
+    idx: torch.Tensor | slice,
+    device: torch.device,
+    dtype: torch.dtype,
+    cache: dict[int, dict[int, torch.Tensor]] | None = None,
+) -> dict[int, torch.Tensor]:
+    """Fetch per-layer candidate predictions ``{l: [M, K, D]}`` from either a pre-materialized dict
+    or a lazy ``SlotProjector``, optionally deduplicating repeated projector calls within a batch."""
+    if isinstance(src, SlotProjector):
+        key = id(src)
+        if cache is not None and key in cache:
+            return cache[key]
+        out = src.for_batch(layers, idx, device, dtype)
+        if cache is not None:
+            cache[key] = out
+        return out
+    return {l: src[l][idx].to(device=device, dtype=dtype) for l in layers if l in src}
+
+
+class MaskedRouterView:
+    """Zero-copy wrapper restricting a ``MultiLayerMidRouter`` to a subset of ``active_layers``
+    (for causal depth-band ablation: inactive layers pass ``h`` unchanged with null weight 1.0)."""
+
+    def __init__(self, router: MultiLayerMidRouter, active_layers: Sequence[int]):
+        self.router = router
+        self.active_set = set(active_layers) & router._layer_set
+        self.n_slots = router.n_slots
+        self.layers = sorted(self.active_set)
+
+    def eval(self):
+        self.router.eval()
+        return self
+
+    def is_layer_active(self, layer: int) -> bool:
+        return layer in self.active_set
+
+    def step_layer(self, layer: int, x: torch.Tensor, preds: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.router.step_layer(layer, x, preds)
+
+
 class MultiLayerMidRouter(nn.Module):
     """Set of ``LayerSlotRouter`` modules attached to Nemotron receiving layers ``layers``."""
 
@@ -158,6 +251,7 @@ class MultiLayerMidRouter(nn.Module):
     ):
         super().__init__()
         self.layers = sorted(set(layers))
+        self._layer_set = set(self.layers)
         self.n_slots = n_slots
         self.routers = nn.ModuleDict({
             str(l): LayerSlotRouter(
@@ -166,6 +260,12 @@ class MultiLayerMidRouter(nn.Module):
             )
             for l in self.layers
         })
+
+    def is_layer_active(self, layer: int) -> bool:
+        return layer in self._layer_set
+
+    def masked_view(self, active_layers: Sequence[int]) -> MaskedRouterView:
+        return MaskedRouterView(self, active_layers)
 
     def set_x_rms(self, x_by_layer: dict[int, torch.Tensor]) -> None:
         for l in self.layers:
@@ -178,7 +278,7 @@ class MultiLayerMidRouter(nn.Module):
 
 def _propagate_routers_batch(
     stack,
-    routers: Sequence[MultiLayerMidRouter],
+    routers: Sequence[MultiLayerMidRouter | MaskedRouterView],
     x_clean_min: torch.Tensor,
     past: dict[int, dict],
     win_idx: torch.Tensor,
@@ -187,9 +287,11 @@ def _propagate_routers_batch(
     layers: Sequence[int],
     *,
     return_weights: bool = False,
+    use_checkpoint: bool = False,
 ) -> tuple[torch.Tensor, dict[int, list[torch.Tensor]] | None]:
     """Propagate ``C = len(routers)`` routers simultaneously as ``[C, M, D]`` from ``min(layers)``
-    to ``stack.n_blocks - 1`` sharing ``past``. Supports autograd for training and ``no_grad`` for eval."""
+    to ``stack.n_blocks - 1`` sharing ``past``. Supports mixed active-layer subsets across routers,
+    autograd for training, optional block checkpointing, and ``no_grad`` for eval."""
     C = len(routers)
     min_l = layers[0]
     layer_set = set(layers)
@@ -197,17 +299,30 @@ def _propagate_routers_batch(
 
     def _apply_all(ell: int, h_cm: torch.Tensor) -> torch.Tensor:
         outs = []
+        M_cur = h_cm.shape[1]
         for ci, rtr in enumerate(routers):
-            ho, w = rtr.step_layer(ell, h_cm[ci], preds_batch[ci][ell])
-            outs.append(ho)
-            if return_weights:
-                weights_acc[ell].append(w.detach().cpu())
+            if rtr.is_layer_active(ell):
+                ho, w = rtr.step_layer(ell, h_cm[ci], preds_batch[ci][ell])
+                outs.append(ho)
+                if return_weights:
+                    weights_acc[ell].append(w.detach().cpu())
+            else:
+                outs.append(h_cm[ci])
+                if return_weights:
+                    w0 = torch.zeros(M_cur, 1 + rtr.n_slots, dtype=torch.float32)
+                    w0[:, 0] = 1.0
+                    weights_acc[ell].append(w0)
         return torch.stack(outs, dim=0)
 
     h = x_clean_min.detach().unsqueeze(0).expand(C, -1, -1)
     h = _apply_all(min_l, h)
     for li in range(min_l + 1, stack.n_blocks):
-        h = midprobe._step_block_1tok(stack, li, h, past.get(li), win_idx, pos_idx)
+        if use_checkpoint and torch.is_grad_enabled():
+            def _blk(h_in, _li=li):
+                return midprobe._step_block_1tok(stack, _li, h_in, past.get(_li), win_idx, pos_idx)
+            h = torch.utils.checkpoint.checkpoint(_blk, h, use_reentrant=False)
+        else:
+            h = midprobe._step_block_1tok(stack, li, h, past.get(li), win_idx, pos_idx)
         if li in layer_set:
             h = _apply_all(li, h)
     return h, weights_acc
@@ -216,12 +331,12 @@ def _propagate_routers_batch(
 @torch.no_grad()
 def eval_mid_routers(
     stack,
-    routers: dict[str, MultiLayerMidRouter],
+    routers: dict[str, MultiLayerMidRouter | MaskedRouterView],
     rows: Sequence[list[int]],
     pos: Sequence[Sequence[int]],
     targets: Sequence[Sequence[int]],
     layers: Sequence[int],
-    preds_by_cond: dict[str, dict[int, torch.Tensor]],
+    preds_by_cond: dict[str, dict[int, torch.Tensor] | SlotProjector],
     pad: int,
     *,
     batch_windows: int = 8,
@@ -229,7 +344,7 @@ def eval_mid_routers(
 ) -> tuple[dict[str, torch.Tensor], dict[str, dict[int, torch.Tensor]]]:
     """Evaluate named ``(router, preds)`` conditions simultaneously (plus ``"base"``).
     ``routers`` maps each condition name (other than ``"base"``) to its ``MultiLayerMidRouter``
-    (multiple conditions like ``foo``, ``foo_mean``, ``foo_wrong`` may share one router instance).
+    or ``MaskedRouterView`` (multiple conditions may share one router or ``SlotProjector``).
     Returns ``(nats_by_cond, weights_by_cond)`` where ``weights_by_cond[name][ell]`` is ``[N, 1+K]``."""
     dev = next(stack.lm.parameters()).device
     layers = sorted(set(layers))
@@ -260,11 +375,13 @@ def eval_mid_routers(
         out_nats["base"].append(F.cross_entropy(stack.head(hb[0]).double(), tgts_b, reduction="none").cpu())
         del hb
 
+        sl = slice(offset, offset + M)
         for cs in range(0, len(cond_names), cond_batch):
             c_names = cond_names[cs:cs + cond_batch]
             r_list = [routers[k] for k in c_names]
+            p_cache: dict[int, dict[int, torch.Tensor]] = {}
             p_list = [
-                {l: preds_by_cond[k][l][offset:offset + M].to(device=dev, dtype=base_h.dtype) for l in layers}
+                _batch_preds(preds_by_cond[k], layers, sl, dev, base_h.dtype, cache=p_cache)
                 for k in c_names
             ]
             h_cm, w_acc = _propagate_routers_batch(
@@ -275,7 +392,7 @@ def eval_mid_routers(
                 out_nats[k].append(F.cross_entropy(logits, tgts_b, reduction="none").cpu())
                 for l in layers:
                     out_w[k][l].append(w_acc[l][ci])
-            del h_cm, p_list, w_acc
+            del h_cm, p_list, p_cache, w_acc
         del past, x_clean, base_h
         offset += M
 
@@ -290,11 +407,11 @@ def train_mid_routers(
     tr_rows: Sequence[list[int]],
     tr_pos: Sequence[Sequence[int]],
     tr_tgts: Sequence[Sequence[int]],
-    tr_preds: dict[str, dict[int, torch.Tensor]],
+    tr_preds: dict[str, dict[int, torch.Tensor] | SlotProjector],
     va_rows: Sequence[list[int]],
     va_pos: Sequence[Sequence[int]],
     va_tgts: Sequence[Sequence[int]],
-    va_preds: dict[str, dict[int, torch.Tensor]],
+    va_preds: dict[str, dict[int, torch.Tensor] | SlotProjector],
     layers: Sequence[int],
     pad: int,
     *,
@@ -309,6 +426,7 @@ def train_mid_routers(
     seed: int = 0,
     grad_clip: float = 1.0,
     p_wrong: dict[str, float] | None = None,
+    use_checkpoint: bool = False,
 ) -> dict:
     """Train multiple independent ``MultiLayerMidRouter`` variants simultaneously on ``tr_*``
     through frozen ``stack``, validating every ``val_every`` steps on ``va_*`` and independently
@@ -396,9 +514,10 @@ def train_mid_routers(
             M = len(samp_idx)
             # Roll by half-batch so wrong tokens always come from a different window (when batch_windows >= 2)
             roll_shift = max(1, M // 2)
+            p_cache: dict[int, dict[int, torch.Tensor]] = {}
             p_list = []
             for k in names:
-                pk = {l: tr_preds[k][l][samp_idx].to(device=dev, dtype=base_h.dtype) for l in layers}
+                pk = _batch_preds(tr_preds[k], layers, samp_idx, dev, base_h.dtype, cache=p_cache)
                 pw = float(p_wrong.get(k, 0.0))
                 if pw > 0.0 and M >= 2:
                     mask_w = (torch.rand(M, generator=gen) < pw).to(dev)
@@ -419,7 +538,7 @@ def train_mid_routers(
 
             h_cm, _ = _propagate_routers_batch(
                 stack, [routers[k] for k in names], base_h, past, win_idx, pos_idx, p_list, layers,
-                return_weights=False,
+                return_weights=False, use_checkpoint=use_checkpoint,
             )
             total_loss = 0.0
             for ci in range(len(names)):
@@ -433,7 +552,7 @@ def train_mid_routers(
                 if grad_clip > 0:
                     torch.nn.utils.clip_grad_norm_(routers[k].parameters(), grad_clip)
                 opts[k].step()
-            del h_cm, p_list, past, x_clean, base_h, total_loss
+            del h_cm, p_list, p_cache, past, x_clean, base_h, total_loss
             step += 1
 
             if step % val_every == 0 or step == steps:
@@ -450,8 +569,12 @@ def train_mid_routers(
                         hist["best_val_nats"][k] = m
                         hist["best_step"][k] = step
                         best_states[k] = {pn: pv.detach().cpu().clone() for pn, pv in routers[k].state_dict().items()}
-                    # Mean total partner weight (1 - w_null) across layers
-                    open_str = "/".join(f"{1.0 - float(vw[k][l][:, 0].mean()):.2f}" for l in layers)
+                    # Mean total partner weight (1 - w_null) across active layers
+                    opens = [1.0 - float(vw[k][l][:, 0].mean()) for l in layers if routers[k].is_layer_active(l)]
+                    if len(opens) <= 6:
+                        open_str = "/".join(f"{o:.2f}" for o in opens)
+                    else:
+                        open_str = f"sum={sum(opens):.2f},max={max(opens):.2f}"
                     parts.append(f"{k}={(m - val_base) / math.log(2):+.4f}({open_str})")
                 print(f"  step {step:3d} | " + " | ".join(parts), flush=True)
 

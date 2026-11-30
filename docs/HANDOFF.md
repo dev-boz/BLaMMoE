@@ -744,6 +744,42 @@ results in `results/toy_ab_gate/<unit>/fresh_{stale,fresh}_*.{json,log,pt}`.
   - Same diagonal depth routing (`L24 -> Q35`, `L38 -> Q47`), difficulty gating (`corr = +0.17..+0.27`), and wrong-donor
     self-protection (`moe_cum_safe` cuts wrong-donor harm 13.5x from `+0.0543 -> +0.0040`) emerged spontaneously on `maths`.
 
+**2026-11-30, All-23-MoE-Layer Sharing (`L1 .. L51` — EVERY MoE block of Nemotron-30B; `scripts/pilot_all_layers.py`, `all_layers.json`, `all_layers_ablate.json`, `all_layers_shift.json`):**
+- Built scalable all-layer infrastructure (`midprobe.collect_mid_states_only`, eigendecomposition-accelerated
+  `midprobe.fit_mid_ridge_multi` fitting all 621 WP4 ridge maps in ~2 min, on-the-fly `midrouter.SlotProjector`,
+  zero-copy `midrouter.MaskedRouterView` for causal depth-band ablation; full CPU suite `257 passed, 3 skipped`).
+- Attached learned per-token `LayerSlotRouter` modules to **ALL 23 MoE layers of frozen 30B Nemotron**
+  (`[1, 3, 6, 8, 10, 13, 15, 17, 20, 22, 24, 27, 29, 31, 34, 36, 38, 40, 43, 45, 47, 49, 51]`, spanning 2%–100% depth),
+  reading 9 evenly spaced Qwen3-30B MoE depths (`Q_L1, 7, 11, 17, 23, 29, 35, 41, 47`) with **symmetric initialization**
+  (`null_bias_init=4.0`, `g_0 ≈ 1.8%` at every layer) so the full depth sharing profile is 100% learned by gradient descent.
+- **CE & Definitive Partner-Shift results on `probe_nq_zh2` (`virgin_test` = 360 untouched sources / `std_eval` = 64 sources):**
+
+  | Variant | `virgin_test` `-base` | `-mean` | `wr-base` | `std_eval` `-base` | `DEF_SHIFT` (`vir`/`ev`) | `top1_flip` (`vir`/`ev`) | `adopt_disagree` vs `mean` (`vir`/`ev`) |
+  |---|---|---|---|---|---|---|---|
+  | **`moe_cum_all23_safe`** (100% MoE, 23L) | **`-0.0523 [-0.0667,-0.0384]`** | `-0.0621` | **`+0.0127`** | **`-0.0552 [-0.0712,-0.0391]`** | **True / True** | **`7.92% / 8.01%`** | **`7.72%` vs `3.62%`** / **`9.07%` vs `3.08%`** |
+  | **`moe_cum_all23_content`** (100% MoE, 23L) | **`-0.0595 [-0.0761,-0.0430]`** | `-0.1469` | `+0.2261` | **`-0.0634 [-0.0821,-0.0444]`** | **True / True** | **`9.28% / 8.95%`** | **`9.54%` vs `6.23%`** / **`10.06%` vs `6.98%`** |
+  | **`moe_cum_all22_nofinal_safe`** (100% MoE, L1..49) | **`-0.0546 [-0.0685,-0.0403]`** | `-0.0927` | `+0.0254` | **`-0.0536 [-0.0690,-0.0377]`** | **True / True** | **`7.75% / 7.36%`** | **`7.72%` vs `4.26%`** / **`8.16%` vs `4.44%`** |
+  | **`moe_single_all23_safe`** (single-layer MoE only) | **`-0.0176 [-0.0254,-0.0099]`** | `-0.0151` | **`+0.0042`** | **`-0.0111 [-0.0177,-0.0051]`** | False / False* | `3.97% / 3.81%` | `3.94%` vs `2.99%` / `2.90%` vs `1.99%` |
+  | **`resid_all23_safe`** (full resid, 23L) | **`-0.0724 [-0.0884,-0.0552]`** | `-0.1139` | `+0.0307` | **`-0.0705 [-0.0899,-0.0511]`** | **True / True** | **`9.28% / 9.44%`** | **`9.93%` vs `4.10%`** / **`11.79%` vs `4.26%`** |
+
+  (*`moe_single_all23_safe` uses ZERO cumulative sum across Qwen layers — Nemotron's own residual stream accumulates
+  single-layer Qwen MoE outputs across 23 layers to reach 1.76x single-layer `-0.0100`, with strictly positive
+  `byte_attr` `+0.0025/+0.0019` and `net_vs_mean` `+0.0016/+0.0016` on both splits.)
+- **Emergent 23-layer sharing depth curve (`moe_cum_all23_safe`, starting symmetrically at `1.8%` everywhere):**
+  - Slams **Layer 1 (`L01`, 2% depth) down 120x to `0.015%`** (`L03=0.056%`, `L06=0.031%`, `L08=0.121%`), rises smoothly
+    through early-mid (`L10=1.28%`, `L13=1.97%`, `L15=3.76%`, `L17=2.35%`, `L20=4.67%`, **`L22=8.85%`**), peaks around
+    Nemotron's full-attention layer #5 `L33` (**`L34=12.05%`**, **`L36=13.16%`**; `resid`: `L31=19.74%`, `L36=22.36%`),
+    adds a clean late band (`L38=3.38%`, **`L47=4.50%`** switching from `Q41 -> Q47`), and **completely shuts off the final
+    layer `L51` (`0.002%`)** — the exact opposite of toy last-layer handover!
+  - Strong wrong-donor self-protection across depth (`open sum = 0.66 -> 0.24`, e.g., `L36: 13.2% -> 2.8%`, 4.7x slam).
+- **Causal depth-band ablation on `moe_cum_all23_safe` (`virgin_test` / `std_eval`, `full = -0.0538 / -0.0545`):**
+  - **`only_early` (`L1..L17`, 8L):** **`-0.0057 [-0.0091,-0.0022]`** / **`-0.0058 [-0.0093,-0.0024]`** (statistically significant causal contribution even from the first third of the network alone!).
+  - **`only_mid` (`L20..L36`, 8L):** **`-0.0469 [-0.0587,-0.0345]`** / **`-0.0487 [-0.0623,-0.0361]`** (core hub, ~87% of gain; `vs_full = +0.0068 [+0.0027,+0.0112]` proves early+late add statistically significant extra gain).
+  - **`only_late` (`L38..L49`, 6L):** **`-0.0188 [-0.0232,-0.0145]`** / **`-0.0173 [-0.0222,-0.0124]`** (`drop_late vs_full = +0.0072 [+0.0034,+0.0108]` / `+0.0043 [+0.0004,+0.0080]` — strictly necessary).
+  - **`only_final` (`L51`, 1L):** `-0.0004` / `+0.0015` (`drop_final vs_full = 0.0000` on BOTH splits — zero last-layer handover!).
+- Note: Pure routed MoE across all 23 layers (`-0.0595 / -0.0634`) beats our earlier 3-layer full-residual router (`-0.0502 / -0.0535`),
+  and `resid_all23_safe` reaches **`-0.0724`** (**60%** of the `-0.1205` spelling-dictionary logit bridge with zero dictionary and zero donor head).
+
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
   it). Pick an off-the-shelf small MoE pair that fits the CMPs, verify the registry against the real
