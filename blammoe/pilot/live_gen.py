@@ -71,9 +71,12 @@ def donor_live_features(
     q_ids: list[int],
     donor_layers: Sequence[int],
     family: str = "moe_cum",
-) -> torch.Tensor:
+    return_conf: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Run ``donor_stack`` causally on ``q_ids`` (``batch=1``) and return the last-token donor
-    feature stack ``[1, K, d_donor]`` for ``family`` (``moe_cum``, ``moe_single``, or ``resid``)."""
+    feature stack ``[1, K, d_donor]`` for ``family`` (``moe_cum``, ``moe_single``, or ``resid``).
+    When ``return_conf=True``, also returns causal 3-dim partner confidence
+    ``[1, 3]`` = ``[entropy_bits, max_prob, top1_minus_top2_prob]``."""
     dev = next(donor_stack.lm.parameters()).device
     d_layers = list(donor_layers)
     layer_set = set(d_layers)
@@ -113,11 +116,24 @@ def donor_live_features(
                     raise ValueError(f"unknown family {family!r}")
         if family == "resid":
             captured[d_layers[-1]] = donor_stack.final_norm(h[0, -1]).float()
+        conf = None
+        if return_conf:
+            logits = donor_stack.head(h[0, -1]).float()
+            log_p = F.log_softmax(logits, dim=-1)
+            p = log_p.exp()
+            ent_bits = -(p * log_p).sum() / LN2
+            top2 = torch.topk(p, k=min(2, p.shape[-1])).values
+            max_p = top2[0]
+            margin = (top2[0] - top2[1]) if top2.shape[0] >= 2 else top2[0]
+            conf = torch.stack([ent_bits, max_p, margin]).unsqueeze(0)  # [1, 3]
     finally:
         for hk in hooks:
             hk.remove()
     cols = [captured[l] for l in d_layers]
-    return torch.stack(cols, dim=0).unsqueeze(0)  # [1, K, d_donor]
+    H_out = torch.stack(cols, dim=0).unsqueeze(0)  # [1, K, d_donor]
+    if return_conf:
+        return H_out, conf
+    return H_out
 
 
 @torch.no_grad()
@@ -129,6 +145,7 @@ def receiver_step_logits(
     donor_H: torch.Tensor | None = None,
     W_eff: dict[int, torch.Tensor] | None = None,
     b_eff: dict[int, torch.Tensor] | None = None,
+    extra_gate: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[int, float]]:
     """Run ``reader_stack`` on ``r_ids`` (``batch=1``), injecting ``router`` at every active layer
     on the final position ``-1`` (strictly causal: earlier positions are untouched).
@@ -139,6 +156,7 @@ def receiver_step_logits(
     h, ctx = reader_stack.start(x, valid)
     gates_open: dict[int, float] = {}
     H_d = None if donor_H is None else donor_H.to(device=dev, dtype=h.dtype)
+    eg_d = None if extra_gate is None else extra_gate.to(device=dev, dtype=torch.float32)
 
     for li in range(reader_stack.n_blocks):
         h = reader_stack.block(li, h, ctx)
@@ -148,7 +166,7 @@ def receiver_step_logits(
             bl = b_eff[li].to(device=dev, dtype=h.dtype)
             preds_l = torch.einsum("mkd,kdo->mko", H_d, Wl) + bl[None, :, :]  # [1, K, D]
             h_last = h[:, -1, :]  # [1, D]
-            h_new, w = router.step_layer(li, h_last, preds_l)
+            h_new, w = router.step_layer(li, h_last, preds_l, extra_gate=eg_d)
             h = h.clone()
             h[:, -1, :] = h_new
             gates_open[li] = round(1.0 - float(w[0, 0]), 4)
@@ -173,6 +191,9 @@ def generate_fused_greedy(
     W_eff: dict[int, torch.Tensor] | None = None,
     b_eff: dict[int, torch.Tensor] | None = None,
     H_mean: torch.Tensor | None = None,
+    conf_mu: torch.Tensor | None = None,
+    conf_sd: torch.Tensor | None = None,
+    conf_mean: torch.Tensor | None = None,
     eos_ids: set[int] | None = None,
 ) -> dict:
     """Greedy autoregressive rollout for ``mode in ('solo', 'merged', 'mean')``.
@@ -187,10 +208,12 @@ def generate_fused_greedy(
     buf_bytes = b"".join(spell_r[tid] for tid in r_ids)
     prompt_len_bytes = len(buf_bytes)
 
+    use_conf = router is not None and getattr(router, "extra_gate_dim", 0) > 0
     gen_ids: list[int] = []
     step_gates: list[dict[int, float]] = []
     last_q_ids: list[int] | None = None
     last_H: torch.Tensor | None = None
+    last_eg: torch.Tensor | None = None
     q_calls = 0
 
     for _ in range(max_new_tokens):
@@ -198,24 +221,37 @@ def generate_fused_greedy(
             logits, g_step = receiver_step_logits(reader_stack, r_ids)
         elif mode == "mean":
             logits, g_step = receiver_step_logits(
-                reader_stack, r_ids, router=router, donor_H=H_mean, W_eff=W_eff, b_eff=b_eff
+                reader_stack, r_ids, router=router, donor_H=H_mean, W_eff=W_eff, b_eff=b_eff,
+                extra_gate=conf_mean if use_conf else None,
             )
         else:
             assert donor_stack is not None
             prefix_str = strict_utf8_prefix(buf_bytes)
             q_ids = tok_d.encode(prefix_str, add_special_tokens=False)
             if not q_ids:
-                # Fallback if prefix had no donor tokens yet
                 H_cur = H_mean
+                eg_cur = conf_mean if use_conf else None
             elif q_ids == last_q_ids and last_H is not None:
                 H_cur = last_H
+                eg_cur = last_eg
             else:
-                H_cur = donor_live_features(donor_stack, q_ids, donor_layers, family=family)
+                if use_conf:
+                    H_cur, conf_raw = donor_live_features(
+                        donor_stack, q_ids, donor_layers, family=family, return_conf=True
+                    )
+                    mu = conf_mu.to(conf_raw.device) if conf_mu is not None else torch.zeros_like(conf_raw)
+                    sd = conf_sd.to(conf_raw.device) if conf_sd is not None else torch.ones_like(conf_raw)
+                    eg_cur = (conf_raw - mu) / sd
+                else:
+                    H_cur = donor_live_features(donor_stack, q_ids, donor_layers, family=family)
+                    eg_cur = None
                 last_q_ids = q_ids
                 last_H = H_cur
+                last_eg = eg_cur
                 q_calls += 1
             logits, g_step = receiver_step_logits(
-                reader_stack, r_ids, router=router, donor_H=H_cur, W_eff=W_eff, b_eff=b_eff
+                reader_stack, r_ids, router=router, donor_H=H_cur, W_eff=W_eff, b_eff=b_eff,
+                extra_gate=eg_cur,
             )
         nxt = int(logits.argmax())
         if eos_ids and nxt in eos_ids:
