@@ -936,9 +936,29 @@ results in `results/toy_ab_gate/<unit>/fresh_{stale,fresh}_*.{json,log,pt}`.
     - **`de`** (base `2.5758`, **ZERO-SHOT!**): `moe_cum_all23_safe = -0.0099 [-0.0232,+0.0029]` (`-dommean = -0.0146`), **`resid = -0.0175 [-0.0332,-0.0019]`** (`-dommean = -0.0268`).
     - **`code_repo`** (base `2.3592`, **ZERO-SHOT!**): `moe_cum_all23_safe = -0.0052 [-0.0135,+0.0031]` (`wr-base = -0.0002`!), **`resid = -0.0155 [-0.0281,-0.0030]`** (`-dommean = -0.0211`).
     - **`prose_2026`** (base `2.9796`, 8 English sources where Nemotron beats Qwen, **ZERO-SHOT!**): `moe_cum_all23_safe = +0.0069 [-0.0023,+0.0158]` (tiny +0.23% cost, CI crosses 0, `-dommean = -0.0022`), `resid = +0.0132 [-0.0004,+0.0243]`.
-- **New Engines Built & Tested (CPU `21 passed` across all pilot tests; running on both CMP 170HX cards now):**
-  - `blammoe/pilot/expert_router.py`, `scripts/pilot_expert_select.py`, `tests/test_expert_router.py` (2 passed, `<1e-10` identity for `sum_k w_k s_k == moe_sum` AND `embed + cum_attn + cum_moe == resid`): runs `cum_moe` vs `cum_attn` vs `embed` vs `resid` control AND 3-seed write-to-write additive per-expert selection (`m_l' = m_l + g * sum a_c T(s_c)`) over 24 active Qwen experts (`Q35/Q41/Q47`) + `C0..C5` causal controls + 128-expert enrichment + LOO Spearman.
-  - `scripts/pilot_self_donor.py`: Claude's #1 self-donor control (`self_all9_safe/content` reading reader's own 9 layers including final layer) + C7 capacity-matched constant-adapter control (`const_trained_all23`), with exact paired real-minus-control CIs.
+- **New Engines Built & Completed (2026-12-01, CPU `24 passed` across all pilot tests):**
+  - **Bidirectional `adopt_on_partner_wrong` across all 3 domains:** passes with strictly positive 95% CIs on `virgin_test`
+    in ALL THREE domains and BOTH directions (`zh`: `7.27%/7.55%` vs `3.43%/2.76%` mean; `maths`: `9.86%` vs `6.10%` mean
+    `[+0.94,+6.91]`; reverse `de` `N→Q`: `5.04%` vs `3.02%` mean `[+0.62,+3.49]` and `3.02%` wrong `[+0.40,+3.73]`;
+    `de` resid `6.65%/5.60%` vs `2.62%/3.39%` on BOTH splits).
+  - **Complete 3×5 Bidirectional Zero-Shot Cross-Domain Matrix (`pilot_cross_domain.py`, `cross_domain_safety.json`):**
+    - `zh`-only (`Q→N`) transfers zero-shot to `maths` (`-0.0189` MoE / `-0.0304` resid), `de` (`-0.0175` resid), `code_repo` (`-0.0155` resid); `prose_2026` `+0.0069` (ns).
+    - `maths`-only (`Q→N`) transfers zero-shot to `zh` (`-0.0121` MoE / `-0.0195` resid), `code_repo` (`-0.0111` MoE / `-0.0148` resid); `de` `-0.0005` (ns), `prose_2026` `+0.0112` (ns).
+    - `de`-only (`N→Q`, reverse!) transfers zero-shot to `code_repo` (`-0.0099 [-0.0169,-0.0026]` MoE), improves `prose_2026` (`-0.0045` MoE / `-0.0080` resid, `-dommean -0.0114/-0.0126`), with ZERO significant harm on `zh` (`+0.0078/+0.0030`) or `maths` (`+0.0116/-0.0002`).
+  - **Exact Residual Decomposition Control (`probe_nq_zh2/expert_select/decomp_control.json`, 5 hub layers `L22,29,34,36,38`):**
+    - `embed + cum_attn + cum_moe == resid` (`<1e-10` identity verified in `test_expert_router.py`).
+    - `virgin_test` / `std_eval`: **`cum_moe = -0.0513 / -0.0596`** (**70–77%** of `resid`'s `-0.0731 / -0.0777`),
+      `cum_attn = -0.0179 / -0.0184` (24%), `embed = -0.0036 / -0.0019` (null, crosses 0).
+    - **Paired `cum_moe − cum_attn`:** **`-0.0334 [-0.0451,-0.0217]`** virgin / **`-0.0412 [-0.0547,-0.0281]`** eval (**2.9–3.2× stronger, >6σ!**).
+  - **Bidirectional Self-Donor & Capacity-Matched Constant-Adapter Controls (`pilot_self_donor.py`, all 3 probes):**
+    - Self-donor (reader reading its own 9 layers including final layer = free recurrent extra compute) is statistically null on all 3 probes (`-0.0004` to `-0.0052` on virgin), and capacity-matched `const_trained_all23` is near zero (`-0.0035` to `+0.0007` virgin).
+    - Paired `real_moe_cum − self_all9_safe` (virgin / eval): `zh` **`-0.0488 / -0.0532`** (>7σ), `maths` **`-0.0652 / -0.0349`** (>6σ), reverse `de` **`-0.0131 [-0.0224,-0.0046]`** / **`-0.0044 [-0.0087,-0.0000]`** (`all22_nofinal`; `resid` beats all 3 controls strictly on BOTH splits across all 3 domains).
+  - **3-Seed Write-to-Write Additive Per-Expert Selection (`probe_nq_zh2/expert_select/expert_select.json`, 24 active Qwen experts `Q35/Q41/Q47`):**
+    - Additive write-to-write single-layer experts transfer cleanly across 3 seeds (`C0_native = -0.0129 [-0.0204,-0.0053]` virgin / `-0.0099` eval; discrete hard top-6 `C2_sparse6 = -0.0102 / -0.0109`, `-mean = -0.0125 / -0.0118`, keeping ~100% of 3-layer gain using only 25% of experts).
+    - Causal hiding passes strictly on BOTH splits: `C5_hide_top4 − C5_hide_bot4 = +0.0052 [+0.0004,+0.0097]` virgin / `+0.0055 [+0.0010,+0.0101]` eval (`C5_sp_hide_top2 − bot2 = +0.0049 / +0.0050`).
+    - **Honest attribution finding (mirrors toy `toy-char-gate2`):** `C2_learned` does NOT beat `C0_native` (`+0.0026 / +0.0009`), shuffling expert IDs costs `0.0000` (`C3_shuf_id`), and 3-seed expert-ID Jaccard is low (`0.05–0.25`, `Q41` LOO Spearman `+0.14`), whereas shuffling Qwen's native weights (`C4_shuf_w`) cuts eval gain in half (`-0.0045 [-0.0092,-0.0004]`). Thus within a token's already-routed 8 experts, **Qwen's native context-sensitive routing weights already pick the right experts**, and cumulative depth aggregation (`cum_moe = -0.0513 / -0.0596`) carries ~4× more signal than 3 isolated single layers (`-0.0129 / -0.0099`).
+  - **Unified 5-Domain Bidirectional MoE Sharing (`blammoe/pilot/multidomain.py`, `scripts/pilot_multidomain.py`, `tests/test_multidomain.py`):**
+    - Balanced 5-domain source-disjoint sealed plans (`en, code, maths, de, zh`; `4,200 fit / 900 val / 900 sealed` per domain, `150/150` untouched sealed sources on `en/code/maths/de`), domain-balanced WP4 ridge + pooled-vs-single R² diagnostic, causal partner-confidence gating (`extra_gate_dim=3`), and 3-seed parallel training running now for BOTH `nq` (GPU 1) and `qn` (GPU 0).
 
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
