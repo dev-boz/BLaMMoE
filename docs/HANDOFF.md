@@ -689,6 +689,31 @@ results in `results/toy_ab_gate/<unit>/fresh_{stale,fresh}_*.{json,log,pt}`.
      `-0.0535` (eval) on full residuals (**2.35x** final-layer transfer, **44%** of the `-0.1205` logit bridge with zero
      vocab dictionary and zero donor head).
 
+**2026-11-30, definitive cross-tokenizer partner-shift evaluation (`blammoe/pilot/shift.py`, `scripts/pilot_midrouter_shift.py`, `midrouter_shift.json`):**
+- Built a reusable streaming evaluation proving whether expert merging genuinely changes the reader's output
+  specifically *toward the partner* (independently of whether CE improves), across 3 complementary spaces:
+  (1) native 131k token-space JS/TV/top-1 flip + specificity vs `mean_donor` + dependence vs `wrong_donor`,
+  (2) exact 256-way common next-byte space (`byte_attraction`, `net_attraction_vs_mean`, `toward_vs_wrong` on exact
+  byte-aligned boundaries — 30B analogue of `toy_partner_shift.py`), and (3) multi-byte continuation compatibility
+  (`top1_compat_gain_vs_solo`, `top1_adopt_on_disagree` vs `mean`/`wrong`, plus concrete flip examples).
+  Unit-tested (`tests/test_shift.py`, 2 passed) to reject identity, random noise, and constant domain bias.
+- **Results on `probe_nq_zh2` (`virgin_test` = 360 untouched sources / `std_eval` = 64 sources):**
+  ALL 4 content/safe routers — including **100% pure routed-only MoE (`moe_cum_content`, `moe_cum_safe`)** — pass
+  `DEFINITIVE_PARTNER_SHIFT = True` on BOTH splits (all 95% CIs strictly > 0):
+
+  | Variant | Split | `DEFINITIVE` | `JS(m,solo)` | `top1_flip` | `byte_attr` (`net vs mean`) | `top1_compat` gain vs solo | `adopt_disagree` (merged vs `mean` / `wrong`) |
+  |---|---|---|---|---|---|---|---|
+  | **`moe_cum_safe`** (100% MoE) | `virgin` | **True** | `0.0081` | **`6.5%`** | **`+0.0060` (`+0.0054 [+0.0046,+0.0063]`)** | **`+0.90%`** | **`5.8%`** vs `3.5%` / `3.6%` (`+2.29%` vs mean) |
+  | **`moe_cum_safe`** (100% MoE) | `eval` | **True** | `0.0080` | **`6.8%`** | **`+0.0061` (`+0.0061 [+0.0052,+0.0070]`)** | **`+1.06%`** | **`7.1%`** vs `3.6%` / `3.7%` (`+3.52%` vs mean) |
+  | **`moe_cum_content`** (100% MoE) | `virgin` | **True** | `0.0080` | **`7.1%`** | **`+0.0059` (`+0.0062 [+0.0052,+0.0071]`)** | **`+0.93%`** | **`6.3%`** vs `4.8%` / `5.8%` |
+  | **`resid_safe`** | `virgin` | **True** | `0.0078` | **`6.6%`** | **`+0.0068` (`+0.0064 [+0.0056,+0.0073]`)** | **`+1.11%`** | **`6.4%`** vs `3.2%` / `3.2%` (`+3.15%` vs mean) |
+  | **`resid_safe`** | `eval` | **True** | `0.0075` | **`6.4%`** | **`+0.0069` (`+0.0066 [+0.0056,+0.0078]`)** | **`+1.43%`** | **`7.3%`** vs `3.3%` / `3.2%` (`+3.97%` vs mean) |
+
+- Concrete `virgin_test` flips under `moe_cum_safe` (100% routed MoE) include Nemotron flipping greedy top-1 directly
+  to Qwen's lexical choice even when differing from ground truth (e.g., `阿帕拉契`: solo `'造'` → merged `'亚'` = Qwen `'亚'`;
+  `經過 \n順`: solo `'利'` → merged `'治'` = Qwen `'治'`; `軟式`: solo broken byte → merged `'網'` = Qwen `'網'`;
+  `|bgcolor=...||`: solo `'比'` → merged `'bg'` = prefix of Qwen `'bgcolor'`).
+
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
   it). Pick an off-the-shelf small MoE pair that fits the CMPs, verify the registry against the real

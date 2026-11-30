@@ -57,6 +57,9 @@ probes:
   # domain and in the other direction?
   - {name: probe_nq_maths, reader: n, donor: q, domain: maths, depth: 0.5, train_windows: 400, train_per_window: 8,
      eval_per_window: 48}
+  # Full-scale maths probe for multi-layer routed-MoE generality + definitive partner-shift check:
+  - {name: probe_nq_maths2, reader: n, donor: q, domain: maths, depth: 0.5, train_windows: 2000, train_per_window: 10,
+     eval_per_window: 48, val_every: 50, fit_seeds: [0, 1, 2]}
   - {name: probe_qn_de, reader: q, donor: n, domain: de, depth: 0.5, train_windows: 400, train_per_window: 8,
      eval_per_window: 48}
   - {name: probe_qn_zh, reader: q, donor: n, domain: zh, depth: 0.5, train_windows: 400, train_per_window: 8,
