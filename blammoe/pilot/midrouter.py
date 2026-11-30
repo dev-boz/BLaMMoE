@@ -47,11 +47,13 @@ class LayerSlotRouter(nn.Module):
         d_hidden: int = 24,
         dropout: float = 0.1,
         null_bias_init: float = 2.2,
+        extra_gate_dim: int = 0,
     ):
         super().__init__()
         self.d_model = d_model
         self.n_slots = n_slots
         self.geom_only = geom_only
+        self.extra_gate_dim = int(extra_gate_dim)
         self.register_buffer("x_rms", torch.tensor(1.0))
         self.slot_bias = nn.Parameter(torch.zeros(n_slots))
         # Gate bias starts negative (-null_bias_init -> g ~= sigmoid(-2.2) ~= 0.10)
@@ -77,6 +79,18 @@ class LayerSlotRouter(nn.Module):
         nn.init.zeros_(self.slot_geom[-1].bias)
         nn.init.normal_(self.gate_geom[-1].weight, std=0.01)
         nn.init.zeros_(self.gate_geom[-1].bias)
+
+        if self.extra_gate_dim > 0:
+            self.gate_extra_lin = nn.Linear(self.extra_gate_dim, 1, bias=False)
+            nn.init.zeros_(self.gate_extra_lin.weight)
+            self.gate_extra_mlp = nn.Sequential(
+                nn.Linear(self.extra_gate_dim, d_hidden),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(d_hidden, 1),
+            )
+            nn.init.zeros_(self.gate_extra_mlp[-1].weight)
+            nn.init.zeros_(self.gate_extra_mlp[-1].bias)
 
         if not geom_only:
             self.ln_x = nn.LayerNorm(d_model)
@@ -107,7 +121,9 @@ class LayerSlotRouter(nn.Module):
         log_xn = torch.log(x_norm / self.x_rms.clamp_min(1e-6)).expand_as(cos)  # [M, K]
         return torch.stack([cos, log_nr, rel_dist, log_xn], dim=-1)         # [M, K, 4]
 
-    def route_weights(self, x: torch.Tensor, preds: torch.Tensor) -> torch.Tensor:
+    def route_weights(
+        self, x: torch.Tensor, preds: torch.Tensor, extra_gate: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """Return effective convex weights ``[M, 1 + K]`` (``[1 - g, g * slot_probs]``)."""
         geom = self._geom_feats(x, preds)                                   # [M, K, 4]
         s_slots = (self.slot_lin(geom) + self.slot_geom(geom)).squeeze(-1) + self.slot_bias[None, :]  # [M, K]
@@ -121,10 +137,13 @@ class LayerSlotRouter(nn.Module):
             s_slots = s_slots + self.content_scale * bilin
         slot_probs = F.softmax(s_slots, dim=-1)                             # [M, K]
 
-        # Gate inspects geometric & bilinear agreement of the SELECTED routed vector p_routed
+        # Gate inspects geometric, bilinear, and optional partner-confidence cues
         p_routed = (slot_probs.unsqueeze(-1) * preds.float()).sum(dim=1, keepdim=True)  # [M, 1, D]
         g_geom = self._geom_feats(x, p_routed)[:, 0, :]                     # [M, 4]
         s_gate = self.gate_lin(g_geom) + self.gate_geom(g_geom) + self.gate_bias  # [M, 1]
+        if self.extra_gate_dim > 0 and extra_gate is not None:
+            eg = extra_gate.float()
+            s_gate = s_gate + self.gate_extra_lin(eg) + self.gate_extra_mlp(eg)
         if not self.geom_only:
             k_routed = self.k_proj(self.ln_p(p_routed[:, 0]))               # [M, d_proj]
             gb = (q * k_routed).sum(dim=-1, keepdim=True) / math.sqrt(q.shape[-1])
@@ -132,9 +151,11 @@ class LayerSlotRouter(nn.Module):
         g = torch.sigmoid(s_gate)                                           # [M, 1]
         return torch.cat([1.0 - g, g * slot_probs], dim=-1)                 # [M, 1 + K]
 
-    def forward(self, x: torch.Tensor, preds: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self, x: torch.Tensor, preds: torch.Tensor, extra_gate: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Apply routed blend ``x + sum_k w_k * (preds_k - x)``; returns ``(x_out, weights)``."""
-        w = self.route_weights(x, preds)                                    # [M, 1 + K]
+        w = self.route_weights(x, preds, extra_gate=extra_gate)             # [M, 1 + K]
         w_slots = w[:, 1:].to(x.dtype)                                      # [M, K]
         diff = preds.to(x.dtype) - x.unsqueeze(1)                           # [M, K, D]
         delta = (w_slots.unsqueeze(-1) * diff).sum(dim=1)                   # [M, D]
@@ -158,12 +179,26 @@ class SlotProjector:
         *,
         is_constant: bool = False,
         index_map: torch.Tensor | None = None,
+        extra_gate: torch.Tensor | None = None,
     ):
         self.H = H
         self.W_eff = W_eff
         self.b_eff = b_eff
         self.is_constant = is_constant
         self.index_map = index_map
+        self.extra_gate = extra_gate
+
+    def for_batch_extra(self, idx: torch.Tensor | slice, device: torch.device) -> torch.Tensor | None:
+        if self.extra_gate is None:
+            return None
+        if self.is_constant:
+            M = (idx.stop - idx.start) if isinstance(idx, slice) else len(idx)
+            eg = self.extra_gate.to(device=device, dtype=torch.float32)
+            if eg.ndim == 1:
+                eg = eg.unsqueeze(0)
+            return eg.expand(M, -1)
+        sel = self.index_map[idx] if self.index_map is not None else idx
+        return self.extra_gate[sel].to(device=device, dtype=torch.float32)
 
     def for_batch(
         self, layers: Sequence[int], idx: torch.Tensor | slice, device: torch.device, dtype: torch.dtype
@@ -230,8 +265,10 @@ class MaskedRouterView:
     def is_layer_active(self, layer: int) -> bool:
         return layer in self.active_set
 
-    def step_layer(self, layer: int, x: torch.Tensor, preds: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.router.step_layer(layer, x, preds)
+    def step_layer(
+        self, layer: int, x: torch.Tensor, preds: torch.Tensor, extra_gate: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.router.step_layer(layer, x, preds, extra_gate=extra_gate)
 
 
 class MultiLayerMidRouter(nn.Module):
@@ -248,15 +285,18 @@ class MultiLayerMidRouter(nn.Module):
         d_hidden: int = 24,
         dropout: float = 0.1,
         null_bias_init: float = 2.5,
+        extra_gate_dim: int = 0,
     ):
         super().__init__()
         self.layers = sorted(set(layers))
         self._layer_set = set(self.layers)
         self.n_slots = n_slots
+        self.extra_gate_dim = int(extra_gate_dim)
         self.routers = nn.ModuleDict({
             str(l): LayerSlotRouter(
                 d_model, n_slots, geom_only=geom_only, d_proj=d_proj,
                 d_hidden=d_hidden, dropout=dropout, null_bias_init=null_bias_init,
+                extra_gate_dim=extra_gate_dim,
             )
             for l in self.layers
         })
@@ -272,8 +312,10 @@ class MultiLayerMidRouter(nn.Module):
             if l in x_by_layer:
                 self.routers[str(l)].set_x_rms(x_by_layer[l])
 
-    def step_layer(self, layer: int, x: torch.Tensor, preds: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.routers[str(layer)](x, preds)
+    def step_layer(
+        self, layer: int, x: torch.Tensor, preds: torch.Tensor, extra_gate: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.routers[str(layer)](x, preds, extra_gate=extra_gate)
 
 
 def _propagate_routers_batch(
@@ -288,6 +330,7 @@ def _propagate_routers_batch(
     *,
     return_weights: bool = False,
     use_checkpoint: bool = False,
+    extra_batch: Sequence[torch.Tensor | None] | None = None,
 ) -> tuple[torch.Tensor, dict[int, list[torch.Tensor]] | None]:
     """Propagate ``C = len(routers)`` routers simultaneously as ``[C, M, D]`` from ``min(layers)``
     to ``stack.n_blocks - 1`` sharing ``past``. Supports mixed active-layer subsets across routers,
@@ -302,7 +345,8 @@ def _propagate_routers_batch(
         M_cur = h_cm.shape[1]
         for ci, rtr in enumerate(routers):
             if rtr.is_layer_active(ell):
-                ho, w = rtr.step_layer(ell, h_cm[ci], preds_batch[ci][ell])
+                eg = extra_batch[ci] if extra_batch is not None else None
+                ho, w = rtr.step_layer(ell, h_cm[ci], preds_batch[ci][ell], extra_gate=eg)
                 outs.append(ho)
                 if return_weights:
                     weights_acc[ell].append(w.detach().cpu())
@@ -384,8 +428,13 @@ def eval_mid_routers(
                 _batch_preds(preds_by_cond[k], layers, sl, dev, base_h.dtype, cache=p_cache)
                 for k in c_names
             ]
+            e_list = [
+                preds_by_cond[k].for_batch_extra(sl, dev) if isinstance(preds_by_cond[k], SlotProjector) else None
+                for k in c_names
+            ]
             h_cm, w_acc = _propagate_routers_batch(
-                stack, r_list, base_h, past, win_idx, pos_idx, p_list, layers, return_weights=True
+                stack, r_list, base_h, past, win_idx, pos_idx, p_list, layers,
+                return_weights=True, extra_batch=e_list,
             )
             for ci, k in enumerate(c_names):
                 logits = stack.head(h_cm[ci]).double()
@@ -427,6 +476,8 @@ def train_mid_routers(
     grad_clip: float = 1.0,
     p_wrong: dict[str, float] | None = None,
     use_checkpoint: bool = False,
+    tr_domains: Sequence[str] | None = None,
+    va_domains: Sequence[str] | None = None,
 ) -> dict:
     """Train multiple independent ``MultiLayerMidRouter`` variants simultaneously on ``tr_*``
     through frozen ``stack``, validating every ``val_every`` steps on ``va_*`` and independently
@@ -435,8 +486,12 @@ def train_mid_routers(
     ``geom_lr_mult`` scales the learning rate on compact slot/gate geometry parameters
     (``slot_bias``, ``gate_bias``, ``slot_geom``, ``gate_geom``) so slot selection sharpens cleanly
     without destabilizing high-dimensional content projections.
-    ``p_wrong[name]`` (optional, default 0.0) randomly rolls donor candidates across windows on that
-    fraction of training tokens so the gate learns self-protection against mismatched partners."""
+    ``p_wrong[name]`` (optional, default 0.0) randomly rolls donor candidates (and any partner-confidence
+    ``extra_gate`` features) across windows on that fraction of training tokens so the gate learns
+    self-protection against mismatched partners.
+    When ``tr_domains`` is provided (one domain label per training window), each batch samples balanced
+    windows across domains. When ``va_domains`` is provided (one domain label per val sample), checkpoint
+    selection uses domain-macro-averaged validation nats."""
     dev = next(stack.lm.parameters()).device
     layers = sorted(set(layers))
     min_l = layers[0]
@@ -452,7 +507,10 @@ def train_mid_routers(
         for n, p in r.named_parameters():
             if not p.requires_grad:
                 continue
-            is_fast = any(tok in n for tok in ("slot_bias", "gate_bias", "slot_geom", "gate_geom", "slot_lin", "gate_lin"))
+            is_fast = any(tok in n for tok in (
+                "slot_bias", "gate_bias", "slot_geom", "gate_geom", "slot_lin", "gate_lin",
+                "gate_extra_lin", "gate_extra_mlp",
+            ))
             if is_fast:
                 (fast_decay if p.ndim >= 2 else fast_nodecay).append(p)
             else:
@@ -470,113 +528,156 @@ def train_mid_routers(
 
     # Map each train window to its sample slice inside tr_preds
     win_slices = []
+    win_doms = []
     off = 0
-    for r, ps, ts in zip(tr_rows, tr_pos, tr_tgts, strict=True):
+    for wi, (r, ps, ts) in enumerate(zip(tr_rows, tr_pos, tr_tgts, strict=True)):
         if ps:
             win_slices.append((r, ps, ts, off, off + len(ps)))
+            if tr_domains is not None:
+                win_doms.append(tr_domains[wi])
             off += len(ps)
     n_wins = len(win_slices)
+
+    def _val_score(nats_vec: torch.Tensor) -> float:
+        if va_domains is None:
+            return float(nats_vec.mean())
+        dom_vals = {}
+        for d_name in sorted(set(va_domains)):
+            idx_d = [i for i, dv in enumerate(va_domains) if dv == d_name]
+            dom_vals[d_name] = float(nats_vec[idx_d].mean())
+        return sum(dom_vals.values()) / max(1, len(dom_vals))
 
     # Step-0 validation baseline
     val_nats0, _ = eval_mid_routers(
         stack, routers, va_rows, va_pos, va_tgts, layers, va_preds, pad,
         batch_windows=val_batch_windows, cond_batch=len(names),
     )
-    val_base = float(val_nats0["base"].mean())
+    val_base = _val_score(val_nats0["base"])
     hist = {
         "val_base_nats": val_base,
         "steps": [0],
-        "val_nats": {k: [float(val_nats0[k].mean())] for k in names},
+        "val_nats": {k: [_val_score(val_nats0[k])] for k in names},
         "best_step": {k: 0 for k in names},
-        "best_val_nats": {k: float(val_nats0[k].mean()) for k in names},
+        "best_val_nats": {k: _val_score(val_nats0[k]) for k in names},
     }
     best_states = {k: {pn: pv.detach().cpu().clone() for pn, pv in r.state_dict().items()} for k, r in routers.items()}
     print(f"  step   0 | val base={val_base / math.log(2):.4f} b/t | " +
           " | ".join(f"{k}={(hist['val_nats'][k][0] - val_base) / math.log(2):+.4f}" for k in names), flush=True)
 
     gen = torch.Generator().manual_seed(seed)
-    step = 0
-    while step < steps:
-        perm = torch.randperm(n_wins, generator=gen).tolist()
-        for s in range(0, n_wins, batch_windows):
-            if step >= steps:
-                break
-            chunk = [win_slices[i] for i in perm[s:s + batch_windows]]
-            rows_b = [c[0] for c in chunk]
-            pos_b = [c[1] for c in chunk]
-            tgts_b = torch.tensor([t for c in chunk for t in c[2]], dtype=torch.long, device=dev)
-            samp_idx = torch.tensor([i for c in chunk for i in range(c[3], c[4])], dtype=torch.long)
 
-            x_clean, past, _, win_idx, pos_idx = midprobe._clean_pass_with_past(
-                stack, rows_b, pos_b, [min_l], min_l + 1, pad
+    def _batch_iter():
+        if not win_doms:
+            while True:
+                perm = torch.randperm(n_wins, generator=gen).tolist()
+                for s in range(0, n_wins, batch_windows):
+                    yield [win_slices[i] for i in perm[s:s + batch_windows]]
+        else:
+            # Domain-balanced round-robin batching (equal windows per domain per step)
+            dom_list = sorted(set(win_doms))
+            by_dom = {d: [i for i, wd in enumerate(win_doms) if wd == d] for d in dom_list}
+            perms = {d: [] for d in dom_list}
+            pos_d = {d: 0 for d in dom_list}
+            def _next_from(d: str) -> int:
+                if pos_d[d] >= len(perms[d]):
+                    order = torch.randperm(len(by_dom[d]), generator=gen).tolist()
+                    perms[d] = [by_dom[d][j] for j in order]
+                    pos_d[d] = 0
+                idx_w = perms[d][pos_d[d]]
+                pos_d[d] += 1
+                return idx_w
+            dom_cursor = 0
+            while True:
+                chunk = []
+                for _ in range(batch_windows):
+                    d = dom_list[dom_cursor % len(dom_list)]
+                    dom_cursor += 1
+                    chunk.append(win_slices[_next_from(d)])
+                yield chunk
+
+    b_iter = _batch_iter()
+    for step in range(1, steps + 1):
+        chunk = next(b_iter)
+        rows_b = [c[0] for c in chunk]
+        pos_b = [c[1] for c in chunk]
+        tgts_b = torch.tensor([t for c in chunk for t in c[2]], dtype=torch.long, device=dev)
+        samp_idx = torch.tensor([i for c in chunk for i in range(c[3], c[4])], dtype=torch.long)
+
+        x_clean, past, _, win_idx, pos_idx = midprobe._clean_pass_with_past(
+            stack, rows_b, pos_b, [min_l], min_l + 1, pad
+        )
+        base_h = x_clean[min_l]
+        M = len(samp_idx)
+        # Roll by half-batch so wrong tokens always come from a different window (and often a different domain!)
+        roll_shift = max(1, M // 2)
+        p_cache: dict[int, dict[int, torch.Tensor]] = {}
+        p_list = []
+        e_list = []
+        for k in names:
+            pk = _batch_preds(tr_preds[k], layers, samp_idx, dev, base_h.dtype, cache=p_cache)
+            ek = tr_preds[k].for_batch_extra(samp_idx, dev) if isinstance(tr_preds[k], SlotProjector) else None
+            pw = float(p_wrong.get(k, 0.0))
+            if pw > 0.0 and M >= 2:
+                mask_w = (torch.rand(M, generator=gen) < pw).to(dev)
+                if mask_w.any():
+                    pk = {l: torch.where(mask_w[:, None, None], v.roll(roll_shift, dims=0), v) for l, v in pk.items()}
+                    if ek is not None:
+                        ek = torch.where(mask_w[:, None], ek.roll(roll_shift, dims=0), ek)
+            p_list.append(pk)
+            e_list.append(ek)
+        # LR warmup + cosine decay
+        s0 = step - 1
+        if s0 < warmup:
+            cur_lr = lr * (s0 + 1) / max(1, warmup)
+        else:
+            prog = (s0 - warmup) / max(1, steps - warmup)
+            cur_lr = lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+        for k in names:
+            routers[k].train()
+            opts[k].zero_grad(set_to_none=True)
+            for pg in opts[k].param_groups:
+                pg["lr"] = cur_lr * pg["lr_mult"]
+
+        h_cm, _ = _propagate_routers_batch(
+            stack, [routers[k] for k in names], base_h, past, win_idx, pos_idx, p_list, layers,
+            return_weights=False, use_checkpoint=use_checkpoint, extra_batch=e_list,
+        )
+        total_loss = 0.0
+        for ci in range(len(names)):
+            logits = stack.head(h_cm[ci])
+            ce = F.cross_entropy(
+                logits.float() if logits.dtype != torch.float64 else logits, tgts_b, reduction="mean"
             )
-            base_h = x_clean[min_l]
-            M = len(samp_idx)
-            # Roll by half-batch so wrong tokens always come from a different window (when batch_windows >= 2)
-            roll_shift = max(1, M // 2)
-            p_cache: dict[int, dict[int, torch.Tensor]] = {}
-            p_list = []
-            for k in names:
-                pk = _batch_preds(tr_preds[k], layers, samp_idx, dev, base_h.dtype, cache=p_cache)
-                pw = float(p_wrong.get(k, 0.0))
-                if pw > 0.0 and M >= 2:
-                    mask_w = (torch.rand(M, generator=gen) < pw).to(dev)
-                    if mask_w.any():
-                        pk = {l: torch.where(mask_w[:, None, None], v.roll(roll_shift, dims=0), v) for l, v in pk.items()}
-                p_list.append(pk)
-            # LR warmup + cosine decay
-            if step < warmup:
-                cur_lr = lr * (step + 1) / max(1, warmup)
-            else:
-                prog = (step - warmup) / max(1, steps - warmup)
-                cur_lr = lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
-            for k in names:
-                routers[k].train()
-                opts[k].zero_grad(set_to_none=True)
-                for pg in opts[k].param_groups:
-                    pg["lr"] = cur_lr * pg["lr_mult"]
+            total_loss = total_loss + ce
+        total_loss.backward()
+        for k in names:
+            if grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(routers[k].parameters(), grad_clip)
+            opts[k].step()
+        del h_cm, p_list, e_list, p_cache, past, x_clean, base_h, total_loss
 
-            h_cm, _ = _propagate_routers_batch(
-                stack, [routers[k] for k in names], base_h, past, win_idx, pos_idx, p_list, layers,
-                return_weights=False, use_checkpoint=use_checkpoint,
+        if step % val_every == 0 or step == steps:
+            vn, vw = eval_mid_routers(
+                stack, routers, va_rows, va_pos, va_tgts, layers, va_preds, pad,
+                batch_windows=val_batch_windows, cond_batch=len(names),
             )
-            total_loss = 0.0
-            for ci in range(len(names)):
-                logits = stack.head(h_cm[ci])
-                ce = F.cross_entropy(
-                    logits.float() if logits.dtype != torch.float64 else logits, tgts_b, reduction="mean"
-                )
-                total_loss = total_loss + ce
-            total_loss.backward()
+            hist["steps"].append(step)
+            parts = []
             for k in names:
-                if grad_clip > 0:
-                    torch.nn.utils.clip_grad_norm_(routers[k].parameters(), grad_clip)
-                opts[k].step()
-            del h_cm, p_list, p_cache, past, x_clean, base_h, total_loss
-            step += 1
-
-            if step % val_every == 0 or step == steps:
-                vn, vw = eval_mid_routers(
-                    stack, routers, va_rows, va_pos, va_tgts, layers, va_preds, pad,
-                    batch_windows=val_batch_windows, cond_batch=len(names),
-                )
-                hist["steps"].append(step)
-                parts = []
-                for k in names:
-                    m = float(vn[k].mean())
-                    hist["val_nats"][k].append(m)
-                    if m < hist["best_val_nats"][k]:
-                        hist["best_val_nats"][k] = m
-                        hist["best_step"][k] = step
-                        best_states[k] = {pn: pv.detach().cpu().clone() for pn, pv in routers[k].state_dict().items()}
-                    # Mean total partner weight (1 - w_null) across active layers
-                    opens = [1.0 - float(vw[k][l][:, 0].mean()) for l in layers if routers[k].is_layer_active(l)]
-                    if len(opens) <= 6:
-                        open_str = "/".join(f"{o:.2f}" for o in opens)
-                    else:
-                        open_str = f"sum={sum(opens):.2f},max={max(opens):.2f}"
-                    parts.append(f"{k}={(m - val_base) / math.log(2):+.4f}({open_str})")
-                print(f"  step {step:3d} | " + " | ".join(parts), flush=True)
+                m = _val_score(vn[k])
+                hist["val_nats"][k].append(m)
+                if m < hist["best_val_nats"][k]:
+                    hist["best_val_nats"][k] = m
+                    hist["best_step"][k] = step
+                    best_states[k] = {pn: pv.detach().cpu().clone() for pn, pv in routers[k].state_dict().items()}
+                # Mean total partner weight (1 - w_null) across active layers
+                opens = [1.0 - float(vw[k][l][:, 0].mean()) for l in layers if routers[k].is_layer_active(l)]
+                if len(opens) <= 6:
+                    open_str = "/".join(f"{o:.2f}" for o in opens)
+                else:
+                    open_str = f"sum={sum(opens):.2f},max={max(opens):.2f}"
+                parts.append(f"{k}={(m - val_base) / math.log(2):+.4f}({open_str})")
+            print(f"  step {step:3d} | " + " | ".join(parts), flush=True)
 
     # Restore each router's own best-val checkpoint
     for k, r in routers.items():
