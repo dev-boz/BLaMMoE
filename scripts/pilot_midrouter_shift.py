@@ -305,7 +305,7 @@ def main() -> int:
         tgts_flat = [t for ts in tgts_s for t in ts]
         donor_top1 = top_i[:, 0].tolist()
         for vn, _, _ in variant_specs:
-            sm, raw = accs[vn].finalize(srcs_s, cl_s)
+            sm, raw = accs[vn].finalize(srcs_s, cl_s, targets=tgts_flat)
             w_cat = {l: torch.cat(w_ok_acc[vn][l]) for l in r_layers}
             sm["examples"] = _extract_examples(
                 raw, w_cat, wins_s, texts_s, spell_r, spell_d, kb_s, donor_top1, tgts_flat, r_layers, max_examples=10

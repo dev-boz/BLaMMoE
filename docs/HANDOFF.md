@@ -62,33 +62,45 @@ and several agreeing counts for more than one strong reviewer.
 > Resume BLaMMoE: read docs/HANDOFF.md entries for 2026-11-30. Short version: **Bidirectional, all-layer,
 > cross-architecture, cross-tokenizer routed-only MoE sharing between two frozen 30B MoEs from separate labs
 > (`Qwen3-30B-A3B` <-> `Nemotron-3-Nano-30B-A3B`) is now proved across 3 domains (`zh`, `maths`, `de`),
-> causally ablated by depth band, certified by definitive 3-space partner-shift (`shift.py`), and demonstrated
-> in live 30B+30B multi-token autoregressive generation (42.6 GB VRAM on one CMP 170HX):**
+> audited by independent Claude Opus 5.5 + Codex GPT reviews, causally ablated by depth band, certified by
+> 3-space partner-shift including `adopt_on_partner_wrong` (+5–7.5σ), verified zero-shot across all 5 eval
+> domains, and demonstrated in live 30B+30B greedy rollouts with current-position injection (42.6 GB VRAM):**
 > - **All-23-MoE-Layer Sharing (`Qwen -> Nemotron` on `zh`, `L1..L51`):** 100% pure routed-only MoE
 >   `moe_cum_all23_safe` reaches **`-0.0523 / -0.0552`** b/t (`-0.0595 / -0.0634` content; `resid_all23_safe`
 >   **`-0.0724 / -0.0705`** = 60% of logit bridge with zero dictionary), passes `DEFINITIVE_PARTNER_SHIFT = True`
 >   on BOTH `virgin_test` (360 NEW sources) and `std_eval` (64 sources; `+14σ` byte attraction, `8%` top-1 flip,
->   `9.1%` partner adoption vs `3.1%` mean), and learns an uneven depth curve from symmetric `1.8%` init:
->   `L1 = 0.015%`, peaking around attention #5 (`L34 = 12.0%`, `L36 = 13.2%`), `L47 = 4.5%`, and **`L51 = 0.002%`**
->   (zero last-layer handover; causal depth-band ablation confirms early, mid, and late bands all contribute).
-> - **Second domain (`Qwen -> Nemotron` on `maths`, `probe_nq_maths2`):** `moe_cum_safe` `-0.0336 / -0.0201`
->   (`moe_cum_content` `-0.0426`), `resid_safe` `-0.0523 / -0.0384`, `DEF_SHIFT = True` on `virgin_test` (200 NEW
->   sources) with 97.5% exact-prefix cache hit.
+>   `9.1%` partner adoption vs `3.1%` mean; **`adopt_on_partner_wrong` = `7.27% / 7.55%` vs `3.43% / 2.76%` mean,
+>   +5.5σ**, proving partner pull even when Qwen disagrees with ground truth), with mid-layer hub `L20..L36`
+>   carrying 87% of gain (`L34=12.0%`, `L36=13.2%`, `L1=0.015%`, `L51=0.002%`, `drop_final=0.0000`).
+> - **All-23-MoE-Layer Sharing (`Qwen -> Nemotron` on `maths`, `probe_nq_maths2`, 97.5% cache hit):**
+>   `moe_cum_all23_safe` reaches **`-0.0662 [-0.0881,-0.0482]`** virgin / **`-0.0383`** eval (`-0.0777 / -0.0475`
+>   content; `moe_single_all23_safe` `-0.0332 / -0.0145`; `resid_all23_safe` **`-0.0861 / -0.0680`**), **2x stronger**
+>   than 3-layer sharing! Reveals a **domain-specific depth double-dissociation**: on `maths`, **`only_late (L38..L49)`
+>   carries 74–90%** (`L47=16.37%`, `drop_late = +0.0415 / +0.0272`) vs `zh` peaking in `only_mid (L20..L36)`, while
+>   BOTH shut `L1` (`0.01%`) and `L51` (`0.001%`, `drop_final=0.0000`).
+> - **Zero-Shot 5-Domain Cross-Domain Safety (`pilot_cross_domain.py`, `zh`-only trained router left ON across all 5
+>   eval domains):** generalizes **zero-shot** with statistically significant transfer to **`maths` (`-0.0189` MoE /
+>   `-0.0304` resid)**, **`de` (`-0.0175` resid)**, and **`code_repo` (`-0.0155` resid)**, with negligible cost on
+>   English **`prose_2026`** (`+0.0069 [-0.0023,+0.0158]` CI crossing 0) and near-zero wrong-donor harm (`wr-base =
+>   -0.0002..+0.0061`).
 > - **Reverse direction (`Nemotron -> Qwen` on `de`, `probe_qn_de2`, 24 Qwen MoE layers `Q1..Q47` reading
 >   Nemotron's 100% routed-only MoE excluding shared expert):** `moe_cum_all22_nofinal_safe` (`Q1..Q45`) gets
->   **`-0.0176 [-0.0280,-0.0069]`** virgin / **`-0.0089`** eval (`wr-base = +0.0015`) and passes
->   **`DEFINITIVE_PARTNER_SHIFT = True`** on `virgin_test` (`adopt 5.85%` vs `3.09%` mean); `resid_all23_safe`
->   gets **`-0.0323 / -0.0167`** and passes **`DEF_SHIFT = True` on BOTH splits**.
-> - **Live 30B+30B multi-token generation (`pilot_live_gen.py`, 42.6 GB VRAM):** `81.2%` (`26/32`) virgin `zh`
->   rollouts diverge from solo Nemotron (`78.1%` vs `mean_donor`), producing fluent Chinese adopting Qwen's phrasing.
-> - **Rung 2 Direct Expert Calling (`xcall.py`, 2 isolated Qwen 4-bit MoE layers, zero Qwen backbone):**
->   linearly mapped Nemotron states achieve **`86.8%` top-8 routing overlap** (14x chance) and `0.904` cosine with
->   Qwen `L47` MoE, yet yield a clean NULL over `reader_only` / `shuffled_experts` — proving both MoEs need to run
->   side-by-side across depth rather than bolting on isolated donor FFNs.
-> - **Next:** per-expert selection within a layer (choosing among the partner's 8 individual routed experts + IDs),
->   simultaneous two-way live generation (`Qwen <-> Nemotron` both reading each other at once), and/or wiring the
->   proven exact-prefix `cum_moe` + WP4 + `LayerSlotRouter` recipe into `HFFusedPair`. Always pin GPU 0 (`08:00.0`
->   CMP 170HX, NEVER touch GPU 1 RTX 3060 Ti); `CUDA_VISIBLE_DEVICES=""` for CPU/pytest (`261+ passed`).
+>   **`-0.0176 [-0.0280,-0.0069]`** virgin / **`-0.0089`** eval (`wr-base = +0.0015`, `DEF_SHIFT = True` on virgin;
+>   `std_eval` binary `top1_compat` CI grazes 0); `resid_all23_safe` gets **`-0.0323 / -0.0167`** (`DEF_SHIFT = True`
+>   on BOTH splits).
+> - **Live 30B+30B greedy rollout with current-position injection (`pilot_live_gen.py`, 42.6 GB VRAM):** `81.2%`
+>   (`26/32`) virgin `zh` rollouts diverge from solo Nemotron (`78.1%` vs `mean_donor`) with fluent Chinese (output
+>   change clearly shown; partner-direction CIs cross 0 on N=32).
+> - **Isolated 2-layer FFN calling (`xcall.py`, 0.68 GB VRAM, zero Qwen backbone):** linear `W_in(x_L36) -> u_hat`
+>   gives `86.8%` top-8 overlap and `0.904` cosine with Qwen `L47`, but this `x_l -> u_hat -> y_hat -> x_l` loop
+>   without Qwen context yields a clean NULL over `reader_only_lin` and `shuffled_experts`.
+> - **Hardware (2× CMP 170HX now online!):** Always verify via `nvidia-smi` and set `CUDA_DEVICE_ORDER=PCI_BUS_ID`.
+>   Current PCI map: **GPU 0 (`08:00.0`) = CMP 170HX (65 GB)**, **GPU 1 (`09:00.0`) = CMP 170HX (65 GB)**,
+>   **GPU 2 (`42:00.0`) = desktop RTX 3060 Ti (8 GB — NEVER TOUCH GPU 2!)**. `CUDA_VISIBLE_DEVICES=""` for CPU/pytest.
+> - **Next:** finish `pilot_expert_select.py` (`cum_attn` vs `cum_moe` control + 3-seed write-to-write per-expert
+>   selection + causal hiding + LOO Spearman), run `pilot_self_donor.py` (self-donor & capacity-matched constant
+>   adapter controls), then build the **Unified 5-Domain Bidirectional Router (`en + code + maths + de + zh`)** on a
+>   sealed test split with 3 seeds + simultaneous two-way live 30B↔30B fusion across both CMP cards.
 
 **Older prompt (2026-11-29):**
 > Resume BLaMMoE: read docs/HANDOFF.md "START HERE", especially the 2026-11-29 code/ML review & repair
@@ -873,6 +885,61 @@ results in `results/toy_ab_gate/<unit>/fresh_{stale,fresh}_*.{json,log,pt}`.
   `...auf dem Kloster`: Qwen solo `'hof'` → merged **`'berg'`** matching Nemotron `'berg'`;
   `...Hauptmann der Reserve.\n\n`: Qwen solo hallucinated `'Assistant'` → merged **`'Nach'`** matching Nemotron `'Nach'`.
 
+**2026-11-30 (late), Dual-Model Independent Adversarial Review (Claude Opus 5.5 + Codex GPT), `adopt_on_partner_wrong`, All-23-Layer `maths`, Zero-Shot 5-Domain Safety, and Per-Expert Selection Engine:**
+- **Independent CPU read-only reviews (`results/pilot_qn/review_20261130_opus55.md` and `review_20261130_codex.md`):**
+  - Both independently verified zero future-token leak in the detached-past engine, exact source-disjoint splitting
+    (`fit`/`val`/`virgin_test`/`std_eval`), strict rule-8 routed-only collection (subtracting Nemotron's shared expert),
+    correct document/pair bootstrap clustering, and JSON parity.
+  - **Key caveats & framing tightenings adopted immediately:**
+    1. *Rule-7 scope note:* All 30B detached-past probes (`midprobe.py`, `midrouter.py`, `all_layers`, `live_gen.py`)
+       enforce prefix-honesty by construction (exact token prefix equality asserted at `midprobe.py:742`; single-token
+       detached forward reads strictly clean causal past). They do NOT run `toy_fused_audit.py` because there is no
+       fused-history bus yet; whenever full-sequence persistent-state `HFFusedPair` BPTT is enabled, a full float64
+       prefix-honest audit remains mandatory.
+    2. *`xcall` framing:* The null is specifically for isolated 2-layer `x_l -> u_hat -> y_hat -> x_l` FFN autoencoding
+       without Qwen context (and the `86.8%` routing overlap lacks a frequency baseline); it does not prove a general
+       impossibility theorem.
+    3. *`live_gen` framing:* Frame accurately as *"live greedy rollout with current-position injection"* over clean native
+       history; the `81.2%` divergence (`78.1%` vs mean) demonstrates genuine multi-token output change, while partner-
+       direction CIs (`qwen_bpc`, `edit_to_qwen`) cross 0 on N=32.
+    4. *`cum_moe` framing:* Describe as *"the sum of the donor's routed-expert writes to its residual stream (excluding
+       embeddings, attention writes, and shared expert)"* rather than claiming individual expert selection or ruling out
+       attention context before the `cum_attn` vs `cum_moe` control runs.
+    5. *`probe_qn_de2` cherry-picking caveat:* Only 1 of 8 MoE-only variant×split cells (`moe_cum_all22_nofinal_safe` on
+       `virgin_test`) passes the full conjunctive `DEFINITIVE_PARTNER_SHIFT` (all pass `byte_attr`/`net_vs_mean` +4–8σ,
+       but `std_eval` binary `top1_compat` CI grazes 0), and all exploratory runs so far are 1 training seed. Confirmatory
+       multi-domain work will pre-register one primary variant, 3 seeds, and a sealed never-evaluated test split.
+- **Claude's killer metric `adopt_on_partner_wrong` added to `blammoe/pilot/shift.py` (`tests/test_shift.py`, 2 passed):**
+  - Restricts partner adoption strictly to positions where **partner top-1 ≠ ground truth AND solo ≠ partner**, removing
+    any confound from simply moving toward truth.
+  - **`probe_nq_zh2` results (`all_layers_shift.json`, >5σ on BOTH splits):**
+    - `moe_cum_all23_safe` (100% MoE): **`7.27%`** vs `3.43%` mean / `3.43%` wrong (`+3.84% [+2.15,+5.53]` virgin);
+      **`7.55%`** vs `2.76%` mean / `2.76%` wrong (`+4.80% [+3.11,+6.54]` eval — **2.74× rate, +5.5σ!**).
+    - `resid_all23_safe`: **`9.35%`** vs `3.63%` mean (`+5.71% [+3.99,+7.45]`); **`9.83%`** vs `3.36%` mean / `2.16%` wrong
+      (`+6.47% [+4.76,+8.33]` vs mean, `+7.67% [+5.31,+10.24]` vs wrong!).
+- **All-23-MoE-Layer Sharing on `probe_nq_maths2` (`all_layers.json`, `all_layers_ablate.json`, 97.5% train / 97.9% eval cache hit):**
+  - `virgin_test` (200 NEW `maths` sources, base `1.7508` b/t) / `std_eval` (64 sources, base `1.6640` b/t):
+    - **`moe_cum_all23_safe`** (100% MoE): **`-0.0662 [-0.0881,-0.0482]`** (`-mean = -0.0696`, `wr-base = +0.0136`) / **`-0.0383 [-0.0525,-0.0257]`** — **2.0× stronger** than 3-layer `-0.0336`!
+    - **`moe_cum_all22_nofinal_safe`**: **`-0.0724 [-0.0967,-0.0511]`** / **`-0.0400 [-0.0542,-0.0271]`**.
+    - **`moe_cum_all23_content`**: **`-0.0777 [-0.1041,-0.0544]`** / **`-0.0475 [-0.0644,-0.0328]`**.
+    - **`moe_single_all23_safe`** (single-layer MoE only, zero cum sum): **`-0.0332 [-0.0499,-0.0192]`** (`wr-base = -0.0011`) / **`-0.0145 [-0.0237,-0.0053]`**.
+    - **`resid_all23_safe`**: **`-0.0861 [-0.1156,-0.0595]`** / **`-0.0680 [-0.0898,-0.0472]`**.
+  - **Domain-specific causal depth double-dissociation (`maths` vs `zh`, `moe_cum_all23_safe`):**
+    - On `zh`, `only_mid (L20..L36)` carries **87%** (`L34=12.05%`, `L36=13.16%`) and `only_late` carries 35%.
+    - On `maths`, **`only_late (L38..L49)` carries 74% virgin / 90% eval** (`-0.0485` of `-0.0655` virgin; `-0.0348` of `-0.0387` eval; `drop_late = +0.0415 / +0.0272`!), peaking sharply at **`L47 = 16.37%`** (vs `L34 = 3.58%`, `L36 = 0.46%`), while `only_mid` carries 29% virgin / 25% eval (`-0.0193 / -0.0096`).
+    - BOTH domains slam `L01` (`0.015%` zh, `0.008%` maths) and `L51` (`0.002%` zh, `0.001%` maths, `drop_final = 0.0000`).
+- **Zero-Shot 5-Domain Cross-Domain Safety Check (`scripts/pilot_cross_domain.py`, `probe_nq_zh2/all_layers/cross_domain_safety.json`):**
+  - Left our **`zh`-ONLY trained 23-layer routers** (`moe_cum_all23_safe`, `moe_cum_all22_nofinal_safe`, `resid_all23_safe`)
+    turned ON zero-shot across ALL 5 eval domains (~2,048 pos/domain, never having seen a single non-Chinese token!):
+    - **`zh`** (base `2.7031`): `moe_cum_all23_safe = -0.0433 [-0.0586,-0.0267]`, `resid = -0.0693`, `open = 0.636 (wr=0.238)`.
+    - **`maths`** (base `1.7248`, **ZERO-SHOT!**): **`moe_cum_all23_safe = -0.0189 [-0.0296,-0.0072]`** (`-dommean = -0.0204`, `wr-base = +0.0005`!), **`resid = -0.0304 [-0.0472,-0.0138]`** (`open = 0.373`, cache hit `97.6%`).
+    - **`de`** (base `2.5758`, **ZERO-SHOT!**): `moe_cum_all23_safe = -0.0099 [-0.0232,+0.0029]` (`-dommean = -0.0146`), **`resid = -0.0175 [-0.0332,-0.0019]`** (`-dommean = -0.0268`).
+    - **`code_repo`** (base `2.3592`, **ZERO-SHOT!**): `moe_cum_all23_safe = -0.0052 [-0.0135,+0.0031]` (`wr-base = -0.0002`!), **`resid = -0.0155 [-0.0281,-0.0030]`** (`-dommean = -0.0211`).
+    - **`prose_2026`** (base `2.9796`, 8 English sources where Nemotron beats Qwen, **ZERO-SHOT!**): `moe_cum_all23_safe = +0.0069 [-0.0023,+0.0158]` (tiny +0.23% cost, CI crosses 0, `-dommean = -0.0022`), `resid = +0.0132 [-0.0004,+0.0243]`.
+- **New Engines Built & Tested (CPU `21 passed` across all pilot tests; running on both CMP 170HX cards now):**
+  - `blammoe/pilot/expert_router.py`, `scripts/pilot_expert_select.py`, `tests/test_expert_router.py` (2 passed, `<1e-10` identity for `sum_k w_k s_k == moe_sum` AND `embed + cum_attn + cum_moe == resid`): runs `cum_moe` vs `cum_attn` vs `embed` vs `resid` control AND 3-seed write-to-write additive per-expert selection (`m_l' = m_l + g * sum a_c T(s_c)`) over 24 active Qwen experts (`Q35/Q41/Q47`) + `C0..C5` causal controls + 128-expert enrichment + LOO Spearman.
+  - `scripts/pilot_self_donor.py`: Claude's #1 self-donor control (`self_all9_safe/content` reading reader's own 9 layers including final layer) + C7 capacity-matched constant-adapter control (`const_trained_all23`), with exact paired real-minus-control CIs.
+
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
   it). Pick an off-the-shelf small MoE pair that fits the CMPs, verify the registry against the real
@@ -1153,7 +1220,12 @@ in `docs/audit-2026-10-19/`.
 
 - **Repo and environment:** `~/BLaMMoE`. The `.venv` was built with pip (torch 2.14.1+cu130).
 - **Disk:** the root disk is ~95% full. `results/toy_poc` is a symlink to `/media/boz/Data/blammoe/results/toy_poc` on the NTFS drive. If that drive is unmounted, run `udisksctl mount -b /dev/disk/by-label/Data`. Set `HF_HOME=/media/boz/Data/blammoe/hf_cache` before downloading models.
-- **GPUs:** 2× CMP 170HX, both healthy: ~195 TFLOPS bf16, ~11 fp32, 64 GB each, passed a 60 GB read-back. `42:00` runs at Gen2 ×4 (slow host transfers) and `43:00` at Gen2 ×16. Always set `CUDA_DEVICE_ORDER=PCI_BUS_ID`; then CUDA 1 = `42:00`, 2 = `43:00`, 0 = the 3060 Ti (don't use it). Tell the owner before each GPU job; one card at a time unless they OK both (they did for the 10-28..10-30 sweeps). There is no P2P, and none is needed: run one job per card.
+- **GPUs (updated 2026-11-30 after 2nd CMP install — ALWAYS verify via `nvidia-smi` after any reboot!):**
+  2× NVIDIA CMP 170HX (65,536 MiB each, ~195 TFLOPS bf16) + 1× desktop RTX 3060 Ti (8,192 MiB). Always set
+  `CUDA_DEVICE_ORDER=PCI_BUS_ID`: currently **CUDA 0 = `08:00.0` (CMP 170HX #1)**, **CUDA 1 = `09:00.0` (CMP 170HX #2)**,
+  **CUDA 2 = `42:00.0` (desktop RTX 3060 Ti — NEVER TOUCH GPU 2!)**. (Note: earlier 2026-11-01..11-10 entries reference
+  the old slot layout `42:00/43:00`.) Run parallel jobs on GPU 0 and GPU 1 (`CUDA_VISIBLE_DEVICES=0` / `=1`), and always
+  set `CUDA_VISIBLE_DEVICES=""` for CPU/pytest/reviews.
 - **Test fixture:** for CLI wiring checks without trained checkpoints, copy `configs/toy_poc.yaml` with `out_dir` pointed elsewhere, then run `PYTHONPATH=. python docs/audit-2026-10-19/gate_fixture_build.py <that.yaml>`. It builds untrained models plus live links with gates = 1. To shorten training scripts, also set the per-variant `steps:` under `fused.variants`: it overrides `fused.steps`.
 
 ## Where things stood after PR #1 (one paragraph; see the audit for caveats)

@@ -182,11 +182,16 @@ class ShiftAccumulator:
 
         self.offset = s1
 
-    def finalize(self, sources: list[str], clusters: list[str]) -> dict:
-        """Compute pooled means, paired document-bootstrap CIs, top-1 partner adoption, and verdict."""
+    def finalize(
+        self, sources: list[str], clusters: list[str], *, targets: list[int] | None = None
+    ) -> tuple[dict, dict[str, torch.Tensor]]:
+        """Compute pooled means, paired document-bootstrap CIs, top-1 partner adoption (including
+        ``adopt_on_partner_wrong`` when ``targets`` are provided), and verdict."""
         raw = {k: torch.cat(v) for k, v in self.buf.items()}
         N = len(raw["js_shift"])
         assert N == len(sources) == len(clusters) == len(self.known)
+        if targets is not None:
+            assert len(targets) == N
 
         # Paired bootstrap helper (values are ALREADY in final units, NOT nats, so multiply by LN2 for seed_doc_bootstrap)
         def _bci(x: torch.Tensor, y: torch.Tensor, grp: list[str], keep: list[int] | None = None) -> dict:
@@ -209,6 +214,14 @@ class ShiftAccumulator:
             and len(self.spell_d[self.donor_top1[i]]) > len(self.known[i])
         ]
         disagree_idx = [i for i in informative if c_solo[i] == 0.0]
+        # Disentangle "pulled toward partner" from "pulled toward truth": subset of disagree_idx
+        # where the partner's top-1 prediction is WRONG relative to ground truth!
+        pwrong_idx: list[int] = []
+        if targets is not None:
+            pwrong_idx = [
+                i for i in disagree_idx
+                if not tokens_compatible(self.spell_r[targets[i]], self.known[i], self.spell_d[self.donor_top1[i]])
+            ]
 
         # Byte-space directional quantities on exact byte-aligned boundaries
         b_attr = raw["byte_solo_to_p"] - raw["byte_merged_to_p"]
@@ -265,6 +278,12 @@ class ShiftAccumulator:
                 "top1_adopt_on_disagree_wrong": float(c_wrng[disagree_idx].mean()) if disagree_idx else None,
                 "top1_adopt_diff_vs_mean": _bci(c_merg, c_mean, sources, keep=disagree_idx) if disagree_idx else None,
                 "top1_adopt_diff_vs_wrong": _bci(c_merg, c_wrng, clusters, keep=disagree_idx) if disagree_idx else None,
+                "n_partner_wrong_disagree": len(pwrong_idx) if targets is not None else None,
+                "adopt_on_partner_wrong_merged": float(c_merg[pwrong_idx].mean()) if pwrong_idx else None,
+                "adopt_on_partner_wrong_mean": float(c_mean[pwrong_idx].mean()) if pwrong_idx else None,
+                "adopt_on_partner_wrong_wrong": float(c_wrng[pwrong_idx].mean()) if pwrong_idx else None,
+                "adopt_on_partner_wrong_diff_vs_mean": _bci(c_merg, c_mean, sources, keep=pwrong_idx) if pwrong_idx else None,
+                "adopt_on_partner_wrong_diff_vs_wrong": _bci(c_merg, c_wrng, clusters, keep=pwrong_idx) if pwrong_idx else None,
             },
         }
         # Objective pass/fail verdict (strict 95% CI > 0 on all 3 independent criteria):

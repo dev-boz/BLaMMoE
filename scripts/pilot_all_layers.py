@@ -635,7 +635,7 @@ def stage_shift(cfg: PilotConfig, spec, all_dir: Path, ctx: dict, stack: HFStack
         sp_out = {}
         print(f"=== DEFINITIVE PARTNER SHIFT ({sp_name}) ===", flush=True)
         for vn, _, _, _ in vspecs:
-            sm, raw = accs[vn].finalize(srcs_s, cl_s)
+            sm, raw = accs[vn].finalize(srcs_s, cl_s, targets=tgts_flat)
             w_cat = {l: torch.cat(w_ok_store[vn][l]) for l in r_layers}
             sm["examples"] = _extract_examples(
                 raw, w_cat, wins_s, texts_s, spell_r, spell_d, kb_s, donor_top1, tgts_flat, r_layers, max_examples=10

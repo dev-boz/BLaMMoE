@@ -52,12 +52,12 @@ def _setup_synthetic(seed: int = 0):
     return spell_r, spell_d, known, top_i, top_p, p_byte, table, l_solo, sources, clusters
 
 
-def _run_acc(args, l_solo, l_merged, l_mean, l_wrong, batch: int = 64):
+def _run_acc(args, l_solo, l_merged, l_mean, l_wrong, batch: int = 64, targets: list[int] | None = None):
     spell_r, spell_d, known, top_i, top_p, p_byte, table, _, sources, clusters = args
     acc = shift.ShiftAccumulator(spell_r, spell_d, known, top_i, top_p, p_byte, table)
     for s in range(0, len(l_solo), batch):
         acc.update(l_solo[s:s + batch], l_merged[s:s + batch], l_mean[s:s + batch], l_wrong[s:s + batch])
-    return acc.finalize(sources, clusters)
+    return acc.finalize(sources, clusters, targets=targets)
 
 
 def test_shift_controls_reject_identity_noise_and_constant_bias():
@@ -99,8 +99,10 @@ def test_shift_detects_true_partner_pull_and_matches_streaming_batches():
     # Wrong-document partner shift
     l_wrong = l_solo + 3.0 * torch.log(m_all.roll(16, dims=0) + 0.05)
 
-    s_full, raw_full = _run_acc(args, l_solo, l_merged, l_mean, l_wrong, batch=64)
-    s_mini, raw_mini = _run_acc(args, l_solo, l_merged, l_mean, l_wrong, batch=13)
+    # Pick targets that disagree with the partner on most positions so adopt_on_partner_wrong is exercised
+    targets = [3 if (i % 2 == 0) else 9 for i in range(len(l_solo))]
+    s_full, raw_full = _run_acc(args, l_solo, l_merged, l_mean, l_wrong, batch=64, targets=targets)
+    s_mini, raw_mini = _run_acc(args, l_solo, l_merged, l_mean, l_wrong, batch=13, targets=targets)
 
     for k in raw_full:
         assert torch.allclose(raw_full[k].double(), raw_mini[k].double(), atol=1e-12), k
@@ -112,3 +114,5 @@ def test_shift_detects_true_partner_pull_and_matches_streaming_batches():
     assert s_full["byte_space"]["net_attraction_vs_mean"]["lo"] > 0.05
     assert s_full["continuation_compat"]["top1_adopt_on_disagree_merged"] > 0.5
     assert s_full["continuation_compat"]["top1_adopt_on_disagree_merged"] > s_full["continuation_compat"]["top1_adopt_on_disagree_mean"] + 0.4
+    assert s_full["continuation_compat"]["n_partner_wrong_disagree"] > 20
+    assert s_full["continuation_compat"]["adopt_on_partner_wrong_diff_vs_mean"]["lo"] > 0.3
