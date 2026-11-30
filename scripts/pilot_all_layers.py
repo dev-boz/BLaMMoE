@@ -247,7 +247,7 @@ def stage_collect(cfg: PilotConfig, spec, all_dir: Path, P: dict, d_layers: list
 
     if need_donor:
         t0 = time.time()
-        print(f"[collect] Loading donor (Qwen-30B) to capture {len(d_layers)} MoE layers {d_layers} "
+        print(f"[collect] Loading donor ({spec.donor}) to capture {len(d_layers)} MoE layers {d_layers} "
               f"(+ pre_moe_in at {PRE_MOE_CAPTURE_LAYERS})...", flush=True)
         stack = HFStack(load_quantized(cfg.models[spec.donor], dev))
         tok_d = AutoTokenizer.from_pretrained(hf_id_of(cfg.models[spec.donor]))

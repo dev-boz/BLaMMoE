@@ -56,9 +56,41 @@ and several agreeing counts for more than one strong reviewer.
   --dangerously-bypass-approvals-and-sandbox -C <dir> -o <report> - < prompt.md`. agy can't take
   prompts headless, so run it in tmux.
 
-## START HERE (next session, from 2026-11-04)
+## START HERE (next session, from 2026-11-30)
 
-**Prompt for the next session (2026-11-29):**
+**Prompt for the next session (2026-11-30):**
+> Resume BLaMMoE: read docs/HANDOFF.md entries for 2026-11-30. Short version: **Bidirectional, all-layer,
+> cross-architecture, cross-tokenizer routed-only MoE sharing between two frozen 30B MoEs from separate labs
+> (`Qwen3-30B-A3B` <-> `Nemotron-3-Nano-30B-A3B`) is now proved across 3 domains (`zh`, `maths`, `de`),
+> causally ablated by depth band, certified by definitive 3-space partner-shift (`shift.py`), and demonstrated
+> in live 30B+30B multi-token autoregressive generation (42.6 GB VRAM on one CMP 170HX):**
+> - **All-23-MoE-Layer Sharing (`Qwen -> Nemotron` on `zh`, `L1..L51`):** 100% pure routed-only MoE
+>   `moe_cum_all23_safe` reaches **`-0.0523 / -0.0552`** b/t (`-0.0595 / -0.0634` content; `resid_all23_safe`
+>   **`-0.0724 / -0.0705`** = 60% of logit bridge with zero dictionary), passes `DEFINITIVE_PARTNER_SHIFT = True`
+>   on BOTH `virgin_test` (360 NEW sources) and `std_eval` (64 sources; `+14σ` byte attraction, `8%` top-1 flip,
+>   `9.1%` partner adoption vs `3.1%` mean), and learns an uneven depth curve from symmetric `1.8%` init:
+>   `L1 = 0.015%`, peaking around attention #5 (`L34 = 12.0%`, `L36 = 13.2%`), `L47 = 4.5%`, and **`L51 = 0.002%`**
+>   (zero last-layer handover; causal depth-band ablation confirms early, mid, and late bands all contribute).
+> - **Second domain (`Qwen -> Nemotron` on `maths`, `probe_nq_maths2`):** `moe_cum_safe` `-0.0336 / -0.0201`
+>   (`moe_cum_content` `-0.0426`), `resid_safe` `-0.0523 / -0.0384`, `DEF_SHIFT = True` on `virgin_test` (200 NEW
+>   sources) with 97.5% exact-prefix cache hit.
+> - **Reverse direction (`Nemotron -> Qwen` on `de`, `probe_qn_de2`, 24 Qwen MoE layers `Q1..Q47` reading
+>   Nemotron's 100% routed-only MoE excluding shared expert):** `moe_cum_all22_nofinal_safe` (`Q1..Q45`) gets
+>   **`-0.0176 [-0.0280,-0.0069]`** virgin / **`-0.0089`** eval (`wr-base = +0.0015`) and passes
+>   **`DEFINITIVE_PARTNER_SHIFT = True`** on `virgin_test` (`adopt 5.85%` vs `3.09%` mean); `resid_all23_safe`
+>   gets **`-0.0323 / -0.0167`** and passes **`DEF_SHIFT = True` on BOTH splits**.
+> - **Live 30B+30B multi-token generation (`pilot_live_gen.py`, 42.6 GB VRAM):** `81.2%` (`26/32`) virgin `zh`
+>   rollouts diverge from solo Nemotron (`78.1%` vs `mean_donor`), producing fluent Chinese adopting Qwen's phrasing.
+> - **Rung 2 Direct Expert Calling (`xcall.py`, 2 isolated Qwen 4-bit MoE layers, zero Qwen backbone):**
+>   linearly mapped Nemotron states achieve **`86.8%` top-8 routing overlap** (14x chance) and `0.904` cosine with
+>   Qwen `L47` MoE, yet yield a clean NULL over `reader_only` / `shuffled_experts` — proving both MoEs need to run
+>   side-by-side across depth rather than bolting on isolated donor FFNs.
+> - **Next:** per-expert selection within a layer (choosing among the partner's 8 individual routed experts + IDs),
+>   simultaneous two-way live generation (`Qwen <-> Nemotron` both reading each other at once), and/or wiring the
+>   proven exact-prefix `cum_moe` + WP4 + `LayerSlotRouter` recipe into `HFFusedPair`. Always pin GPU 0 (`08:00.0`
+>   CMP 170HX, NEVER touch GPU 1 RTX 3060 Ti); `CUDA_VISIBLE_DEVICES=""` for CPU/pytest (`261+ passed`).
+
+**Older prompt (2026-11-29):**
 > Resume BLaMMoE: read docs/HANDOFF.md "START HERE", especially the 2026-11-29 code/ML review & repair
 > entry (plus Opus 5.5's 2nd opinion in `results/pilot_qn/opus55_review.md`). Short version: on the
 > existing cached 30B `probe_nq_zh2` features, (1) WP4 closed-form Ridge + CE refinement on post-norm
@@ -813,6 +845,33 @@ results in `results/toy_ab_gate/<unit>/fresh_{stale,fresh}_*.{json,log,pt}`.
     `wiki-zh#12233` (solo hallucinated `'公略师范学校'` → merged `'组建公略步兵学校，汪东兴任公略步兵学校政治部主任'`, Qwen `bpc 1.917 -> 0.772`).
 - Also added exact `qwen3_moe` reader support to `midprobe.py` (8/8 CPU tests passing, `< 1e-6` hook parity + strict
   prefix-honesty) and configured `probe_qn_de2` (`Nemotron -> Qwen` on `de`, 2,000 train sources) for bidirectional proof.
+
+**2026-11-30, Reverse-Direction Bidirectional Proof (`Nemotron -> Qwen` on German `de`, `probe_qn_de2`, `all_layers.json`, `all_layers_ablate.json`, `all_layers_shift.json`):**
+- Proved **true bidirectional** cross-architecture, cross-tokenizer routed-only MoE sharing: **24 evenly spaced frozen
+  30B Qwen MoE layers (`Q1, Q3, ..., Q47`)** reading **9 evenly spaced frozen 30B Nemotron MoE layers
+  (`N1, 6, 13, 20, 27, 34, 40, 45, 51`, 100% routed-only MoE strictly excluding Nemotron's shared expert per rule 8)**
+  on 2,000 German sources (`1,600 fit / 200 val / 200 untouched virgin_test` + `64 std_eval`; exact-prefix cache hit
+  `80.5%` train / `81.4%` eval). Note Nemotron's solo advantage on `de` is only `~0.02 bpc` (25x smaller than Qwen's
+  `+0.51 bpc` advantage on `zh`), making this a stringent stress test!
+- **CE & Definitive Partner-Shift results on `probe_qn_de2` (`virgin_test` base `2.4869` / `std_eval` base `2.2213`):**
+
+  | Variant | `virgin_test` `-base` | `-mean` | `wr-base` | `std_eval` `-base` | `DEF_SHIFT` (`vir`/`ev`) | `byte_net_m` (`vir`/`ev`) | `adopt_disagree` vs `mean` (`vir`/`ev`) |
+  |---|---|---|---|---|---|---|---|
+  | **`moe_cum_all22_nofinal_safe`** (100% MoE, Q1..45) | **`-0.0176 [-0.0280,-0.0069]`** | `-0.0197` | **`+0.0015`** | **`-0.0089 [-0.0149,-0.0031]`** | **True / False*** | **`+0.0014 / +0.0014`** | **`5.85%` vs `3.09%`** / `4.03%` vs `3.58%` |
+  | **`moe_cum_all23_safe`** (100% MoE, Q1..47) | **`-0.0150 [-0.0276,-0.0020]`** | `-0.0161` | **`+0.0031`** | **`-0.0075 [-0.0147,-0.0004]`** | False* / False* | **`+0.0012 / +0.0011`** | `5.53%` vs `3.58%` / `5.37%` vs `4.03%` |
+  | **`moe_cum_all23_content`** (100% MoE, Q1..47) | **`-0.0157 [-0.0295,-0.0021]`** | `-0.0178` | `+0.0131` | **`-0.0082 [-0.0157,-0.0007]`** | False* / False* | **`+0.0015 / +0.0016`** | `6.18%` vs `5.04%` / `6.15%` vs `5.59%` |
+  | **`resid_all23_safe`** (full resid, Q1..47) | **`-0.0323 [-0.0466,-0.0177]`** | `-0.0305` | **`-0.0028`** | **`-0.0167 [-0.0251,-0.0085]`** | **True / True** | **`+0.0026 / +0.0025`** | **`7.80%` vs `3.25%`** / **`7.38%` vs `3.80%`** |
+
+  (*Every routed-MoE variant passes `output_changed`, `partner_specific`, and strictly positive `byte_attr` /
+  `byte_net_m` at +4–8σ on BOTH splits; on the smaller 64-doc `std_eval` the noisy binary `top1_compat_gain` CI grazes 0.)
+- **Same emergent uneven depth curve in reverse (`Nemotron -> Qwen`):** early Qwen layers `Q1..Q17` slam near zero
+  (`0.01%–0.9%`), rising through mid-layers (`Q19=1.75%`, `Q23=4.25%`, `Q27=5.95%`) and late layers (`Q39=10.2%` resid,
+  `Q41=4.47%` MoE, `Q45=3.52%` switching cleanly from `N40 -> N51`), slamming 4.4x on wrong donors (`Q39: 10.2% -> 2.3%`).
+- Concrete German `virgin_test` flips under `moe_cum_all22_nofinal_safe` (100% routed-only Nemotron MoE, no final layer):
+  `...Schwimmfuß.\n\nSe`: Qwen solo/mean `'it'` → merged **`'h'`** matching Nemotron `'hens'` and ground truth `'h'`;
+  `...Brundtland-Berichts).`: Qwen solo/mean/truth `' Nach'` → merged **`' Die'`** matching Nemotron `' Die'`;
+  `...auf dem Kloster`: Qwen solo `'hof'` → merged **`'berg'`** matching Nemotron `'berg'`;
+  `...Hauptmann der Reserve.\n\n`: Qwen solo hallucinated `'Assistant'` → merged **`'Nach'`** matching Nemotron `'Nach'`.
 
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
