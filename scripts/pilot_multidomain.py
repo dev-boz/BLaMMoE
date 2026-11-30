@@ -138,7 +138,11 @@ def stage_collect(cfg: PilotConfig, out_dir: Path, plan: dict, reader: str, dono
         t0 = time.time()
         print(f"[collect] Loading reader ({reader}) for 5-domain train/val/sealed ({sum(split_lens.values())} pos)...", flush=True)
         stack = HFStack(load_quantized(cfg.models[reader], dev))
-        r_layers = list(stack.moe_blocks)[::r_stride]
+        all_moe = sorted(stack.moe.keys())
+        if r_stride > 1:
+            r_layers = sorted(set(all_moe[r_stride - 1::r_stride] + [all_moe[-1]]))
+        else:
+            r_layers = all_moe
         pad_r = pad_id(AutoTokenizer.from_pretrained(hf_id_of(cfg.models[reader])))
         vr = load_views(views_path(train_jl, reader))
         rows_r, pos_r, tgts_r = _window_inputs(all_wins, vr)
@@ -212,8 +216,7 @@ def stage_collect(cfg: PilotConfig, out_dir: Path, plan: dict, reader: str, dono
 
 def _seed_doc_ci(a_by_seed: list[torch.Tensor], b_by_seed: list[torch.Tensor], groups: list[str]) -> dict:
     """Paired seed+document bootstrap CI in bits/token across seeds."""
-    diff_s = torch.stack([(a - b) / LN2 for a, b in zip(a_by_seed, b_by_seed, strict=True)], dim=0)
-    return probe.seed_doc_bootstrap(diff_s, groups)
+    return probe.seed_doc_bootstrap(torch.stack(a_by_seed, dim=0), torch.stack(b_by_seed, dim=0), groups)
 
 
 def stage_train(cfg: PilotConfig, out_dir: Path, plan: dict, reader: str, donor: str, d_layers: list[int],
