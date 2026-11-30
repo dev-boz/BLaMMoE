@@ -58,49 +58,50 @@ and several agreeing counts for more than one strong reviewer.
 
 ## START HERE (next session, from 2026-11-30)
 
-**Prompt for the next session (2026-11-30):**
-> Resume BLaMMoE: read docs/HANDOFF.md entries for 2026-11-30. Short version: **Bidirectional, all-layer,
-> cross-architecture, cross-tokenizer routed-only MoE sharing between two frozen 30B MoEs from separate labs
-> (`Qwen3-30B-A3B` <-> `Nemotron-3-Nano-30B-A3B`) is now proved across 3 domains (`zh`, `maths`, `de`),
-> audited by independent Claude Opus 5.5 + Codex GPT reviews, causally ablated by depth band, certified by
-> 3-space partner-shift including `adopt_on_partner_wrong` (+5–7.5σ), verified zero-shot across all 5 eval
-> domains, and demonstrated in live 30B+30B greedy rollouts with current-position injection (42.6 GB VRAM):**
-> - **All-23-MoE-Layer Sharing (`Qwen -> Nemotron` on `zh`, `L1..L51`):** 100% pure routed-only MoE
->   `moe_cum_all23_safe` reaches **`-0.0523 / -0.0552`** b/t (`-0.0595 / -0.0634` content; `resid_all23_safe`
->   **`-0.0724 / -0.0705`** = 60% of logit bridge with zero dictionary), passes `DEFINITIVE_PARTNER_SHIFT = True`
->   on BOTH `virgin_test` (360 NEW sources) and `std_eval` (64 sources; `+14σ` byte attraction, `8%` top-1 flip,
->   `9.1%` partner adoption vs `3.1%` mean; **`adopt_on_partner_wrong` = `7.27% / 7.55%` vs `3.43% / 2.76%` mean,
->   +5.5σ**, proving partner pull even when Qwen disagrees with ground truth), with mid-layer hub `L20..L36`
->   carrying 87% of gain (`L34=12.0%`, `L36=13.2%`, `L1=0.015%`, `L51=0.002%`, `drop_final=0.0000`).
-> - **All-23-MoE-Layer Sharing (`Qwen -> Nemotron` on `maths`, `probe_nq_maths2`, 97.5% cache hit):**
->   `moe_cum_all23_safe` reaches **`-0.0662 [-0.0881,-0.0482]`** virgin / **`-0.0383`** eval (`-0.0777 / -0.0475`
->   content; `moe_single_all23_safe` `-0.0332 / -0.0145`; `resid_all23_safe` **`-0.0861 / -0.0680`**), **2x stronger**
->   than 3-layer sharing! Reveals a **domain-specific depth double-dissociation**: on `maths`, **`only_late (L38..L49)`
->   carries 74–90%** (`L47=16.37%`, `drop_late = +0.0415 / +0.0272`) vs `zh` peaking in `only_mid (L20..L36)`, while
->   BOTH shut `L1` (`0.01%`) and `L51` (`0.001%`, `drop_final=0.0000`).
-> - **Zero-Shot 5-Domain Cross-Domain Safety (`pilot_cross_domain.py`, `zh`-only trained router left ON across all 5
->   eval domains):** generalizes **zero-shot** with statistically significant transfer to **`maths` (`-0.0189` MoE /
->   `-0.0304` resid)**, **`de` (`-0.0175` resid)**, and **`code_repo` (`-0.0155` resid)**, with negligible cost on
->   English **`prose_2026`** (`+0.0069 [-0.0023,+0.0158]` CI crossing 0) and near-zero wrong-donor harm (`wr-base =
->   -0.0002..+0.0061`).
-> - **Reverse direction (`Nemotron -> Qwen` on `de`, `probe_qn_de2`, 24 Qwen MoE layers `Q1..Q47` reading
->   Nemotron's 100% routed-only MoE excluding shared expert):** `moe_cum_all22_nofinal_safe` (`Q1..Q45`) gets
->   **`-0.0176 [-0.0280,-0.0069]`** virgin / **`-0.0089`** eval (`wr-base = +0.0015`, `DEF_SHIFT = True` on virgin;
->   `std_eval` binary `top1_compat` CI grazes 0); `resid_all23_safe` gets **`-0.0323 / -0.0167`** (`DEF_SHIFT = True`
->   on BOTH splits).
-> - **Live 30B+30B greedy rollout with current-position injection (`pilot_live_gen.py`, 42.6 GB VRAM):** `81.2%`
->   (`26/32`) virgin `zh` rollouts diverge from solo Nemotron (`78.1%` vs `mean_donor`) with fluent Chinese (output
->   change clearly shown; partner-direction CIs cross 0 on N=32).
-> - **Isolated 2-layer FFN calling (`xcall.py`, 0.68 GB VRAM, zero Qwen backbone):** linear `W_in(x_L36) -> u_hat`
->   gives `86.8%` top-8 overlap and `0.904` cosine with Qwen `L47`, but this `x_l -> u_hat -> y_hat -> x_l` loop
->   without Qwen context yields a clean NULL over `reader_only_lin` and `shuffled_experts`.
-> - **Hardware (2× CMP 170HX now online!):** Always verify via `nvidia-smi` and set `CUDA_DEVICE_ORDER=PCI_BUS_ID`.
->   Current PCI map: **GPU 0 (`08:00.0`) = CMP 170HX (65 GB)**, **GPU 1 (`09:00.0`) = CMP 170HX (65 GB)**,
+**Prompt for the next session (2026-12-01):**
+> Resume BLaMMoE: read docs/HANDOFF.md entries for 2026-11-30 / 2026-12-01. Short version: **Unified,
+> bidirectional, all-layer, 5-domain (`en, code, maths, de, zh`) routed-only MoE sharing between two frozen
+> 30B MoEs from separate labs (`Qwen3-30B-A3B` <-> `Nemotron-3-Nano-30B-A3B`) is now proved across 3 seeds
+> on brand-new sealed sources with ZERO domain labels, cleared by every major control requested by independent
+> Claude Opus 5.5 + Codex GPT adversarial reviews, and demonstrated live across all 5 domains in both directions:**
+> - **Unified 5-Domain Bidirectional MoE Sharing (`multidomain_{nq,qn}`, 3 seeds, brand-new `sealed_test` + 6 eval
+>   domains incl. untouched `code_tf2026`, ZERO domain labels, 93.2–94.5% exact-prefix cache hit):**
+>   - Universal 5-domain WP4 ridge matches/beats single-domain ridges across all 5 domains (`1.00×–1.29×` `resid`).
+>   - **6/6-seed champion `moe_cum_noconf_safe` (100% routed MoE)** passes the 5-domain No-Harm Gate (`≤+0.005`)
+>     in **BOTH directions** with complementary specialization:
+>     - **`Q → N` (23 Nemotron MoE layers):** improves **ALL 5/5 sealed domains across 3/3 seeds** (macro `-0.0222`,
+>       worst `-0.0059` on `en`; `code -0.0205`, `maths -0.0250`, `de -0.0322`, `zh -0.0274`; `code_tf2026 -0.0187`;
+>       `resid_conf_safe` macro `-0.0346`). Passes **`DEF_SHIFT = True` pooled (`+10σ` byte attraction, `pw_adopt
+>       6.76%` vs `3.95%` mean)** and strictly positive `byte_net_m` on 5/5 sealed domains individually.
+>     - **Reverse `N → Q` (24 Qwen MoE layers, Nemotron shared expert excluded):** macro `-0.0070`, worst `+0.0012`;
+>       biggest win on **English `en` (`-0.0181 [-0.0308,-0.0068]`** across 3/3 seeds, `wr-base = +0.0004`!) + `de`
+>       (`-0.0092` sealed / `-0.0078` eval); passes **`DEF_SHIFT = True` on brand-new English `en`** (`adopt 9.33%`
+>       vs `4.44%`, `pw_adopt 6.90%`, +4.02% vs mean — **4th independent domain passing `DEF_SHIFT`: `zh, maths, de, en`!**)
+>       and strictly positive `byte_net_m` on 5/5 sealed domains individually.
+> - **All Critical Adversarial Audit Controls PASSED:**
+>   1. **`adopt_on_partner_wrong`** (partner ≠ ground truth): strictly >0 on `zh` (+5.5σ), `maths`, reverse `de`,
+>      AND pooled 5-domain `sealed_test` (`+2.81% [+1.28,+4.36]` MoE, `+4.08%` resid).
+>   2. **Exact Residual Decomposition (`embed + cum_attn + cum_moe == resid`, `<1e-10` identity):** `cum_moe` beats
+>      `cum_attn` by **2.9–3.2× (>6σ) on `zh`** (`-0.0513/-0.0596` vs `-0.0179/-0.0184`) and **1.8–2.1× (>4σ) on
+>      `maths`** (`-0.0681/-0.0385` vs `-0.0380/-0.0185`, `resid -0.0975`), while `embed` is a clean null on both.
+>   3. **Bidirectional Self-Donor & Capacity-Matched Constant-Adapter (`pilot_self_donor.py`):** self-donor recurrent
+>      lookahead is null (`-0.0004..-0.0052` virgin) across all 3 probes; real `moe_cum` beats both controls cleanly
+>      on `zh` (`-0.0488/-0.0532`, >7σ), `maths` (`-0.0652/-0.0349`, >6σ), and reverse `de` (`-0.0131` virgin).
+>   4. **3×5 Bidirectional Zero-Shot Cross-Domain Safety:** zero significant harm in any of the 15 cells across both
+>      directions, with positive zero-shot transfer in both directions.
+>   5. **3-Seed Additive Per-Expert Selection (`expert_select.json`, 24 active experts `Q35/Q41/Q47`):** discrete
+>      top-6 (`C2_sparse6 -0.0102/-0.0109`) keeps ~100% of 3-layer gain and passes causal hiding (`hide_top > hide_bot`)
+>      on both splits; honest finding: Qwen's native context-sensitive weights (`log w_c`) drive within-layer selection
+>      (`C4_shuf_w` halves eval gain; `C3_shuf_id = 0.000`), and `cum_moe` carries ~4× more signal than 3 single layers.
+> - **Live 5-Domain Bidirectional 30B↔30B Generation (`pilot_live_twoway.py`, 45.0 GB VRAM):** fluent multi-domain
+>   greedy rollouts (current-position injection) in BOTH directions (`moe_cum_noconf_safe`: `Q→N 76.7%` div solo,
+>   `N→Q 70.0%` div solo; Qwen automatically opens ~45% wider on `de`/`en` than `zh`/`maths` with zero labels).
+> - **Hardware (2× CMP 170HX):** Always verify via `nvidia-smi` and set `CUDA_DEVICE_ORDER=PCI_BUS_ID`:
+>   **GPU 0 (`08:00.0`) = CMP 170HX (65 GB)**, **GPU 1 (`09:00.0`) = CMP 170HX (65 GB)**,
 >   **GPU 2 (`42:00.0`) = desktop RTX 3060 Ti (8 GB — NEVER TOUCH GPU 2!)**. `CUDA_VISIBLE_DEVICES=""` for CPU/pytest.
-> - **Next:** finish `pilot_expert_select.py` (`cum_attn` vs `cum_moe` control + 3-seed write-to-write per-expert
->   selection + causal hiding + LOO Spearman), run `pilot_self_donor.py` (self-donor & capacity-matched constant
->   adapter controls), then build the **Unified 5-Domain Bidirectional Router (`en + code + maths + de + zh`)** on a
->   sealed test split with 3 seeds + simultaneous two-way live 30B↔30B fusion across both CMP cards.
+> - **Next:** (1) Independent Round-2 CPU gauntlet review of the unified 5-domain bidirectional milestone,
+>   (2) persistent fused-history multi-token generation / `HFFusedPair` integration (requiring float64 rule-7 audit),
+>   or (3) vertical cross-layer latent model / true two-way byte-PoE shared-stream generation across both CMP cards.
 
 **Older prompt (2026-11-29):**
 > Resume BLaMMoE: read docs/HANDOFF.md "START HERE", especially the 2026-11-29 code/ML review & repair
@@ -972,7 +973,12 @@ results in `results/toy_ab_gate/<unit>/fresh_{stale,fresh}_*.{json,log,pt}`.
     - **Definitive 3-Space Partner Shift on Unified 5-Domain `sealed_test` (`scripts/pilot_multidomain_shift.py`, `multidomain_{nq,qn}/multidomain_shift.json`):**
       - **`Q → N` (pooled 4,500 sealed pos, ZERO domain labels):** ALL 3 variants pass **`DEFINITIVE_PARTNER_SHIFT = True`** (`moe_cum_conf_safe`: `flip 3.96%`, `byte_net_m +0.0022 [+0.0019,+0.0026]` +12σ, `adopt 6.87%` vs `3.44%`, `pw_adopt 5.61%` vs `2.93%` `+2.68% [+1.44,+4.05]`; `moe_cum_noconf_safe`: `flip 4.56%`, `byte_net_m +0.0029`, `adopt 7.92%` vs `4.96%`, `pw_adopt 6.76%` vs `3.95%` `+2.81% [+1.28,+4.36]`; `resid_conf_safe`: `flip 5.60%`, `byte_net_m +0.0038`, `pw_adopt 7.53%` vs `3.44%` `+4.08%`). Strictly positive `byte_net_m` on **5/5 sealed domains individually** (`en, code, maths, de, zh`).
       - **Reverse `N → Q` (`moe_cum_noconf_safe`, 100% routed Nemotron MoE):** passes **`DEFINITIVE_PARTNER_SHIFT = True` on brand-new English `sealed_test [en]`** (`byte_net_m +0.0006 [+0.0003,+0.0008]`, `adopt 9.33%` vs `4.44%` mean, `pw_adopt 6.90%`, `+4.02%` vs mean — **4th independent domain to pass `DEFINITIVE_PARTNER_SHIFT`: `zh`, `maths`, `de`, `en`!**) and strictly positive `byte_net_m` on **5/5 sealed domains individually** (pooled `+0.0013 [+0.0010,+0.0015]`, +10σ).
-    - **Live 5-Domain Bidirectional 30B↔30B Generation (`scripts/pilot_live_twoway.py`, 45.00 GB VRAM for both 4-bit 30B MoEs + both unified routers):** `live_twoway_moe_cum_conf_safe.json` completed (`Q→N` `53.3%` div vs solo / `66.7%` vs mean; `N→Q` `56.7%` vs solo / `66.7%` vs mean; fluent zero-collapse multi-domain rollouts across `zh, maths, de, prose_2026, code_repo`); `live_twoway_moe_cum_noconf_safe.json` running now on GPU 0.
+    - **Live 5-Domain Bidirectional 30B↔30B Generation (`scripts/pilot_live_twoway.py`, 45.00 GB VRAM for both 4-bit 30B MoEs + both unified routers):**
+      - `live_twoway_moe_cum_conf_safe.json`: `Q→N` `53.3%` div solo / `66.7%` vs mean; `N→Q` `56.7%` div solo / `66.7%` vs mean.
+      - `live_twoway_moe_cum_noconf_safe.json` (6/6-seed champion): `Q→N` **`76.7%` (`23/30`) div solo** (`100%` on `code_repo`, `83.3%` on `de`/`prose_2026`, `66.7%` on `zh`, `50%` on `maths`; `63.3%` vs mean); `N→Q` **`70.0%` (`21/30`) div solo** (`63.3%` vs mean), with Qwen automatically opening ~45% wider on `de` (`0.294`) and `prose_2026` (`0.271`) than `zh` (`0.198`) and `maths` (`0.199`) with zero domain labels!
+  - **Second-Domain Residual Decomposition Replication (`probe_nq_maths2/expert_select/decomp_control.json`, late reasoning hub layers `L31,34,38,45,47`):**
+    - `virgin_test` / `std_eval`: **`cum_moe = -0.0681 / -0.0385`** vs `cum_attn = -0.0380 / -0.0185` vs `embed = -0.0060 / -0.0020` (null, crosses 0), `resid = -0.0975 / -0.0812`.
+    - **Paired `cum_moe − cum_attn`:** **`-0.0301 [-0.0451,-0.0153]`** virgin (1.8×, ~4σ) / **`-0.0200 [-0.0293,-0.0113]`** eval (2.1×, >4σ) — cleanly replicating the `zh` finding (2.9–3.2×, >6σ) on mathematical reasoning!
 
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
