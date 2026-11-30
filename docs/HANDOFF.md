@@ -780,6 +780,40 @@ results in `results/toy_ab_gate/<unit>/fresh_{stale,fresh}_*.{json,log,pt}`.
 - Note: Pure routed MoE across all 23 layers (`-0.0595 / -0.0634`) beats our earlier 3-layer full-residual router (`-0.0502 / -0.0535`),
   and `resid_all23_safe` reaches **`-0.0724`** (**60%** of the `-0.1205` spelling-dictionary logit bridge with zero dictionary and zero donor head).
 
+**2026-11-30, Rung 2 Direct Cross-Model Expert Calling (`blammoe/pilot/xcall.py`, `scripts/pilot_xcall.py`, `xcall/xcall.json`):**
+- Tested whether frozen Nemotron's mid-layer state (`L22, L36`) can directly invoke Qwen's actual frozen 4-bit 128-expert
+  blocks (`Q_L35, Q_L47`, extracted in just `0.68 GB VRAM`, **zero Qwen backbone**) via `W_in -> Qwen_MoE -> W_out`.
+- **Finding 1 (Geometric alignment is real):** A closed-form linear projection `W_in(x_L36) -> u_hat` (`val cos = 0.746`,
+  `R² = 0.370`) achieves **`86.8%` top-8 expert routing overlap** with Qwen's true backbone routing (**14x above 6.2% chance**,
+  `45.2%` exact top-1 match out of 128 experts) and **`0.904` cosine similarity** with Qwen's true `L47` MoE output
+  (`L22 -> Q35`: `72.7%` top-8 overlap, `44.1%` exact top-1, `y_hat cos = 0.354`).
+- **Finding 2 (Clean scientific NULL on isolated 2-layer FFN calling without Qwen's backbone):**
+  - On `virgin_test` / `std_eval`, `xcall_native` (`-0.0068 / -0.0009`) and `xcall_learned` (`-0.0052 / +0.0016`) do NOT
+    beat the matched-capacity `reader_only_lin` control (`-0.0070 / -0.0007`, contrast `+0.0001 / -0.0002`) or the
+    128-expert derangement control (`xcall_native_shuf = -0.0053 / -0.0012`), and fail `DEFINITIVE_PARTNER_SHIFT` (`DEF=False`).
+  - Even `xcall_native_oracle` (feeding Nemotron's `u_hat` into Qwen's **100% exact true backbone expert IDs**) only gets
+    `-0.0072 / -0.0028` — proving the bottleneck is NOT routing (`86.8%` overlap already!) but that Qwen's Chinese
+    knowledge is accumulated across 48 layers of its own Chinese-native processing, not stored in 2 isolated FFN lookups.
+  - Together with the All-23-Layer result (`-0.0523..-0.0634`, `DEF=True` +14σ), this validates the core BLaMMoE
+    dual-model architecture: both MoEs need to run side-by-side sharing routed experts across depth.
+
+**2026-11-30, Live 30B + 30B Multi-Token Autoregressive Fused Generation (`blammoe/pilot/live_gen.py`, `scripts/pilot_live_gen.py`, `all_layers/live_gen_moe_cum_all23_safe.json`):**
+- Loaded BOTH frozen 4-bit 30B MoE models (`Nemotron-3-Nano-30B` + `Qwen3-30B-A3B`) live together on GPU 0 alongside
+  our trained 23-layer routed-MoE router (`moe_cum_all23_safe`) + folded WP4 ridge maps in **42.62 GB VRAM** (out of 65 GB).
+- Generated free-running 28-token greedy continuations across **32 untouched `virgin_test` Chinese Wikipedia prompts**
+  under `solo_nemotron`, `merged_moe_all23` (100% pure routed MoE across all 23 layers), `mean_donor_control`, and `solo_qwen`:
+  - **Multi-token divergence:** **`81.2%` (`26/32`)** diverged from `solo_nemotron` (mean first diff tok = `10.7`,
+    mean char edit distance = **`0.344`**) and **`78.1%` (`25/32`)** diverged specifically from `mean_donor_control`
+    (mean edit = **`0.325`** vs `mean-vs-solo = 0.208` — 1.65x larger shift from live partner experts than constant mean).
+  - **Fluency & partner pull:** Completely fluent, coherent Chinese (`nem_bpc` diff `+0.027`, zero garbling/collapse)
+    while pulling mean Qwen `bits/char` of generated text downward (`solo 1.6564 -> mean 1.6231 -> merged 1.6058`,
+    `-0.0506 [-0.1775,+0.0595]` vs solo; `-0.0173 [-0.1097,+0.0719]` vs mean; `edit_to_qwen -0.0193 [-0.0460,+0.0049]`).
+  - Concrete live rollouts include `wiki-zh#15485` (Yoko Ono: solo `'啟了她的第一堂繪畫課'` → merged `'學，在一所美國學校就讀。1937年，小野一家回到日本'` matching Qwen's `'學'` at token 0 and ground truth `'1937年，小野一家'`),
+    `wiki-zh#10019` (metallurgy: solo `'，而非独立的热处理工艺'` → merged `'，而正火（德文：Normalisieren）是一种热处理工艺'` matching Qwen's `'，而...'` structure), and
+    `wiki-zh#12233` (solo hallucinated `'公略师范学校'` → merged `'组建公略步兵学校，汪东兴任公略步兵学校政治部主任'`, Qwen `bpc 1.917 -> 0.772`).
+- Also added exact `qwen3_moe` reader support to `midprobe.py` (8/8 CPU tests passing, `< 1e-6` hook parity + strict
+  prefix-honesty) and configured `probe_qn_de2` (`Nemotron -> Qwen` on `de`, 2,000 train sources) for bidirectional proof.
+
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
   it). Pick an off-the-shelf small MoE pair that fits the CMPs, verify the registry against the real

@@ -387,4 +387,105 @@ def test_collect_mid_states_only_and_fit_mid_ridge_multi_parity():
         assert torch.allclose(h_va @ W_eff + b_eff, p_ref, atol=1e-4)
 
 
+def test_qwen3_moe_reader_midprobe_and_midrouter_parity_and_causality():
+    """Verify reverse-direction (Nemotron -> Qwen) support: quantized Qwen3MoeForCausalLM
+    matches uncached full-prefix forward, backward gradients, multi-layer injections, and
+    midrouter evaluation to < 1e-6 and passes strict prefix-honesty."""
+    from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+    from blammoe.pilot import midrouter
+
+    torch.manual_seed(21)
+    qcfg = Qwen3MoeConfig(
+        vocab_size=97, hidden_size=32, intermediate_size=64, moe_intermediate_size=16,
+        num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2, head_dim=8,
+        num_experts=6, num_experts_per_tok=2, decoder_sparse_step=1, norm_topk_prob=True,
+        max_position_embeddings=64,
+    )
+    qm = Qwen3MoeForCausalLM(qcfg).double().eval()
+    for b in install_recording(qm).values():
+        b.quantize(16)
+        b.grouped = True
+    qstack = HFStack(qm)
+
+    g = torch.Generator().manual_seed(22)
+    rows = [
+        torch.randint(1, 97, (17,), generator=g).tolist(),
+        torch.randint(1, 97, (12,), generator=g).tolist(),
+    ]
+    pos = [[0, 4, 9, 14], [2, 8]]
+    tgts = [[rows[i][t + 1] for t in pos[i]] for i in range(2)]
+    layers = [1, 2]
+
+    got = midprobe.collect_mid_states_and_grads(qstack, rows, pos, tgts, layers, pad=0, batch_windows=2)
+    assert torch.allclose(got["solo_nats"], got["step_nats"], atol=1e-6)
+
+    idx = 0
+    for r, ps, ts in zip(rows, pos, tgts):
+        for t, tgt in zip(ps, ts):
+            ids = torch.tensor([r[:t + 1]], dtype=torch.long)
+            cap_x, cap_d, hooks = {}, {}, []
+            for l in layers:
+                def mk(li=l):
+                    def hk(_m, _i, out):
+                        cap_x[li] = out[0, t].detach().clone()
+                        d = torch.zeros_like(out[:, t:t + 1], requires_grad=True)
+                        cap_d[li] = d
+                        o = out.clone()
+                        o[:, t:t + 1] = o[:, t:t + 1] + d
+                        return o
+                    return hk
+                hooks.append(qm.model.layers[l].register_forward_hook(mk()))
+            logits = qm(ids, use_cache=False).logits[0, -1]
+            loss = F.cross_entropy(logits, torch.tensor(tgt))
+            rgs = torch.autograd.grad(loss, [cap_d[l] for l in layers])
+            for hk in hooks:
+                hk.remove()
+            assert abs(float(got["solo_nats"][idx]) - float(loss.detach())) < 1e-6
+            for l, rg in zip(layers, rgs):
+                assert torch.allclose(got["layers"][l]["x"][idx], cap_x[l], atol=1e-6)
+                assert torch.allclose(got["layers"][l]["grad"][idx], -rg[0, 0], atol=1e-6)
+            idx += 1
+
+    # Strict prefix-honesty on qwen3_moe
+    row0_alt = list(rows[0])
+    for k in range(pos[0][1] + 1, len(row0_alt)):
+        row0_alt[k] = 1 + (row0_alt[k] + 11) % 96
+    tgts_alt = [[tgts[0][0], tgts[0][1]] + [row0_alt[t + 1] for t in pos[0][2:]], tgts[1]]
+    got_alt = midprobe.collect_mid_states_and_grads(qstack, [row0_alt, rows[1]], pos, tgts_alt, layers, pad=0, batch_windows=2)
+    for j in (0, 1):
+        assert abs(float(got["solo_nats"][j]) - float(got_alt["solo_nats"][j])) == 0.0
+        for l in layers:
+            assert torch.equal(got["layers"][l]["x"][j], got_alt["layers"][l]["x"][j])
+            assert torch.equal(got["layers"][l]["grad"][j], got_alt["layers"][l]["grad"][j])
+
+    # Midrouter forward + backward parity on qwen3_moe
+    N = sum(len(p) for p in pos)
+    preds = {l: torch.randn(N, 2, 32, generator=g, dtype=torch.float64) for l in layers}
+    torch.manual_seed(23)
+    rtr = midrouter.MultiLayerMidRouter(layers, 32, n_slots=2, geom_only=False, d_proj=8, d_hidden=8, null_bias_init=0.4)
+    for l in layers:
+        with torch.no_grad():
+            rtr.routers[str(l)].slot_geom[-1].weight.normal_(0, 0.25)
+            rtr.routers[str(l)].gate_geom[-1].weight.normal_(0, 0.25)
+    nats, _ = midrouter.eval_mid_routers(qstack, {"r": rtr}, rows, pos, tgts, layers, {"r": preds}, pad=0, batch_windows=2)
+    # Check one position against naive hook
+    ids = torch.tensor([rows[0][:pos[0][2] + 1]], dtype=torch.long)
+    hooks = []
+    for ell in layers:
+        p_cur = preds[ell][2:3]
+        def mk(ell=ell, p_cur=p_cur):
+            def hk(_m, _i, out):
+                o = out.clone()
+                ho, _ = rtr.step_layer(ell, o[:, pos[0][2]], p_cur)
+                o[:, pos[0][2]] = ho
+                return o
+            return hk
+        hooks.append(qm.model.layers[ell].register_forward_hook(mk()))
+    with torch.no_grad():
+        lo = qm(ids, use_cache=False).logits[0, -1].double()
+    for hk in hooks:
+        hk.remove()
+    assert abs(float(nats["r"][2]) - float(F.cross_entropy(lo, torch.tensor(tgts[0][2])))) < 1e-6
+
+
 

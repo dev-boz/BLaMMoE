@@ -171,18 +171,20 @@ def _variant_specs(r_layers: list[int], p_wrong: float) -> list[tuple[str, str, 
 
 
 def _depth_bands(r_layers: list[int]) -> dict[str, list[int]]:
-    """Partition all 23 Nemotron MoE layers cleanly into early / mid / late / final bands."""
+    """Partition reader MoE layers cleanly into early / mid / late / final bands by relative depth."""
     final_l = r_layers[-1]
     body = r_layers[:-1]
+    denom = max(final_l, 1)
     return {
-        "early": [l for l in body if l <= 17],
-        "mid": [l for l in body if 18 <= l <= 36],
-        "late": [l for l in body if l >= 37],
+        "early": [l for l in body if l / denom <= 0.35],
+        "mid": [l for l in body if 0.35 < l / denom <= 0.72],
+        "late": [l for l in body if l / denom > 0.72],
         "final": [final_l],
     }
 
 
-def stage_collect(cfg: PilotConfig, spec, all_dir: Path, P: dict, d_layers: list[int], dev: torch.device) -> None:
+def stage_collect(cfg: PilotConfig, spec, all_dir: Path, P: dict, d_layers: list[int], dev: torch.device,
+                  *, reader_stride: int = 1) -> None:
     all_dir.mkdir(parents=True, exist_ok=True)
     reader_p = all_dir / "reader_all23.pt"
     donor_p = all_dir / "donor_all9.pt"
@@ -199,9 +201,13 @@ def stage_collect(cfg: PilotConfig, spec, all_dir: Path, P: dict, d_layers: list
 
     if need_reader:
         t0 = time.time()
-        print("[collect] Loading reader (Nemotron-30B) to capture ALL MoE layers...", flush=True)
+        print(f"[collect] Loading reader ({spec.reader}) to capture MoE layers (stride={reader_stride})...", flush=True)
         stack = HFStack(load_quantized(cfg.models[spec.reader], dev))
-        r_layers = sorted(stack.moe.keys())
+        all_moe = sorted(stack.moe.keys())
+        if reader_stride > 1:
+            r_layers = sorted(set(all_moe[reader_stride - 1::reader_stride] + [all_moe[-1]]))
+        else:
+            r_layers = all_moe
         tok_r = AutoTokenizer.from_pretrained(hf_id_of(cfg.models[spec.reader]))
         pad = pad_id(tok_r)
         tr_views = load_views(views_path(sp["train"][0], spec.reader))
@@ -655,6 +661,7 @@ def main() -> int:
     ap.add_argument("probe")
     ap.add_argument("--stage", choices=["collect", "train", "ablate", "shift", "all"], default="all")
     ap.add_argument("--donor-layers", default=",".join(map(str, DEFAULT_DONOR_LAYERS)))
+    ap.add_argument("--reader-stride", type=int, default=1)
     ap.add_argument("--steps", type=int, default=240)
     ap.add_argument("--batch-windows", type=int, default=8)
     ap.add_argument("--val-every", type=int, default=40)
@@ -681,7 +688,7 @@ def main() -> int:
     d_layers = [int(x) for x in args.donor_layers.split(",") if x.strip()]
 
     if args.stage in ("collect", "all"):
-        stage_collect(cfg, spec, all_dir, P, d_layers, dev)
+        stage_collect(cfg, spec, all_dir, P, d_layers, dev, reader_stride=args.reader_stride)
         if args.stage == "collect":
             return 0
 
