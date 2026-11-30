@@ -31,11 +31,10 @@ from transformers import AutoTokenizer
 
 from blammoe.models.hf_pair import HFStack
 from blammoe.models.loader import load_quantized
-from blammoe.pilot import live_gen, midrouter, multidomain as md
+from blammoe.pilot import live_gen, midrouter, multidomain as md, vocab_bridge as vb
 from blammoe.pilot.config import PilotConfig
 from scripts.pilot_all_layers import _stack_family_raw
 from scripts.pilot_probe import hf_id_of
-from scripts.pilot_probe_bridge import known_bytes
 
 
 def _load_direction_bundle(out_dir: Path, variant: str, dev_reader: torch.device) -> dict:
@@ -141,10 +140,12 @@ def main() -> int:
     print(f"[live_twoway] Loading Qwen3-30B on {dev_q} and Nemotron-3-Nano-30B on {dev_n}...", flush=True)
     tok_q = AutoTokenizer.from_pretrained(hf_id_of(cfg.models["q"]))
     tok_n = AutoTokenizer.from_pretrained(hf_id_of(cfg.models["n"]))
-    spell_q = [b or b"" for b in known_bytes(tok_q)]
-    spell_n = [b or b"" for b in known_bytes(tok_n)]
-    eos_q = {tok_q.eos_token_id} if tok_q.eos_token_id is not None else set()
-    eos_n = {tok_n.eos_token_id} if tok_n.eos_token_id is not None else set()
+    n_head_q = json.loads((Path(cfg.models["q"]) / "config.json").read_text())["vocab_size"]
+    n_head_n = json.loads((Path(cfg.models["n"]) / "config.json").read_text())["vocab_size"]
+    spell_q = vb.vocab_bytes(tok_q, n_head_q)
+    spell_n = vb.vocab_bytes(tok_n, n_head_n)
+    eos_q = {int(tok_q.eos_token_id)} if tok_q.eos_token_id is not None else set()
+    eos_n = {int(tok_n.eos_token_id)} if tok_n.eos_token_id is not None else set()
 
     q_stack = HFStack(load_quantized(cfg.models["q"], dev_q))
     n_stack = HFStack(load_quantized(cfg.models["n"], dev_n))
