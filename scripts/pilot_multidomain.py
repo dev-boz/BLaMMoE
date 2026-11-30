@@ -168,7 +168,8 @@ def stage_collect(cfg: PilotConfig, out_dir: Path, plan: dict, reader: str, dono
         stack = HFStack(load_quantized(cfg.models[donor], dev))
         pad_d = pad_id(tok_d)
         vd = load_views(views_path(train_jl, donor))
-        texts_tr = [json.loads(ln)["text"] for ln in train_jl.read_text().splitlines() if ln.strip()]
+        with train_jl.open() as f:
+            texts_tr = [json.loads(ln)["text"] for ln in f if ln.strip()]
         full_rows = [vd[r["window"]].ids for r in all_wins]
         win_of, pre_rows = [], []
         for wi, r in enumerate(all_wins):
