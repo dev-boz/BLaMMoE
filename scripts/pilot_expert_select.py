@@ -68,7 +68,9 @@ def _spearman(xs: list[float], ys: list[float]) -> float:
     return float((rx * ry).sum() / den) if den > 1e-12 else 0.0
 
 
-def stage_collect(cfg: PilotConfig, spec, exp_dir: Path, P: dict, dev: torch.device) -> None:
+def stage_collect(cfg: PilotConfig, spec, exp_dir: Path, P: dict, dev: torch.device,
+                  reader_layers: list[int] | None = None) -> None:
+    r_layers = list(reader_layers) if reader_layers else list(READER_HUB_LAYERS)
     exp_dir.mkdir(parents=True, exist_ok=True)
     rw_p = exp_dir / "reader_writes.pt"
     ds_p = exp_dir / "donor_slots3.pt"
@@ -78,13 +80,13 @@ def stage_collect(cfg: PilotConfig, spec, exp_dir: Path, P: dict, dev: torch.dev
     need_rw = True
     if rw_p.exists():
         hdr = torch.load(rw_p, map_location="cpu", weights_only=False)
-        if hdr.get("stamp", {}).get("plan_hash") == P["hash"]:
+        if hdr.get("stamp", {}).get("plan_hash") == P["hash"] and list(hdr.get("layers", [])) == r_layers:
             print(f"[collect] Using cached {rw_p}", flush=True)
             need_rw = False
         del hdr
     if need_rw:
         t0 = time.time()
-        print(f"[collect] Loading reader ({spec.reader}) to capture x + routed moe_write at {READER_HUB_LAYERS}...", flush=True)
+        print(f"[collect] Loading reader ({spec.reader}) to capture x + routed moe_write at {r_layers}...", flush=True)
         stack = HFStack(load_quantized(cfg.models[spec.reader], dev))
         pad = pad_id(AutoTokenizer.from_pretrained(hf_id_of(cfg.models[spec.reader])))
         tr_vr = load_views(views_path(sp["train"][0], spec.reader))
@@ -92,14 +94,14 @@ def stage_collect(cfg: PilotConfig, spec, exp_dir: Path, P: dict, dev: torch.dev
         tr_r, tr_p, tr_t = _window_inputs(tr_wins, tr_vr)
         ev_r, ev_p, ev_t = _window_inputs(ev_wins, ev_vr)
         tr_out = er.collect_reader_writes_and_states(
-            stack, tr_r, tr_p, tr_t, READER_HUB_LAYERS, pad, batch_windows=16, store_dtype=torch.bfloat16, progress_every=400
+            stack, tr_r, tr_p, tr_t, r_layers, pad, batch_windows=16, store_dtype=torch.bfloat16, progress_every=400
         )
         ev_out = er.collect_reader_writes_and_states(
-            stack, ev_r, ev_p, ev_t, READER_HUB_LAYERS, pad, batch_windows=16, store_dtype=torch.bfloat16, progress_every=32
+            stack, ev_r, ev_p, ev_t, r_layers, pad, batch_windows=16, store_dtype=torch.bfloat16, progress_every=32
         )
         torch.save({
             "stamp": {"plan_hash": P["hash"], "reader": spec.reader},
-            "layers": READER_HUB_LAYERS, "d": stack.d_model, "train": tr_out, "eval": ev_out,
+            "layers": r_layers, "d": stack.d_model, "train": tr_out, "eval": ev_out,
         }, rw_p)
         print(f"[collect] Saved {rw_p} in {time.time() - t0:.1f}s", flush=True)
         del stack, tr_out, ev_out
@@ -516,10 +518,12 @@ def main() -> int:
     ap.add_argument("config")
     ap.add_argument("probe")
     ap.add_argument("--stage", choices=["collect", "decomp", "select", "all"], default="all")
+    ap.add_argument("--reader-layers", default=",".join(str(x) for x in READER_HUB_LAYERS))
     ap.add_argument("--steps", type=int, default=360)
     ap.add_argument("--decomp-steps", type=int, default=240)
     ap.add_argument("--seeds", default="0,1,2")
     args = ap.parse_args()
+    r_layers = [int(x) for x in args.reader_layers.split(",") if x.strip()]
 
     t0 = time.time()
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -531,7 +535,7 @@ def main() -> int:
     _check_data(cfg, spec, P)
 
     if args.stage in ("collect", "all"):
-        stage_collect(cfg, spec, exp_dir, P, dev)
+        stage_collect(cfg, spec, exp_dir, P, dev, reader_layers=r_layers)
         if args.stage == "collect":
             return 0
 
