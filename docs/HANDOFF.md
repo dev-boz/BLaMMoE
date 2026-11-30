@@ -714,6 +714,36 @@ results in `results/toy_ab_gate/<unit>/fresh_{stale,fresh}_*.{json,log,pt}`.
   `經過 \n順`: solo `'利'` → merged `'治'` = Qwen `'治'`; `軟式`: solo broken byte → merged `'網'` = Qwen `'網'`;
   `|bgcolor=...||`: solo `'比'` → merged `'bg'` = prefix of Qwen `'bgcolor'`).
 
+**2026-11-30, second-domain (`maths`) replication (`probe_nq_maths2`, 2,000 train sources = 20,000 pos → 1,600 fit / 200 val / 200 untouched `virgin_test` + 64 `std_eval` = 3,072 pos):**
+- Exact-prefix cache hit rate on `maths` is **97.5%** train (`tail = 2.5%`) and **97.9%** eval (`tail = 2.1%`) — confirming
+  fresh causal partner states require almost zero extra prefill compute on structured technical text.
+- **CE results (`virgin_test` base `1.7512` / `std_eval` base `1.6629`, fixed stacks `-0.0290 / -0.0209` MoE, `-0.0354 / -0.0343` resid):**
+
+  | Variant | `virgin_test` `-base` | `-mean` | `wr-base` | `vs_fixed` | `std_eval` `-base` | `-mean` | `wr-base` |
+  |---|---|---|---|---|---|---|---|
+  | **`moe_cum_content`** (100% MoE) | **`-0.0426 [-0.0596,-0.0262]`** | `-0.0538` | `+0.0543` | **`-0.0136 [-0.0249,-0.0030]`** | **`-0.0228 [-0.0333,-0.0121]`** | `-0.0353` | `+0.0607` |
+  | **`moe_cum_safe`** (100% MoE) | **`-0.0336 [-0.0482,-0.0202]`** | `-0.0347` | **`+0.0040`** | `-0.0046 [-0.0155,+0.0048]` | **`-0.0201 [-0.0288,-0.0113]`** | `-0.0194` | **`+0.0043`** |
+  | **`resid_content`** | **`-0.0520 [-0.0697,-0.0348]`** | `-0.0577` | `+0.0467` | **`-0.0166 [-0.0281,-0.0060]`** | **`-0.0370 [-0.0520,-0.0235]`** | `-0.0498` | `+0.0633` |
+  | **`resid_safe`** | **`-0.0523 [-0.0713,-0.0345]`** | `-0.0597` | `+0.0229` | **`-0.0170 [-0.0281,-0.0065]`** | **`-0.0384 [-0.0534,-0.0243]`** | `-0.0447` | `+0.0240` |
+
+- **Definitive partner-shift results on `probe_nq_maths2`:**
+  - On `virgin_test` (200 untouched `maths` sources): BOTH **`moe_cum_safe` (100% routed MoE)** and **`resid_safe`** pass
+    **`DEFINITIVE_PARTNER_SHIFT = True`** across all 3 spaces:
+    - `moe_cum_safe`: `JS=0.0038`, `top1_flip=3.15%`, `byte_attr=+0.0023 [+0.0013,+0.0034]` (`net_vs_mean=+0.0022 [+0.0014,+0.0031]`),
+      `top1_compat_gain=+0.65% [+0.05,+1.25]`, `adopt_disagree=5.93%` vs `3.09%` mean / `4.12%` wrong (`+2.84% [+1.06,+4.85]` vs mean).
+    - `resid_safe`: `JS=0.0074`, `top1_flip=4.95%`, `byte_attr=+0.0038 [+0.0023,+0.0053]` (`net_vs_mean=+0.0040 [+0.0029,+0.0052]`),
+      `top1_compat_gain=+1.00% [+0.25,+1.75]`, **`adopt_disagree=10.05%`** vs `6.19%` mean / `7.47%` wrong (`+3.87% [+1.48,+6.40]` vs mean).
+  - On `std_eval` (64 `maths` sources): ALL 4 content/safe routers pass `output_changed=True`, `partner_specific=True`,
+    AND strictly positive `byte_attr` / `net_vs_mean` (`+0.0013..+0.0037`, +4–7σ) and higher `adopt_disagree` than `mean`
+    (`5.19% vs 3.98%` `moe_cum_safe`, `9.00% vs 7.61%` `resid_safe`); the binary `top1_compat_gain` CI grazes 0 on 64 docs
+    because math `base=1.66` has far fewer solo-disagree tokens (`578 / 3072 = 18.8%`).
+  - Concrete `virgin_test` flips under `moe_cum_safe` include pure partner-following flips even when wrong vs ground truth
+    (e.g. `bc = dde`: solo/true/mean `'.ic'` → merged `'.D'` matching Qwen `'.Dir'`; `1. x^5< X^3\n2. X^4`: solo/mean `'<'` →
+    merged `'+'` = Qwen `'+'`; `Euler path.`: solo/mean `' An'` → merged `' The'` = Qwen `' The'`; `dt$\n•`: solo/mean `'\n\n'` →
+    merged `' I'` = Qwen `' I'`, `JS=0.571`, gates `0.36/0.41/0.90`).
+  - Same diagonal depth routing (`L24 -> Q35`, `L38 -> Q47`), difficulty gating (`corr = +0.17..+0.27`), and wrong-donor
+    self-protection (`moe_cum_safe` cuts wrong-donor harm 13.5x from `+0.0543 -> +0.0040`) emerged spontaneously on `maths`.
+
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for
   it). Pick an off-the-shelf small MoE pair that fits the CMPs, verify the registry against the real
