@@ -233,50 +233,73 @@ def stage_decomp(cfg: PilotConfig, spec, exp_dir: Path, P: dict, stack: HFStack,
     del RW, DS
     gc.collect()
 
-    print(f"\n[decomp] Training cum_moe vs cum_attn vs embed vs resid (p_wrong=0.15, {args.decomp_steps} steps, 5 hub layers)...", flush=True)
-    torch.manual_seed(0)
-    routers = {}
-    for fam in fams:
-        rtr = midrouter.MultiLayerMidRouter(
-            r_layers, d_model, n_slots=projs[fam]["fit"].H.shape[1],
-            geom_only=False, d_proj=16, dropout=0.15, null_bias_init=2.8,
-        )
-        rtr.set_x_rms(x_fit_l)
-        routers[fam] = rtr
-    midrouter.train_mid_routers(
-        stack, routers,
-        fit_r, fit_p, fit_t, {f: projs[f]["fit"] for f in fams},
-        va_r, va_p, va_t, {f: projs[f]["va"] for f in fams},
-        r_layers, pad, steps=args.decomp_steps, batch_windows=10, val_batch_windows=10,
-        lr=2e-3, geom_lr_mult=8.0, weight_decay=0.08, warmup=20, val_every=60, seed=0,
-        p_wrong={f: 0.15 for f in fams},
-    )
-
-    out = {"reader_layers": r_layers, "donor_layers": d_layers, "ridge_val_r2": r2_sum, "splits": {}}
-    for sp_name, wins_s, rs, ps, ts, srcs, cls, pref in [
+    seeds = [int(s) for s in args.seeds.split(",") if s.strip()]
+    print(f"\n[decomp] Training cum_moe vs cum_attn vs embed vs resid (p_wrong=0.15, {args.decomp_steps} steps, seeds={seeds}, 5 hub layers)...", flush=True)
+    split_specs = [
         ("virgin_test", vir_wins, vir_r, vir_p, vir_t, vir_srcs, vir_cl, "vir"),
         ("std_eval", ev_wins, ev_r, ev_p, ev_t, ev_srcs, ev_cl, "ev"),
-    ]:
-        bw = _auto_bw(wins_s, max_samples=120)
-        rm, pm = {}, {}
+    ]
+    nats_acc = {sp_name: {f"{fam}{suf}": [] for fam in fams for suf in ("", "_mn", "_wr")} for sp_name, *_ in split_specs}
+    open_acc = {sp_name: {fam: [] for fam in fams} for sp_name, *_ in split_specs}
+    base_by_sp = {}
+
+    for sd in seeds:
+        print(f"  [decomp seed {sd}]", flush=True)
+        torch.manual_seed(sd)
+        routers = {}
         for fam in fams:
-            for suf, pk in (("", f"{pref}_ok"), ("_mn", f"{pref}_mn"), ("_wr", f"{pref}_wr")):
-                rm[f"{fam}{suf}"] = routers[fam]
-                pm[f"{fam}{suf}"] = projs[fam][pk]
-        nats, ws = midrouter.eval_mid_routers(stack, rm, rs, ps, ts, r_layers, pm, pad, batch_windows=bw, cond_batch=6)
-        base_n = nats["base"]
+            rtr = midrouter.MultiLayerMidRouter(
+                r_layers, d_model, n_slots=projs[fam]["fit"].H.shape[1],
+                geom_only=False, d_proj=16, dropout=0.15, null_bias_init=2.8,
+            )
+            rtr.set_x_rms(x_fit_l)
+            routers[fam] = rtr
+        midrouter.train_mid_routers(
+            stack, routers,
+            fit_r, fit_p, fit_t, {f: projs[f]["fit"] for f in fams},
+            va_r, va_p, va_t, {f: projs[f]["va"] for f in fams},
+            r_layers, pad, steps=args.decomp_steps, batch_windows=10, val_batch_windows=10,
+            lr=2e-3, geom_lr_mult=8.0, weight_decay=0.08, warmup=20, val_every=60, seed=sd,
+            p_wrong={f: 0.15 for f in fams},
+        )
+        for sp_name, wins_s, rs, ps, ts, srcs, cls, pref in split_specs:
+            bw = _auto_bw(wins_s, max_samples=120)
+            rm, pm = {}, {}
+            for fam in fams:
+                for suf, pk in (("", f"{pref}_ok"), ("_mn", f"{pref}_mn"), ("_wr", f"{pref}_wr")):
+                    rm[f"{fam}{suf}"] = routers[fam]
+                    pm[f"{fam}{suf}"] = projs[fam][pk]
+            nats, ws = midrouter.eval_mid_routers(stack, rm, rs, ps, ts, r_layers, pm, pad, batch_windows=bw, cond_batch=6)
+            if sp_name not in base_by_sp:
+                base_by_sp[sp_name] = nats["base"]
+            for fam in fams:
+                for suf in ("", "_mn", "_wr"):
+                    nats_acc[sp_name][f"{fam}{suf}"].append(nats[f"{fam}{suf}"])
+                open_acc[sp_name][fam].append(sum(1.0 - float(ws[fam][l][:, 0].mean()) for l in r_layers))
+
+    out = {"reader_layers": r_layers, "donor_layers": d_layers, "seeds": seeds, "ridge_val_r2": r2_sum, "splits": {}}
+    for sp_name, wins_s, rs, ps, ts, srcs, cls, pref in split_specs:
+        base_n = base_by_sp[sp_name]
+        base_s = torch.stack([base_n] * len(seeds), dim=0)
         sp_out = {"base_bits": float((base_n / LN2).mean()), "families": {}, "contrasts": {}}
-        print(f"\n=== RESIDUAL DECOMPOSITION CONTROL ({sp_name}, base={sp_out['base_bits']:.4f} b/t) ===", flush=True)
+        print(f"\n=== RESIDUAL DECOMPOSITION CONTROL ({sp_name}, seeds={seeds}, base={sp_out['base_bits']:.4f} b/t) ===", flush=True)
         for fam in fams:
-            c_b = probe.seed_doc_bootstrap(nats[fam][None], base_n[None], srcs)
-            c_m = probe.seed_doc_bootstrap(nats[fam][None], nats[f"{fam}_mn"][None], srcs)
-            c_w = probe.seed_doc_bootstrap(nats[f"{fam}_wr"][None], base_n[None], cls)
-            op = sum(1.0 - float(ws[fam][l][:, 0].mean()) for l in r_layers)
+            ok_s = torch.stack(nats_acc[sp_name][fam], dim=0)
+            mn_s = torch.stack(nats_acc[sp_name][f"{fam}_mn"], dim=0)
+            wr_s = torch.stack(nats_acc[sp_name][f"{fam}_wr"], dim=0)
+            c_b = probe.seed_doc_bootstrap(ok_s, base_s, srcs)
+            c_m = probe.seed_doc_bootstrap(ok_s, mn_s, srcs)
+            c_w = probe.seed_doc_bootstrap(wr_s, base_s, cls)
+            op = sum(open_acc[sp_name][fam]) / len(seeds)
             sp_out["families"][fam] = {"ok-base": c_b, "ok-mean": c_m, "wr-base": c_w, "open_sum": round(op, 4)}
             print(f"  {fam:10s}: -base={c_b['diff']:+.4f} [{c_b['lo']:+.4f},{c_b['hi']:+.4f}] | "
                   f"-mean={c_m['diff']:+.4f} | wr-base={c_w['diff']:+.4f} | open_sum={op:.3f}", flush=True)
         for a, b in (("cum_moe", "cum_attn"), ("cum_moe", "embed"), ("cum_attn", "embed"), ("resid", "cum_moe")):
-            ci = probe.seed_doc_bootstrap(nats[a][None], nats[b][None], srcs)
+            ci = probe.seed_doc_bootstrap(
+                torch.stack(nats_acc[sp_name][a], dim=0),
+                torch.stack(nats_acc[sp_name][b], dim=0),
+                srcs,
+            )
             sp_out["contrasts"][f"{a}_minus_{b}"] = ci
             print(f"  CONTRAST {a:8s} - {b:8s}: {ci['diff']:+.4f} [{ci['lo']:+.4f},{ci['hi']:+.4f}]", flush=True)
         out["splits"][sp_name] = sp_out

@@ -16,6 +16,7 @@ Runs BOTH frozen models (donor e.g. Qwen3-30B + receiver e.g. Nemotron-30B) live
 from __future__ import annotations
 
 import codecs
+import contextlib
 import math
 from typing import Sequence
 
@@ -72,67 +73,77 @@ def donor_live_features(
     donor_layers: Sequence[int],
     family: str = "moe_cum",
     return_conf: bool = False,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    return_logits: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, ...]:
     """Run ``donor_stack`` causally on ``q_ids`` (``batch=1``) and return the last-token donor
     feature stack ``[1, K, d_donor]`` for ``family`` (``moe_cum``, ``moe_single``, or ``resid``).
     When ``return_conf=True``, also returns causal 3-dim partner confidence
-    ``[1, 3]`` = ``[entropy_bits, max_prob, top1_minus_top2_prob]``."""
+    ``[1, 3]`` = ``[entropy_bits, max_prob, top1_minus_top2_prob]``.
+    When ``return_logits=True``, also returns the clean solo next-token logits ``[V]`` from the
+    exact same forward pass (zero extra backbone compute)."""
     dev = next(donor_stack.lm.parameters()).device
     d_layers = list(donor_layers)
     layer_set = set(d_layers)
-    x = torch.tensor([q_ids], dtype=torch.long, device=dev)
-    valid = torch.ones_like(x, dtype=torch.bool)
+    with torch.cuda.device(dev) if dev.type == "cuda" else contextlib.nullcontext():
+        x = torch.tensor([q_ids], dtype=torch.long, device=dev)
+        valid = torch.ones_like(x, dtype=torch.bool)
 
-    last_moe: dict[int, torch.Tensor] = {}
-    hooks = []
-    if family in ("moe_cum", "moe_single"):
-        for li, moe in donor_stack.moe.items():
-            def _mk(layer_i, moe_mod):
-                def _hk(_m, inp, out):
-                    routed = out[0, -1]
-                    if moe_mod.shared is not None:
-                        routed = routed - moe_mod.shared(inp[0][0, -1])
-                    last_moe[layer_i] = routed.detach()
-                return _hk
-            hooks.append(moe.register_forward_hook(_mk(li, moe)))
+        last_moe: dict[int, torch.Tensor] = {}
+        hooks = []
+        if family in ("moe_cum", "moe_single"):
+            for li, moe in donor_stack.moe.items():
+                def _mk(layer_i, moe_mod):
+                    def _hk(_m, inp, out):
+                        routed = out[0, -1]
+                        if moe_mod.shared is not None:
+                            routed = routed - moe_mod.shared(inp[0][0, -1])
+                        last_moe[layer_i] = routed.detach()
+                    return _hk
+                hooks.append(moe.register_forward_hook(_mk(li, moe)))
 
-    captured: dict[int, torch.Tensor] = {}
-    try:
-        h, ctx = donor_stack.start(x, valid)
-        cum = torch.zeros(donor_stack.d_model, dtype=torch.float32, device=dev)
-        for li in range(donor_stack.n_blocks):
-            h = donor_stack.block(li, h, ctx)
-            if li in last_moe:
-                routed_l = last_moe.pop(li)
-                cum = cum + routed_l.float()
-            if li in layer_set:
-                if family == "moe_cum":
-                    captured[li] = cum.clone()
-                elif family == "moe_single":
-                    captured[li] = routed_l.float()
-                elif family == "resid":
-                    captured[li] = h[0, -1].float()
-                else:
-                    raise ValueError(f"unknown family {family!r}")
-        if family == "resid":
-            captured[d_layers[-1]] = donor_stack.final_norm(h[0, -1]).float()
-        conf = None
-        if return_conf:
-            logits = donor_stack.head(h[0, -1]).float()
-            log_p = F.log_softmax(logits, dim=-1)
-            p = log_p.exp()
-            ent_bits = -(p * log_p).sum() / LN2
-            top2 = torch.topk(p, k=min(2, p.shape[-1])).values
-            max_p = top2[0]
-            margin = (top2[0] - top2[1]) if top2.shape[0] >= 2 else top2[0]
-            conf = torch.stack([ent_bits, max_p, margin]).unsqueeze(0)  # [1, 3]
-    finally:
-        for hk in hooks:
-            hk.remove()
-    cols = [captured[l] for l in d_layers]
-    H_out = torch.stack(cols, dim=0).unsqueeze(0)  # [1, K, d_donor]
+        captured: dict[int, torch.Tensor] = {}
+        try:
+            h, ctx = donor_stack.start(x, valid)
+            cum = torch.zeros(donor_stack.d_model, dtype=torch.float32, device=dev)
+            for li in range(donor_stack.n_blocks):
+                h = donor_stack.block(li, h, ctx)
+                if li in last_moe:
+                    routed_l = last_moe.pop(li)
+                    cum = cum + routed_l.float()
+                if li in layer_set:
+                    if family == "moe_cum":
+                        captured[li] = cum.clone()
+                    elif family == "moe_single":
+                        captured[li] = routed_l.float()
+                    elif family == "resid":
+                        captured[li] = h[0, -1].float()
+                    else:
+                        raise ValueError(f"unknown family {family!r}")
+            if family == "resid":
+                captured[d_layers[-1]] = donor_stack.final_norm(h[0, -1]).float()
+            conf = None
+            logits_out = None
+            if return_conf or return_logits:
+                logits_out = donor_stack.head(h[0, -1]).float()
+                if return_conf:
+                    log_p = F.log_softmax(logits_out, dim=-1)
+                    p = log_p.exp()
+                    ent_bits = -(p * log_p).sum() / LN2
+                    top2 = torch.topk(p, k=min(2, p.shape[-1])).values
+                    max_p = top2[0]
+                    margin = (top2[0] - top2[1]) if top2.shape[0] >= 2 else top2[0]
+                    conf = torch.stack([ent_bits, max_p, margin]).unsqueeze(0)  # [1, 3]
+        finally:
+            for hk in hooks:
+                hk.remove()
+        cols = [captured[l] for l in d_layers]
+        H_out = torch.stack(cols, dim=0).unsqueeze(0)  # [1, K, d_donor]
+    if return_conf and return_logits:
+        return H_out, conf, logits_out
     if return_conf:
         return H_out, conf
+    if return_logits:
+        return H_out, logits_out
     return H_out
 
 
@@ -151,26 +162,27 @@ def receiver_step_logits(
     on the final position ``-1`` (strictly causal: earlier positions are untouched).
     Returns ``(next_token_logits [V] fp32, open_gate_by_layer)``."""
     dev = next(reader_stack.lm.parameters()).device
-    x = torch.tensor([r_ids], dtype=torch.long, device=dev)
-    valid = torch.ones_like(x, dtype=torch.bool)
-    h, ctx = reader_stack.start(x, valid)
-    gates_open: dict[int, float] = {}
-    H_d = None if donor_H is None else donor_H.to(device=dev, dtype=h.dtype)
-    eg_d = None if extra_gate is None else extra_gate.to(device=dev, dtype=torch.float32)
+    with torch.cuda.device(dev) if dev.type == "cuda" else contextlib.nullcontext():
+        x = torch.tensor([r_ids], dtype=torch.long, device=dev)
+        valid = torch.ones_like(x, dtype=torch.bool)
+        h, ctx = reader_stack.start(x, valid)
+        gates_open: dict[int, float] = {}
+        H_d = None if donor_H is None else donor_H.to(device=dev, dtype=h.dtype)
+        eg_d = None if extra_gate is None else extra_gate.to(device=dev, dtype=torch.float32)
 
-    for li in range(reader_stack.n_blocks):
-        h = reader_stack.block(li, h, ctx)
-        if router is not None and router.is_layer_active(li):
-            assert H_d is not None and W_eff is not None and b_eff is not None
-            Wl = W_eff[li].to(device=dev, dtype=h.dtype)
-            bl = b_eff[li].to(device=dev, dtype=h.dtype)
-            preds_l = torch.einsum("mkd,kdo->mko", H_d, Wl) + bl[None, :, :]  # [1, K, D]
-            h_last = h[:, -1, :]  # [1, D]
-            h_new, w = router.step_layer(li, h_last, preds_l, extra_gate=eg_d)
-            h = h.clone()
-            h[:, -1, :] = h_new
-            gates_open[li] = round(1.0 - float(w[0, 0]), 4)
-    logits = reader_stack.head(h[0, -1]).float()
+        for li in range(reader_stack.n_blocks):
+            h = reader_stack.block(li, h, ctx)
+            if router is not None and router.is_layer_active(li):
+                assert H_d is not None and W_eff is not None and b_eff is not None
+                Wl = W_eff[li].to(device=dev, dtype=h.dtype)
+                bl = b_eff[li].to(device=dev, dtype=h.dtype)
+                preds_l = torch.einsum("mkd,kdo->mko", H_d, Wl) + bl[None, :, :]  # [1, K, D]
+                h_last = h[:, -1, :]  # [1, D]
+                h_new, w = router.step_layer(li, h_last, preds_l, extra_gate=eg_d)
+                h = h.clone()
+                h[:, -1, :] = h_new
+                gates_open[li] = round(1.0 - float(w[0, 0]), 4)
+        logits = reader_stack.head(h[0, -1]).float()
     return logits, gates_open
 
 

@@ -160,11 +160,13 @@ class ByteModelCursor:
         *,
         max_beams: int = 4,
         min_exact_prob: float = 1e-12,
+        rel_beam_log_thresh: float | None = None,
     ):
         self.vidx = vocab_index
         self.step_fn = step_fn
         self.max_beams = max_beams
         self.min_exact_prob = min_exact_prob
+        self.rel_beam_log_thresh = rel_beam_log_thresh
         self._prob_cache: dict[tuple[int, ...], torch.Tensor] = {}
         self._fb_cache: dict[tuple[int, ...], torch.Tensor] = {}
         # Active beams: list of (ids_tuple, log_weight, rem_bytes)
@@ -184,8 +186,15 @@ class ByteModelCursor:
         self._get_probs(ids_t)
         return self._fb_cache[ids_t]
 
-    def _expand_exact(self) -> list[tuple[tuple[int, ...], float, bytes]]:
-        """Return current beams PLUS any newly committed exact-token beams where ``rem == spell[v]``."""
+    def _expand_exact(self) -> tuple[list[tuple[tuple[int, ...], float, bytes]], list[tuple[tuple[int, ...], float, bytes]]]:
+        """Return ``(kept_beams, all_beams)`` where each beam is ``(ids_t, lw, rem)``.
+
+        Scores every branch by its **exact marginal log-probability** ``sc`` (apples-to-apples!):
+        - Closed branch ``(ids + (tid,), lw + log p(tid), b"")``: ``sc = lw + log p(tid)``
+        - Open branch ``(ids, lw, rem)`` strictly continuing ``rem``: ``sc = lw + log m_cont(rem)``
+        This prevents open beams' un-normalized ``lw`` from ever pruning valid closed tokens, while
+        keeping ``all_beams`` as a zero-extra-forward fallback if an unexpected byte breaks all open
+        prefixes."""
         merged: dict[tuple[tuple[int, ...], bytes], float] = {}
 
         def _add(key: tuple[tuple[int, ...], bytes], lw: float) -> None:
@@ -210,14 +219,43 @@ class ByteModelCursor:
                         if pt > self.min_exact_prob:
                             _add((ids_t + (tid,), b""), lw + math.log(pt))
 
-        items = [(k[0], v, k[1]) for k, v in merged.items()]
-        items.sort(key=lambda x: x[1], reverse=True)
-        return items[: self.max_beams]
+        scored: list[tuple[float, tuple[int, ...], float, bytes]] = []
+        for (ids_t, rem), lw in merged.items():
+            if not rem:
+                sc = lw
+            else:
+                probs = self._get_probs(ids_t)
+                m_cont = float(self.vidx.continuation_byte_probs(probs, rem).sum())
+                if m_cont <= 0.0:
+                    continue
+                sc = lw + math.log(m_cont)
+            scored.append((sc, ids_t, lw, rem))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        all_items = [(ids_t, lw, rem) for _, ids_t, lw, rem in scored]
+        if self.rel_beam_log_thresh is not None and scored:
+            best_sc = scored[0][0]
+            kept_scored = [x for x in scored if x[0] >= best_sc - self.rel_beam_log_thresh]
+        else:
+            kept_scored = scored
+        kept_list = list(kept_scored[: self.max_beams])
+        # Guarantee at least one closed beam (rem == b"") whenever ANY exact match exists in scored,
+        # so next_byte_probs() ALWAYS assigns valid probability mass to tokens starting after rem!
+        if scored and not any(x[3] == b"" for x in kept_list):
+            for x in scored:
+                if x[3] == b"":
+                    if len(kept_list) >= self.max_beams and len(kept_list) > 1:
+                        kept_list[-1] = x
+                    else:
+                        kept_list.append(x)
+                    break
+        kept_items = [(ids_t, lw, rem) for _, ids_t, lw, rem in kept_list]
+        return kept_items, all_items
 
     def next_byte_probs(self) -> torch.Tensor:
         """Exact normalized 256-way next-byte distribution ``P(next_byte = b | emitted_bytes)``."""
-        expanded = self._expand_exact()
+        expanded, expanded_all = self._expand_exact()
         self._last_expanded = expanded
+        self._last_expanded_all = expanded_all
         if not expanded:
             return torch.full((256,), 1.0 / 256.0, dtype=torch.float64)
         max_lw = max(lw for _, lw, _ in expanded)
@@ -237,19 +275,26 @@ class ByteModelCursor:
     def advance(self, byte_val: int) -> None:
         """Commit one emitted byte ``byte_val`` and update active prefix-consistent beams."""
         expanded = getattr(self, "_last_expanded", None)
+        expanded_all = getattr(self, "_last_expanded_all", None)
         if expanded is None:
-            expanded = self._expand_exact()
+            expanded, expanded_all = self._expand_exact()
         b_ch = bytes([byte_val])
-        next_beams: list[tuple[tuple[int, ...], float, bytes]] = []
-        for ids_t, lw, rem in expanded:
-            rem_new = rem + b_ch
-            if self.vidx.has_continuation(rem_new):
-                # Check total remaining mass under rem_new to prune zero-prob dead beams
-                probs = self._get_probs(ids_t)
-                m_cont = float(self.vidx.continuation_byte_probs(probs, rem_new).sum())
-                m_exact = sum(float(probs[tid]) for tid in self.vidx.exact.get(rem_new, ()))
-                if m_cont + m_exact > 0.0:
-                    next_beams.append((ids_t, lw, rem_new))
+
+        def _collect_next(cand_beams):
+            nxt: list[tuple[tuple[int, ...], float, bytes]] = []
+            for ids_t, lw, rem in cand_beams:
+                rem_new = rem + b_ch
+                if self.vidx.has_continuation(rem_new):
+                    probs = self._get_probs(ids_t)
+                    m_cont = float(self.vidx.continuation_byte_probs(probs, rem_new).sum())
+                    m_exact = sum(float(probs[tid]) for tid in self.vidx.exact.get(rem_new, ()))
+                    if m_cont + m_exact > 0.0:
+                        nxt.append((ids_t, lw, rem_new))
+            return nxt
+
+        next_beams = _collect_next(expanded)
+        if not next_beams and expanded_all is not None:
+            next_beams = _collect_next(expanded_all)
         # Immediately collapse beams that have NO longer prefix (only exact match) so ids stay fresh!
         cleaned: list[tuple[tuple[int, ...], float, bytes]] = []
         for ids_t, lw, rem in next_beams:
@@ -283,6 +328,7 @@ class ByteModelCursor:
             max_lw = max(x[2] for x in top)
             self.beams = [(ids_t, lw - max_lw, rem) for _, ids_t, lw, rem in top]
         self._last_expanded = None
+        self._last_expanded_all = None
 
 
 def combine_byte_poe(
@@ -346,6 +392,94 @@ def generate_twoway_poe(
         "n_bytes": len(valid_bytes),
         "calls_a": cursor_a.n_model_calls,
         "calls_b": cursor_b.n_model_calls,
+    }
+
+
+def score_twoway_poe_all_arms(
+    cursor_ns: ByteModelCursor,
+    cursor_qs: ByteModelCursor,
+    cursor_nf: ByteModelCursor,
+    cursor_qf: ByteModelCursor,
+    target_bytes: bytes,
+    *,
+    alphas: tuple[float, ...] = (0.0, 0.2, 0.35, 0.5, 0.65, 0.8, 1.0),
+) -> dict:
+    """Simultaneously score ALL byte-space ensemble arms on ``target_bytes`` in one pass
+    (zero extra forward passes!):
+    - ``n_solo``, ``q_solo``, ``n_fused``, ``q_fused``
+    - ``solo_poe`` (0.5/0.5), ``fused_poe`` (0.5/0.5)
+    - ``solo_linmix`` (0.5*P_n + 0.5*P_q), ``fused_linmix``
+    - ``poe_nf_qs`` (only N fused + Q solo), ``poe_ns_qf`` (only Q fused + N solo)
+    - Full alpha-grid ``solo_poe_by_alpha[a]`` and ``fused_poe_by_alpha[a]`` for LOO-CV calibrated PoE!"""
+    pending = b""
+    acc: dict[str, list[float]] = {
+        k: [] for k in (
+            "n_solo", "q_solo", "n_fused", "q_fused",
+            "solo_poe", "fused_poe", "solo_linmix", "fused_linmix",
+            "poe_nf_qs", "poe_ns_qf",
+        )
+    }
+    solo_alpha = {a: [] for a in alphas}
+    fused_alpha = {a: [] for a in alphas}
+    solo_poe_wrong = []
+
+    def _norm_valid(p: torch.Tensor, vmask: torch.Tensor) -> torch.Tensor:
+        pv = p * vmask.double()
+        return pv / pv.sum().clamp_min(1e-30)
+
+    def _bits(p: torch.Tensor, b: int) -> float:
+        return -math.log(max(float(p[b]), 1e-30)) / LN2
+
+    for b_val in target_bytes:
+        vmask = valid_next_utf8_mask(pending)
+        p_ns = _norm_valid(cursor_ns.next_byte_probs(), vmask)
+        p_qs = _norm_valid(cursor_qs.next_byte_probs(), vmask)
+        p_nf = _norm_valid(cursor_nf.next_byte_probs(), vmask)
+        p_qf = _norm_valid(cursor_qf.next_byte_probs(), vmask)
+
+        p_sp = combine_byte_poe(p_ns, p_qs, alpha=0.5, valid_mask=vmask)
+        p_fp = combine_byte_poe(p_nf, p_qf, alpha=0.5, valid_mask=vmask)
+        p_nf_qs = combine_byte_poe(p_nf, p_qs, alpha=0.5, valid_mask=vmask)
+        p_ns_qf = combine_byte_poe(p_ns, p_qf, alpha=0.5, valid_mask=vmask)
+        p_slin = 0.5 * p_ns + 0.5 * p_qs
+        p_flin = 0.5 * p_nf + 0.5 * p_qf
+
+        acc["n_solo"].append(_bits(p_ns, b_val))
+        acc["q_solo"].append(_bits(p_qs, b_val))
+        acc["n_fused"].append(_bits(p_nf, b_val))
+        acc["q_fused"].append(_bits(p_qf, b_val))
+        acc["solo_poe"].append(_bits(p_sp, b_val))
+        acc["fused_poe"].append(_bits(p_fp, b_val))
+        acc["solo_linmix"].append(_bits(p_slin, b_val))
+        acc["fused_linmix"].append(_bits(p_flin, b_val))
+        acc["poe_nf_qs"].append(_bits(p_nf_qs, b_val))
+        acc["poe_ns_qf"].append(_bits(p_ns_qf, b_val))
+        solo_poe_wrong.append(int(p_sp.argmax().item()) != b_val)
+
+        for a in alphas:
+            solo_alpha[a].append(_bits(combine_byte_poe(p_ns, p_qs, alpha=a, valid_mask=vmask), b_val))
+            fused_alpha[a].append(_bits(combine_byte_poe(p_nf, p_qf, alpha=a, valid_mask=vmask), b_val))
+
+        pending = update_pending_utf8(pending, b_val)
+        cursor_ns.advance(b_val)
+        cursor_qs.advance(b_val)
+        cursor_nf.advance(b_val)
+        cursor_qf.advance(b_val)
+
+    n = max(1, len(target_bytes))
+    n_wr = max(1, sum(solo_poe_wrong))
+    sp_wr = [b for b, w in zip(acc["solo_poe"], solo_poe_wrong) if w]
+    fp_wr = [b for b, w in zip(acc["fused_poe"], solo_poe_wrong) if w]
+    return {
+        "n_bytes": len(target_bytes),
+        "bpb": {k: sum(v) / n for k, v in acc.items()},
+        "solo_poe_by_alpha": {a: sum(v) / n for a, v in solo_alpha.items()},
+        "fused_poe_by_alpha": {a: sum(v) / n for a, v in fused_alpha.items()},
+        "bpb_on_solo_poe_wrong": {
+            "n_wrong": sum(solo_poe_wrong),
+            "solo_poe": sum(sp_wr) / n_wr if sp_wr else 0.0,
+            "fused_poe": sum(fp_wr) / n_wr if fp_wr else 0.0,
+        },
     }
 
 

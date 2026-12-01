@@ -340,13 +340,16 @@ def _propagate_routers_batch(
     layer_set = set(layers)
     weights_acc = {l: [] for l in layers} if return_weights else None
 
-    def _apply_all(ell: int, h_cm: torch.Tensor) -> torch.Tensor:
+    def _apply_all(ell: int, h_cm: torch.Tensor, vstates: list[torch.Tensor | None]) -> torch.Tensor:
         outs = []
         M_cur = h_cm.shape[1]
         for ci, rtr in enumerate(routers):
             if rtr.is_layer_active(ell):
                 eg = extra_batch[ci] if extra_batch is not None else None
-                ho, w = rtr.step_layer(ell, h_cm[ci], preds_batch[ci][ell], extra_gate=eg)
+                if hasattr(rtr, "step_layer_stateful"):
+                    ho, w, vstates[ci] = rtr.step_layer_stateful(ell, h_cm[ci], preds_batch[ci][ell], extra_gate=eg, vstate=vstates[ci])
+                else:
+                    ho, w = rtr.step_layer(ell, h_cm[ci], preds_batch[ci][ell], extra_gate=eg)
                 outs.append(ho)
                 if return_weights:
                     weights_acc[ell].append(w.detach().cpu())
@@ -358,8 +361,13 @@ def _propagate_routers_batch(
                     weights_acc[ell].append(w0)
         return torch.stack(outs, dim=0)
 
+    M0 = x_clean_min.shape[0]
+    vstates: list[torch.Tensor | None] = [
+        rtr.init_vertical_state(M0, x_clean_min.device) if hasattr(rtr, "init_vertical_state") else None
+        for rtr in routers
+    ]
     h = x_clean_min.detach().unsqueeze(0).expand(C, -1, -1)
-    h = _apply_all(min_l, h)
+    h = _apply_all(min_l, h, vstates)
     for li in range(min_l + 1, stack.n_blocks):
         if use_checkpoint and torch.is_grad_enabled():
             def _blk(h_in, _li=li):
@@ -368,7 +376,7 @@ def _propagate_routers_batch(
         else:
             h = midprobe._step_block_1tok(stack, li, h, past.get(li), win_idx, pos_idx)
         if li in layer_set:
-            h = _apply_all(li, h)
+            h = _apply_all(li, h, vstates)
     return h, weights_acc
 
 
@@ -450,6 +458,38 @@ def eval_mid_routers(
     return nats, weights
 
 
+def cross_domain_wrong_indices(
+    win_lens: Sequence[int], win_doms: Sequence[str] | None, gen: torch.Generator
+) -> torch.Tensor:
+    """Build per-sample wrong-donor indices ``[M]`` guaranteed to cross BOTH window AND (whenever
+    ``win_doms`` has >= 2 distinct domains) domain — fixing Round-2 audit A4 where rolling a
+    5-domain round-robin batch by ``M // 2`` landed 100% same-domain."""
+    B = len(win_lens)
+    offs = []
+    cur = 0
+    for ln in win_lens:
+        offs.append((cur, cur + ln))
+        cur += ln
+    M = cur
+    if B < 2 or M < 2:
+        return torch.arange(M, dtype=torch.long)
+
+    has_multi_dom = win_doms is not None and len(set(win_doms)) >= 2
+    idx_out = torch.empty(M, dtype=torch.long)
+    for wi, (s, e) in enumerate(offs):
+        if has_multi_dom:
+            cands = [wj for wj in range(B) if wj != wi and win_doms[wj] != win_doms[wi]]
+        else:
+            cands = [wj for wj in range(B) if wj != wi]
+        # Pick a random donor window from cands and map each position inside [s, e) into it
+        pick_w = cands[int(torch.randint(0, len(cands), (1,), generator=gen).item())]
+        ds, de = offs[pick_w]
+        dlen = max(1, de - ds)
+        for k in range(e - s):
+            idx_out[s + k] = ds + (k % dlen)
+    return idx_out
+
+
 def train_mid_routers(
     stack,
     routers: dict[str, MultiLayerMidRouter],
@@ -509,7 +549,6 @@ def train_mid_routers(
                 continue
             is_fast = any(tok in n for tok in (
                 "slot_bias", "gate_bias", "slot_geom", "gate_geom", "slot_lin", "gate_lin",
-                "gate_extra_lin", "gate_extra_mlp",
             ))
             if is_fast:
                 (fast_decay if p.ndim >= 2 else fast_nodecay).append(p)
@@ -571,7 +610,7 @@ def train_mid_routers(
             while True:
                 perm = torch.randperm(n_wins, generator=gen).tolist()
                 for s in range(0, n_wins, batch_windows):
-                    yield [win_slices[i] for i in perm[s:s + batch_windows]]
+                    yield ([win_slices[i] for i in perm[s:s + batch_windows]], None)
         else:
             # Domain-balanced round-robin batching (equal windows per domain per step)
             dom_list = sorted(set(win_doms))
@@ -588,16 +627,17 @@ def train_mid_routers(
                 return idx_w
             dom_cursor = 0
             while True:
-                chunk = []
+                chunk, c_doms = [], []
                 for _ in range(batch_windows):
                     d = dom_list[dom_cursor % len(dom_list)]
                     dom_cursor += 1
                     chunk.append(win_slices[_next_from(d)])
-                yield chunk
+                    c_doms.append(d)
+                yield (chunk, c_doms)
 
     b_iter = _batch_iter()
     for step in range(1, steps + 1):
-        chunk = next(b_iter)
+        chunk, c_doms = next(b_iter)
         rows_b = [c[0] for c in chunk]
         pos_b = [c[1] for c in chunk]
         tgts_b = torch.tensor([t for c in chunk for t in c[2]], dtype=torch.long, device=dev)
@@ -608,8 +648,7 @@ def train_mid_routers(
         )
         base_h = x_clean[min_l]
         M = len(samp_idx)
-        # Roll by half-batch so wrong tokens always come from a different window (and often a different domain!)
-        roll_shift = max(1, M // 2)
+        wrong_idx = cross_domain_wrong_indices([len(p) for p in pos_b], c_doms, gen).to(dev)
         p_cache: dict[int, dict[int, torch.Tensor]] = {}
         p_list = []
         e_list = []
@@ -620,9 +659,9 @@ def train_mid_routers(
             if pw > 0.0 and M >= 2:
                 mask_w = (torch.rand(M, generator=gen) < pw).to(dev)
                 if mask_w.any():
-                    pk = {l: torch.where(mask_w[:, None, None], v.roll(roll_shift, dims=0), v) for l, v in pk.items()}
+                    pk = {l: torch.where(mask_w[:, None, None], v[wrong_idx], v) for l, v in pk.items()}
                     if ek is not None:
-                        ek = torch.where(mask_w[:, None], ek.roll(roll_shift, dims=0), ek)
+                        ek = torch.where(mask_w[:, None], ek[wrong_idx], ek)
             p_list.append(pk)
             e_list.append(ek)
         # LR warmup + cosine decay

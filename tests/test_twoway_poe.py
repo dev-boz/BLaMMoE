@@ -91,3 +91,24 @@ def test_utf8_chinese_twoway_poe_generation_and_scoring():
     cb2 = tp.ByteModelCursor(vb, step_b, init_ids=[0])
     sc = tp.score_twoway_poe_bpb(ca2, cb2, zh_bytes, alpha=0.5)
     assert sc["bpb_poe"] < sc["bpb_a"] and sc["bpb_poe"] < sc["bpb_b"], sc
+
+
+def test_byte_cursor_never_dies_on_rare_closed_prefix_with_pruning():
+    """Regression test: when a short exact token (' ' or 1-char CJK) has much lower prob than
+    longer tokens starting with it (' the'), pruning with rel_beam_log_thresh must STILL keep the
+    closed beam alive so an unmerged continuation (' X') gets valid nonzero probability."""
+    # Vocab: 0=<bos>, 1=b" ", 2=b" the", 3=b"X" (note b" X" is NOT a single token!)
+    spell = [b"", b" ", b" the", b"X"]
+    vidx = tp.VocabByteIndex(spell)
+    # p(" the") = 0.99999, p(" ") = 1e-6 -> sc_open - sc_closed = 13.8 > 9.0!
+    p_tok = torch.tensor([0.0, 1e-6, 0.99999, 9e-6], dtype=torch.float64)
+    p_tok = p_tok / p_tok.sum()
+    cur = tp.ByteModelCursor(vidx, lambda _ids: p_tok, [0], max_beams=2, rel_beam_log_thresh=9.0)
+    # Feed b" X": byte 0 = b" ", byte 1 = b"X" (requires closing token 1=" " then emitting token 3="X"!)
+    p0 = cur.next_byte_probs()
+    assert float(p0[ord(" ")]) > 0.99
+    cur.advance(ord(" "))
+    p1 = cur.next_byte_probs()
+    assert float(p1[ord("X")]) > 1e-12, f"Closed beam died! p1['X']={float(p1[ord('X')])}"
+    cur.advance(ord("X"))
+    assert len(cur.beams) >= 1

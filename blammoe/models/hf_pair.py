@@ -106,11 +106,15 @@ class HFStack:
         """The norm after the last block: its output is what the LM head reads."""
         return (self.base.norm if self.kind == "qwen3_moe" else self.base.norm_f)(h)
 
+    def head_from_normed(self, h_normed: torch.Tensor) -> torch.Tensor:
+        """Apply ONLY ``lm_head`` to states that have ALREADY passed through ``final_norm``."""
+        logits = self.lm.lm_head(h_normed)
+        return logits if logits.dtype == torch.float64 else logits.float()
+
     def head(self, h: torch.Tensor) -> torch.Tensor:
         """Logits in float32, as HF's Nemotron head returns them (bf16 logits lose too much for
         the loss), but kept in float64 when the model runs in float64 (the leak audit)."""
-        logits = self.lm.lm_head(self.final_norm(h))
-        return logits if logits.dtype == torch.float64 else logits.float()
+        return self.head_from_normed(self.final_norm(h))
 
     def ce(self, h: torch.Tensor, targets: torch.Tensor, chunk: int = 1024) -> torch.Tensor:
         """Mean next-token CE of final hidden states ``h`` [B, T, d] against ``targets`` [B, T]

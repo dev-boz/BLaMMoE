@@ -42,7 +42,7 @@ CARWASH_ANS = "I need to wash my car. The carwash is only 100m away, should I dr
 CARWASH_FORCED = "I need to wash my car. The carwash is only 100m away, should I drive or walk?\nAnswer: You should"
 
 
-def _make_step_fns(
+def _make_pair_step_fns(
     n_stack: HFStack,
     q_stack: HFStack,
     tok_n,
@@ -51,65 +51,84 @@ def _make_step_fns(
     spell_q: list[bytes],
     b_nq: dict,
     b_qn: dict,
-    *,
-    fused: bool,
 ):
-    """Build cached exact next-token probability functions for Nemotron and Qwen.
-    In ``fused=True`` mode, each model reads the other model's exact causal routed-only MoE
-    features computed strictly on the valid UTF-8 prefix of the reader's consumed bytes."""
-    q_donor_cache: dict[tuple[int, ...], torch.Tensor] = {}
-    n_donor_cache: dict[tuple[int, ...], torch.Tensor] = {}
+    """Build shared-cache exact next-token probability functions ``(sn_s, sq_s, sn_f, sq_f)``.
+
+    Each clean forward pass on ``n_ids`` or ``q_ids`` returns BOTH solo next-token probabilities
+    AND routed-only MoE donor features ``H`` in ONE pass, cutting redundant 30B forwards in half."""
+    q_clean_cache: dict[tuple[int, ...], tuple[torch.Tensor, torch.Tensor]] = {}
+    n_clean_cache: dict[tuple[int, ...], tuple[torch.Tensor, torch.Tensor]] = {}
+    n_fused_cache: dict[tuple[int, ...], torch.Tensor] = {}
+    q_fused_cache: dict[tuple[int, ...], torch.Tensor] = {}
+
+    def _get_q_clean(q_ids: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
+        key = tuple(q_ids)
+        val = q_clean_cache.get(key)
+        if val is None:
+            H, logits = live_gen.donor_live_features(
+                q_stack, q_ids, b_nq["d_layers"], family=b_nq["family"], return_logits=True
+            )
+            val = (H, F.softmax(logits.double(), dim=-1).cpu())
+            q_clean_cache[key] = val
+        return val
+
+    def _get_n_clean(n_ids: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
+        key = tuple(n_ids)
+        val = n_clean_cache.get(key)
+        if val is None:
+            H, logits = live_gen.donor_live_features(
+                n_stack, n_ids, b_qn["d_layers"], family=b_qn["family"], return_logits=True
+            )
+            val = (H, F.softmax(logits.double(), dim=-1).cpu())
+            n_clean_cache[key] = val
+        return val
 
     def _get_q_donor(prefix_str: str) -> torch.Tensor:
         q_ids = tok_q.encode(prefix_str, add_special_tokens=False)
-        if not q_ids:
-            return b_nq["H_mean"]
-        key = tuple(q_ids)
-        H = q_donor_cache.get(key)
-        if H is None:
-            H = live_gen.donor_live_features(q_stack, q_ids, b_nq["d_layers"], family=b_nq["family"])
-            q_donor_cache[key] = H
-        return H
+        return b_nq["H_mean"] if not q_ids else _get_q_clean(q_ids)[0]
 
     def _get_n_donor(prefix_str: str) -> torch.Tensor:
         n_ids = tok_n.encode(prefix_str, add_special_tokens=False)
-        if not n_ids:
-            return b_qn["H_mean"]
-        key = tuple(n_ids)
-        H = n_donor_cache.get(key)
-        if H is None:
-            H = live_gen.donor_live_features(n_stack, n_ids, b_qn["d_layers"], family=b_qn["family"])
-            n_donor_cache[key] = H
-        return H
+        return b_qn["H_mean"] if not n_ids else _get_n_clean(n_ids)[0]
 
-    def step_n(n_ids: list[int]) -> torch.Tensor:
-        if not fused:
-            logits, _ = live_gen.receiver_step_logits(n_stack, n_ids)
-        else:
+    def sn_s(n_ids: list[int]) -> torch.Tensor:
+        return _get_n_clean(n_ids)[1]
+
+    def sq_s(q_ids: list[int]) -> torch.Tensor:
+        return _get_q_clean(q_ids)[1]
+
+    def sn_f(n_ids: list[int]) -> torch.Tensor:
+        key = tuple(n_ids)
+        p = n_fused_cache.get(key)
+        if p is None:
             buf = b"".join(spell_n[tid] for tid in n_ids)
             H_q = _get_q_donor(live_gen.strict_utf8_prefix(buf))
             logits, _ = live_gen.receiver_step_logits(
                 n_stack, n_ids, router=b_nq["router"], donor_H=H_q, W_eff=b_nq["W_eff"], b_eff=b_nq["b_eff"]
             )
-        return F.softmax(logits.double(), dim=-1)
+            p = F.softmax(logits.double(), dim=-1).cpu()
+            n_fused_cache[key] = p
+        return p
 
-    def step_q(q_ids: list[int]) -> torch.Tensor:
-        if not fused:
-            logits, _ = live_gen.receiver_step_logits(q_stack, q_ids)
-        else:
+    def sq_f(q_ids: list[int]) -> torch.Tensor:
+        key = tuple(q_ids)
+        p = q_fused_cache.get(key)
+        if p is None:
             buf = b"".join(spell_q[tid] for tid in q_ids)
             H_n = _get_n_donor(live_gen.strict_utf8_prefix(buf))
             logits, _ = live_gen.receiver_step_logits(
                 q_stack, q_ids, router=b_qn["router"], donor_H=H_n, W_eff=b_qn["W_eff"], b_eff=b_qn["b_eff"]
             )
-        return F.softmax(logits.double(), dim=-1)
+            p = F.softmax(logits.double(), dim=-1).cpu()
+            q_fused_cache[key] = p
+        return p
 
-    return step_n, step_q
+    return sn_s, sq_s, sn_f, sq_f
 
 
 def _doc_ci(a_doc: list[float], b_doc: list[float]) -> dict:
-    diff, lo, hi = paired_bootstrap_diff(a_doc, b_doc, n_boot=2000, seed=0)
-    return {"diff": round(diff, 5), "lo": round(lo, 5), "hi": round(hi, 5), "n_docs": len(a_doc)}
+    r = paired_bootstrap_diff([[x, 1.0] for x in a_doc], [[y, 1.0] for y in b_doc], n_boot=2000, seed=0)
+    return {"diff": round(r["diff"], 5), "lo": round(r["lo"], 5), "hi": round(r["hi"], 5), "n_docs": r["n_docs"]}
 
 
 def main() -> int:
@@ -162,80 +181,117 @@ def main() -> int:
     report: dict = {"variant": args.variant, "alpha": args.alpha, "teacher_forced": {}, "live_gen": {}, "carwash": {}}
 
     # 1) Exact Teacher-Forced Byte-Level Synergy Benchmark across all 5 domains
-    all_n_solo, all_q_solo, all_solo_poe, all_fused_poe = [], [], [], []
-    all_n_fused, all_q_fused = [], []
+    # Simultaneously measures Solo/Fused PoE, Linear Mix, Half-Fused attribution, LOO-calibrated alpha, and solo-wrong bytes!
+    alphas = (0.0, 0.2, 0.35, 0.5, 0.65, 0.8, 1.0)
+    arm_keys = ("n_solo", "q_solo", "n_fused", "q_fused", "solo_poe", "fused_poe",
+                "solo_linmix", "fused_linmix", "poe_nf_qs", "poe_ns_qf")
+    all_docs: dict[str, list[float]] = {k: [] for k in arm_keys}
+    all_sp_cal, all_fp_cal = [], []
+    all_sp_wr, all_fp_wr = [], []
+
+    def _loo_calibrated(by_alpha_docs: list[dict[float, float]]) -> list[float]:
+        """Leave-one-document-out calibrated PoE alpha per domain (fair out-of-sample calibration!)."""
+        n = len(by_alpha_docs)
+        if n <= 1:
+            return [d[0.5] for d in by_alpha_docs]
+        out = []
+        for i in range(n):
+            best_a = min(alphas, key=lambda a: sum(by_alpha_docs[j][a] for j in range(n) if j != i))
+            out.append(by_alpha_docs[i][best_a])
+        return out
+
     for dom in domains:
+        t_dom = time.time()
         prompts = _pick_prompts(eval_dir, dom, args.n_score_docs, prefix_chars=240)
-        d_ns, d_qs, d_sp, d_nf, d_qf, d_fp = [], [], [], [], [], []
-        for pr in prompts:
+        d_acc: dict[str, list[float]] = {k: [] for k in arm_keys}
+        d_sa_docs, d_fa_docs = [], []
+        d_sp_wr, d_fp_wr = [], []
+        for pi, pr in enumerate(prompts):
             pt = pr["prompt"]
             tgt_bytes = pr["truth_tail"].encode("utf-8")[: args.score_bytes]
             if len(tgt_bytes) < 12:
                 continue
             n_ids0 = tok_n.encode(pt, add_special_tokens=False)
             q_ids0 = tok_q.encode(pt, add_special_tokens=False)
-            sn_s, sq_s = _make_step_fns(n_stack, q_stack, tok_n, tok_q, spell_n, spell_q, b_nq, b_qn, fused=False)
-            sc_solo = tp.score_twoway_poe_bpb(
-                tp.ByteModelCursor(vidx_n, sn_s, n_ids0),
-                tp.ByteModelCursor(vidx_q, sq_s, q_ids0),
-                tgt_bytes, alpha=args.alpha,
+            sn_s, sq_s, sn_f, sq_f = _make_pair_step_fns(
+                n_stack, q_stack, tok_n, tok_q, spell_n, spell_q, b_nq, b_qn
             )
-            sn_f, sq_f = _make_step_fns(n_stack, q_stack, tok_n, tok_q, spell_n, spell_q, b_nq, b_qn, fused=True)
-            sc_fused = tp.score_twoway_poe_bpb(
-                tp.ByteModelCursor(vidx_n, sn_f, n_ids0),
-                tp.ByteModelCursor(vidx_q, sq_f, q_ids0),
-                tgt_bytes, alpha=args.alpha,
+            ckw = dict(max_beams=4, rel_beam_log_thresh=9.0)
+            sc = tp.score_twoway_poe_all_arms(
+                tp.ByteModelCursor(vidx_n, sn_s, n_ids0, **ckw),
+                tp.ByteModelCursor(vidx_q, sq_s, q_ids0, **ckw),
+                tp.ByteModelCursor(vidx_n, sn_f, n_ids0, **ckw),
+                tp.ByteModelCursor(vidx_q, sq_f, q_ids0, **ckw),
+                tgt_bytes, alphas=alphas,
             )
-            d_ns.append(sc_solo["bpb_a"])
-            d_qs.append(sc_solo["bpb_b"])
-            d_sp.append(sc_solo["bpb_poe"])
-            d_nf.append(sc_fused["bpb_a"])
-            d_qf.append(sc_fused["bpb_b"])
-            d_fp.append(sc_fused["bpb_poe"])
+            for k in arm_keys:
+                d_acc[k].append(sc["bpb"][k])
+            d_sa_docs.append(sc["solo_poe_by_alpha"])
+            d_fa_docs.append(sc["fused_poe_by_alpha"])
+            if sc["bpb_on_solo_poe_wrong"]["n_wrong"] > 0:
+                d_sp_wr.append(sc["bpb_on_solo_poe_wrong"]["solo_poe"])
+                d_fp_wr.append(sc["bpb_on_solo_poe_wrong"]["fused_poe"])
+            if (pi + 1) % 4 == 0 or (pi + 1) == len(prompts):
+                print(f"  [TF {dom:10s}] {pi+1}/{len(prompts)} docs ({time.time() - t_dom:.1f}s)", flush=True)
 
-        all_n_solo.extend(d_ns); all_q_solo.extend(d_qs); all_solo_poe.extend(d_sp)
-        all_n_fused.extend(d_nf); all_q_fused.extend(d_qf); all_fused_poe.extend(d_fp)
+        d_sp_cal = _loo_calibrated(d_sa_docs)
+        d_fp_cal = _loo_calibrated(d_fa_docs)
+        for k in arm_keys:
+            all_docs[k].extend(d_acc[k])
+        all_sp_cal.extend(d_sp_cal); all_fp_cal.extend(d_fp_cal)
+        all_sp_wr.extend(d_sp_wr); all_fp_wr.extend(d_fp_wr)
+        nd = len(d_acc["n_solo"])
         dom_res = {
-            "n_docs": len(d_ns),
-            "bpb_n_solo": round(sum(d_ns) / len(d_ns), 4),
-            "bpb_q_solo": round(sum(d_qs) / len(d_qs), 4),
-            "bpb_n_fused": round(sum(d_nf) / len(d_nf), 4),
-            "bpb_q_fused": round(sum(d_qf) / len(d_qf), 4),
-            "bpb_solo_poe": round(sum(d_sp) / len(d_sp), 4),
-            "bpb_fused_poe": round(sum(d_fp) / len(d_fp), 4),
-            "n_fused_minus_solo": _doc_ci(d_nf, d_ns),
-            "q_fused_minus_solo": _doc_ci(d_qf, d_qs),
-            "solo_poe_minus_best_solo": _doc_ci(d_sp, [min(a, b) for a, b in zip(d_ns, d_qs)]),
-            "fused_poe_minus_solo_poe": _doc_ci(d_fp, d_sp),
+            "n_docs": nd,
+            "bpb": {k: round(sum(d_acc[k]) / nd, 4) for k in arm_keys} | {
+                "solo_poe_cal": round(sum(d_sp_cal) / nd, 4),
+                "fused_poe_cal": round(sum(d_fp_cal) / nd, 4),
+            },
+            "n_fused_minus_solo": _doc_ci(d_acc["n_fused"], d_acc["n_solo"]),
+            "q_fused_minus_solo": _doc_ci(d_acc["q_fused"], d_acc["q_solo"]),
+            "fused_poe_minus_solo_poe": _doc_ci(d_acc["fused_poe"], d_acc["solo_poe"]),
+            "fused_cal_minus_solo_cal": _doc_ci(d_fp_cal, d_sp_cal),
+            "fused_lin_minus_solo_lin": _doc_ci(d_acc["fused_linmix"], d_acc["solo_linmix"]),
+            "poe_nf_qs_minus_solo_poe": _doc_ci(d_acc["poe_nf_qs"], d_acc["solo_poe"]),
+            "poe_ns_qf_minus_solo_poe": _doc_ci(d_acc["poe_ns_qf"], d_acc["solo_poe"]),
+            "fused_minus_solo_on_poe_wrong": _doc_ci(d_fp_wr, d_sp_wr) if d_sp_wr else None,
         }
         report["teacher_forced"][dom] = dom_res
         fp_sp = dom_res["fused_poe_minus_solo_poe"]
-        print(f"[TF {dom:10s}] N={dom_res['bpb_n_solo']:.4f}->{dom_res['bpb_n_fused']:.4f} | "
-              f"Q={dom_res['bpb_q_solo']:.4f}->{dom_res['bpb_q_fused']:.4f} | "
-              f"SoloPoE={dom_res['bpb_solo_poe']:.4f} | FusedPoE={dom_res['bpb_fused_poe']:.4f} | "
-              f"Fused-SoloPoE={fp_sp['diff']:+.4f} [{fp_sp['lo']:+.4f},{fp_sp['hi']:+.4f}]", flush=True)
+        fc_sc = dom_res["fused_cal_minus_solo_cal"]
+        b = dom_res["bpb"]
+        print(f"[TF {dom:10s}] N={b['n_solo']:.4f}->{b['n_fused']:.4f} | Q={b['q_solo']:.4f}->{b['q_fused']:.4f} | "
+              f"SoloPoE={b['solo_poe']:.4f} FusedPoE={b['fused_poe']:.4f} ({fp_sp['diff']:+.4f} [{fp_sp['lo']:+.4f},{fp_sp['hi']:+.4f}]) | "
+              f"Cal={fc_sc['diff']:+.4f} | Lin={dom_res['fused_lin_minus_solo_lin']['diff']:+.4f}", flush=True)
+        (out_root / f"twoway_poe_{args.variant}.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
 
+    nd_all = len(all_docs["n_solo"])
     pooled = {
-        "n_docs": len(all_n_solo),
-        "bpb_n_solo": round(sum(all_n_solo) / len(all_n_solo), 4),
-        "bpb_q_solo": round(sum(all_q_solo) / len(all_q_solo), 4),
-        "bpb_n_fused": round(sum(all_n_fused) / len(all_n_fused), 4),
-        "bpb_q_fused": round(sum(all_q_fused) / len(all_q_fused), 4),
-        "bpb_solo_poe": round(sum(all_solo_poe) / len(all_solo_poe), 4),
-        "bpb_fused_poe": round(sum(all_fused_poe) / len(all_fused_poe), 4),
-        "n_fused_minus_solo": _doc_ci(all_n_fused, all_n_solo),
-        "q_fused_minus_solo": _doc_ci(all_q_fused, all_q_solo),
-        "fused_poe_minus_solo_poe": _doc_ci(all_fused_poe, all_solo_poe),
+        "n_docs": nd_all,
+        "bpb": {k: round(sum(all_docs[k]) / nd_all, 4) for k in arm_keys} | {
+            "solo_poe_cal": round(sum(all_sp_cal) / nd_all, 4),
+            "fused_poe_cal": round(sum(all_fp_cal) / nd_all, 4),
+        },
+        "n_fused_minus_solo": _doc_ci(all_docs["n_fused"], all_docs["n_solo"]),
+        "q_fused_minus_solo": _doc_ci(all_docs["q_fused"], all_docs["q_solo"]),
+        "fused_poe_minus_solo_poe": _doc_ci(all_docs["fused_poe"], all_docs["solo_poe"]),
+        "fused_cal_minus_solo_cal": _doc_ci(all_fp_cal, all_sp_cal),
+        "fused_lin_minus_solo_lin": _doc_ci(all_docs["fused_linmix"], all_docs["solo_linmix"]),
+        "poe_nf_qs_minus_solo_poe": _doc_ci(all_docs["poe_nf_qs"], all_docs["solo_poe"]),
+        "poe_ns_qf_minus_solo_poe": _doc_ci(all_docs["poe_ns_qf"], all_docs["solo_poe"]),
+        "fused_minus_solo_on_poe_wrong": _doc_ci(all_fp_wr, all_sp_wr) if all_sp_wr else None,
     }
     report["teacher_forced"]["_pooled_5dom"] = pooled
     fp_p = pooled["fused_poe_minus_solo_poe"]
-    print(f"\n[TF POOLED 5-DOM n={pooled['n_docs']}] N={pooled['bpb_n_solo']:.4f}->{pooled['bpb_n_fused']:.4f} | "
-          f"Q={pooled['bpb_q_solo']:.4f}->{pooled['bpb_q_fused']:.4f} | "
-          f"SoloPoE={pooled['bpb_solo_poe']:.4f} | FusedPoE={pooled['bpb_fused_poe']:.4f} | "
-          f"Fused-SoloPoE={fp_p['diff']:+.4f} [{fp_p['lo']:+.4f},{fp_p['hi']:+.4f}]", flush=True)
+    fc_p = pooled["fused_cal_minus_solo_cal"]
+    bp = pooled["bpb"]
+    print(f"\n[TF POOLED 5-DOM n={nd_all}] N={bp['n_solo']:.4f}->{bp['n_fused']:.4f} | Q={bp['q_solo']:.4f}->{bp['q_fused']:.4f} | "
+          f"SoloPoE={bp['solo_poe']:.4f} FusedPoE={bp['fused_poe']:.4f} ({fp_p['diff']:+.4f} [{fp_p['lo']:+.4f},{fp_p['hi']:+.4f}]) | "
+          f"Cal={fc_p['diff']:+.4f} [{fc_p['lo']:+.4f},{fc_p['hi']:+.4f}] | Lin={pooled['fused_lin_minus_solo_lin']['diff']:+.4f}", flush=True)
 
     # 2) Free-Running Single-Stream Two-Way Live Generation across all 5 domains
     print("\n=== LIVE SINGLE-STREAM TWO-WAY GENERATION (SoloPoE vs FusedPoE) ===", flush=True)
+    ckw = dict(max_beams=4, rel_beam_log_thresh=9.0)
     for dom in domains:
         prompts = _pick_prompts(eval_dir, dom, args.n_gen_docs, prefix_chars=240)
         dom_exs = []
@@ -243,14 +299,15 @@ def main() -> int:
             pt = pr["prompt"]
             n_ids0 = tok_n.encode(pt, add_special_tokens=False)
             q_ids0 = tok_q.encode(pt, add_special_tokens=False)
-            sn_s, sq_s = _make_step_fns(n_stack, q_stack, tok_n, tok_q, spell_n, spell_q, b_nq, b_qn, fused=False)
+            sn_s, sq_s, sn_f, sq_f = _make_pair_step_fns(
+                n_stack, q_stack, tok_n, tok_q, spell_n, spell_q, b_nq, b_qn
+            )
             g_sp = tp.generate_twoway_poe(
-                tp.ByteModelCursor(vidx_n, sn_s, n_ids0), tp.ByteModelCursor(vidx_q, sq_s, q_ids0),
+                tp.ByteModelCursor(vidx_n, sn_s, n_ids0, **ckw), tp.ByteModelCursor(vidx_q, sq_s, q_ids0, **ckw),
                 max_new_bytes=args.gen_bytes, alpha=args.alpha, temp=0.0,
             )
-            sn_f, sq_f = _make_step_fns(n_stack, q_stack, tok_n, tok_q, spell_n, spell_q, b_nq, b_qn, fused=True)
             g_fp = tp.generate_twoway_poe(
-                tp.ByteModelCursor(vidx_n, sn_f, n_ids0), tp.ByteModelCursor(vidx_q, sq_f, q_ids0),
+                tp.ByteModelCursor(vidx_n, sn_f, n_ids0, **ckw), tp.ByteModelCursor(vidx_q, sq_f, q_ids0, **ckw),
                 max_new_bytes=args.gen_bytes, alpha=args.alpha, temp=0.0,
             )
             dom_exs.append({
@@ -264,16 +321,18 @@ def main() -> int:
 
     # 3) Fun Human-Readable Carwash Riddle under Solo Byte-PoE vs Fused Two-Way Byte-PoE!
     print("\n=== CARWASH RIDDLE: Solo Byte-PoE vs Fused Two-Way Byte-PoE ===", flush=True)
-    for arm_label, is_fused in (("solo_poe", False), ("fused_poe", True)):
+    sn_s_cw, sq_s_cw, sn_f_cw, sq_f_cw = _make_pair_step_fns(
+        n_stack, q_stack, tok_n, tok_q, spell_n, spell_q, b_nq, b_qn
+    )
+    for arm_label, sn, sq in (("solo_poe", sn_s_cw, sq_s_cw), ("fused_poe", sn_f_cw, sq_f_cw)):
         # Exact forced-choice byte-level P(" drive") vs P(" walk")
-        sn, sq = _make_step_fns(n_stack, q_stack, tok_n, tok_q, spell_n, spell_q, b_nq, b_qn, fused=is_fused)
         n_fc = tok_n.encode(CARWASH_FORCED, add_special_tokens=False)
         q_fc = tok_q.encode(CARWASH_FORCED, add_special_tokens=False)
         sc_dr = tp.score_twoway_poe_bpb(
-            tp.ByteModelCursor(vidx_n, sn, n_fc), tp.ByteModelCursor(vidx_q, sq, q_fc), b" drive", alpha=args.alpha
+            tp.ByteModelCursor(vidx_n, sn, n_fc, **ckw), tp.ByteModelCursor(vidx_q, sq, q_fc, **ckw), b" drive", alpha=args.alpha
         )
         sc_wk = tp.score_twoway_poe_bpb(
-            tp.ByteModelCursor(vidx_n, sn, n_fc), tp.ByteModelCursor(vidx_q, sq, q_fc), b" walk", alpha=args.alpha
+            tp.ByteModelCursor(vidx_n, sn, n_fc, **ckw), tp.ByteModelCursor(vidx_q, sq, q_fc, **ckw), b" walk", alpha=args.alpha
         )
         p_dr = 2.0 ** (-sc_dr["bpb_poe"] * len(b" drive"))
         p_wk = 2.0 ** (-sc_wk["bpb_poe"] * len(b" walk"))
@@ -284,15 +343,15 @@ def main() -> int:
         q_a = tok_q.encode(CARWASH_ANS, add_special_tokens=False)
         outs = []
         g0 = tp.generate_twoway_poe(
-            tp.ByteModelCursor(vidx_n, sn, n_a), tp.ByteModelCursor(vidx_q, sq, q_a),
-            max_new_bytes=140, alpha=args.alpha, temp=0.0,
+            tp.ByteModelCursor(vidx_n, sn, n_a, **ckw), tp.ByteModelCursor(vidx_q, sq, q_a, **ckw),
+            max_new_bytes=120, alpha=args.alpha, temp=0.0,
         )
         outs.append({"seed": "greedy", "text": g0["text"].strip()})
         print(f"    [greedy] {g0['text'].strip()}", flush=True)
         for sd in range(args.carwash_samples):
             gs = tp.generate_twoway_poe(
-                tp.ByteModelCursor(vidx_n, sn, n_a), tp.ByteModelCursor(vidx_q, sq, q_a),
-                max_new_bytes=140, alpha=args.alpha, temp=0.7, top_p=0.9, seed=100 + sd,
+                tp.ByteModelCursor(vidx_n, sn, n_a, **ckw), tp.ByteModelCursor(vidx_q, sq, q_a, **ckw),
+                max_new_bytes=120, alpha=args.alpha, temp=0.7, top_p=0.9, seed=100 + sd,
             )
             outs.append({"seed": sd, "text": gs["text"].strip()})
             print(f"    [s{sd:02d}]   {gs['text'].strip()}", flush=True)

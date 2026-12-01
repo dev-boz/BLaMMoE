@@ -58,50 +58,58 @@ and several agreeing counts for more than one strong reviewer.
 
 ## START HERE (next session, from 2026-11-30)
 
-**Prompt for the next session (2026-12-01):**
-> Resume BLaMMoE: read docs/HANDOFF.md entries for 2026-11-30 / 2026-12-01. Short version: **Unified,
-> bidirectional, all-layer, 5-domain (`en, code, maths, de, zh`) routed-only MoE sharing between two frozen
-> 30B MoEs from separate labs (`Qwen3-30B-A3B` <-> `Nemotron-3-Nano-30B-A3B`) is now proved across 3 seeds
-> on brand-new sealed sources with ZERO domain labels, cleared by every major control requested by independent
-> Claude Opus 5.5 + Codex GPT adversarial reviews, and demonstrated live across all 5 domains in both directions:**
-> - **Unified 5-Domain Bidirectional MoE Sharing (`multidomain_{nq,qn}`, 3 seeds, brand-new `sealed_test` + 6 eval
->   domains incl. untouched `code_tf2026`, ZERO domain labels, 93.2–94.5% exact-prefix cache hit):**
->   - Universal 5-domain WP4 ridge matches/beats single-domain ridges across all 5 domains (`1.00×–1.29×` `resid`).
->   - **6/6-seed champion `moe_cum_noconf_safe` (100% routed MoE)** passes the 5-domain No-Harm Gate (`≤+0.005`)
->     in **BOTH directions** with complementary specialization:
->     - **`Q → N` (23 Nemotron MoE layers):** improves **ALL 5/5 sealed domains across 3/3 seeds** (macro `-0.0222`,
->       worst `-0.0059` on `en`; `code -0.0205`, `maths -0.0250`, `de -0.0322`, `zh -0.0274`; `code_tf2026 -0.0187`;
->       `resid_conf_safe` macro `-0.0346`). Passes **`DEF_SHIFT = True` pooled (`+10σ` byte attraction, `pw_adopt
->       6.76%` vs `3.95%` mean)** and strictly positive `byte_net_m` on 5/5 sealed domains individually.
->     - **Reverse `N → Q` (24 Qwen MoE layers, Nemotron shared expert excluded):** macro `-0.0070`, worst `+0.0012`;
->       biggest win on **English `en` (`-0.0181 [-0.0308,-0.0068]`** across 3/3 seeds, `wr-base = +0.0004`!) + `de`
->       (`-0.0092` sealed / `-0.0078` eval); passes **`DEF_SHIFT = True` on brand-new English `en`** (`adopt 9.33%`
->       vs `4.44%`, `pw_adopt 6.90%`, +4.02% vs mean — **4th independent domain passing `DEF_SHIFT`: `zh, maths, de, en`!**)
->       and strictly positive `byte_net_m` on 5/5 sealed domains individually.
-> - **All Critical Adversarial Audit Controls PASSED:**
->   1. **`adopt_on_partner_wrong`** (partner ≠ ground truth): strictly >0 on `zh` (+5.5σ), `maths`, reverse `de`,
->      AND pooled 5-domain `sealed_test` (`+2.81% [+1.28,+4.36]` MoE, `+4.08%` resid).
->   2. **Exact Residual Decomposition (`embed + cum_attn + cum_moe == resid`, `<1e-10` identity):** `cum_moe` beats
->      `cum_attn` by **2.9–3.2× (>6σ) on `zh`** (`-0.0513/-0.0596` vs `-0.0179/-0.0184`) and **1.8–2.1× (>4σ) on
->      `maths`** (`-0.0681/-0.0385` vs `-0.0380/-0.0185`, `resid -0.0975`), while `embed` is a clean null on both.
->   3. **Bidirectional Self-Donor & Capacity-Matched Constant-Adapter (`pilot_self_donor.py`):** self-donor recurrent
->      lookahead is null (`-0.0004..-0.0052` virgin) across all 3 probes; real `moe_cum` beats both controls cleanly
->      on `zh` (`-0.0488/-0.0532`, >7σ), `maths` (`-0.0652/-0.0349`, >6σ), and reverse `de` (`-0.0131` virgin).
->   4. **3×5 Bidirectional Zero-Shot Cross-Domain Safety:** zero significant harm in any of the 15 cells across both
->      directions, with positive zero-shot transfer in both directions.
->   5. **3-Seed Additive Per-Expert Selection (`expert_select.json`, 24 active experts `Q35/Q41/Q47`):** discrete
->      top-6 (`C2_sparse6 -0.0102/-0.0109`) keeps ~100% of 3-layer gain and passes causal hiding (`hide_top > hide_bot`)
->      on both splits; honest finding: Qwen's native context-sensitive weights (`log w_c`) drive within-layer selection
->      (`C4_shuf_w` halves eval gain; `C3_shuf_id = 0.000`), and `cum_moe` carries ~4× more signal than 3 single layers.
-> - **Live 5-Domain Bidirectional 30B↔30B Generation (`pilot_live_twoway.py`, 45.0 GB VRAM):** fluent multi-domain
->   greedy rollouts (current-position injection) in BOTH directions (`moe_cum_noconf_safe`: `Q→N 76.7%` div solo,
->   `N→Q 70.0%` div solo; Qwen automatically opens ~45% wider on `de`/`en` than `zh`/`maths` with zero labels).
+**Prompt for the next session (2026-12-01, post-Round-2 + `sealed_v2` + Two-Way Byte-PoE):**
+> Resume BLaMMoE: read docs/HANDOFF.md entries for 2026-11-30 / 2026-12-01 (incl. Round-2 independent CPU
+> audit `review_20261201_{claude,codex}.md`). Short version: **All Round-2 audit bugs are fixed, true
+> bidirectional 5-domain (`en, code, maths, de, zh`) routed-only MoE sharing between frozen `Qwen3-30B-A3B`
+> and `Nemotron-3-Nano-30B-A3B` (zero domain labels at inference) is now confirmed across all 24/24 seeds
+> (4 variants × 3 seeds × 2 directions) on brand-new content-deduplicated shared `sealed_v2`, exact single-
+> stream Two-Way Byte-PoE beats Solo Byte-PoE across 5 domains, and our Vertical Cross-Layer Latent
+> Controller ("Latent Model v1") yielded a crisp, control-verified mechanistic verdict:**
+> - **Confirmatory `sealed_v2` Bidirectional 5-Domain Routed-Only MoE Sharing (`multidomain_v2_{nq,qn}`,
+>   shared alignment-invariant 200-char content-deduped split, `750/750` sealed windows brand-new vs v1,
+>   `600/750` untouched by any prior probe, all seeds & per-position `sealed_nats.pt` saved, fit-only `dommean`):**
+>   - **`Q → N` (23 Nemotron MoE layers reading Qwen's 100% routed MoE, 3 seeds):** ALL 4/4 variants (`12/12`
+>     seeds) beat baseline strictly (`vgru_vertical` primary **`-0.0231 [-0.0325,-0.0142]`**, 15/15 domain×seed
+>     cells negative, worst `-0.0025`, `zh -0.0487*`, `maths -0.0263*`, `code -0.0224*`, `de -0.0159`, `en -0.0025`,
+>     `std_eval` `maths -0.0438*`, `zh -0.0389*`, `de -0.0210*`, untouched `code_tf2026 -0.0211*`; `indep_noconf
+>     -0.0224*`; `vgru_reset -0.0223*`; `indep_conf_fixed -0.0193*`). **3-seed partner shift (`multidomain_shift.json`):**
+>     **`12/12` (4 variants × 3 seeds) pass pooled `DEF_SHIFT = True` AND pooled `adopt_on_partner_wrong` CI > 0**
+>     (`vgru_reset +3.29%`, `vgru_vertical +2.94%`, `indep_noconf +2.44%`, `indep_conf_fixed +2.44%`).
+>   - **Reverse `N → Q` (24 Qwen MoE layers reading Nemotron's routed-only MoE excluding shared expert, 3 seeds):**
+>     ALL 4/4 variants (`12/12` seeds) beat baseline strictly — fixing v1's double-norm + 8× LR bugs turned
+>     **`indep_conf_fixed`** from v1's failed `-0.0003` into the **`#1` variant at `-0.0094 [-0.0141,-0.0047]`**
+>     (`15/15` domain×seed cells negative: `en -0.0145*`, `de -0.0120`, `zh -0.0111*`, `maths -0.0069`, `code -0.0024`,
+>     `std_eval` `prose_2026 -0.0090*`, `de -0.0121*`, untouched `code_tf2026 -0.0078*`); `vgru_reset -0.0088*`;
+>     `vgru_vertical -0.0086*`; `indep_noconf -0.0077*`. **3-seed partner shift:** `vgru_reset` passes pooled
+>     `DEF_SHIFT = True` in **`2/3` seeds** AND pooled **`adopt_on_partner_wrong` CI > 0 in `2/3` seeds** (`+2.08%`,
+>     `+1.86%`; first reverse pooled `pw_adopt` confirmation!); `indep_conf_fixed` `2/3` `DEF_SHIFT`; `vgru_vertical`
+>     `1/3`; `indep_noconf` `0/3` (`12/12` strictly positive `byte_net_m`).
+>   - **Vertical Cross-Layer Latent Controller ("Latent Model v1", `blammoe/pilot/latent_controller.py`):**
+>     Honest **CE null** for carrying a 24-dim recurrent GRU depth state `z_l` in BOTH directions (`vgru_vertical −
+>     vgru_reset = -0.0008 [-0.0042,+0.0022]` `Q→N` / `+0.0002 [-0.0044,+0.0051]` `N→Q`; `vgru_vertical −
+>     vgru_tokshuf = -0.0002` / `+0.0005` — confirming the receiver's own residual stream already integrates prior
+>     layer writes), paired with a **consistent wrong-donor safety / regularization gain in both directions**
+>     (`Q→N zh wr-base +0.0063` vs `+0.0261` indep / `+0.0148` reset; `N→Q de wr-base -0.0011` vs `+0.0915` / `+0.0157`).
+> - **Exact Single-Stream Two-Way Byte-PoE (`blammoe/pilot/twoway_poe.py`, `scripts/pilot_twoway_poe.py`, 45 GB VRAM):**
+>   Exact 256-way byte marginalization across incompatible BPE tokenizers (`<1e-12` vs brute-force, 0 beam deaths across
+>   all 5 domains). On `n=40` docs (8/domain × 36 bytes, frozen v1 `moe_cum_noconf_safe` routers): all `10/10` single-model
+>   arms improve (`N -0.0284*`, `Q -0.0111*`), **`Fused Two-Way Byte-PoE` beats `Solo Byte-PoE` strictly (`1.0696 →
+>   1.0610`, `-0.0086 [-0.0161,-0.0022]` bpb)** and beats `Linear Mix` (`-0.0092 [-0.0169,-0.0027]`, negative in `5/5`
+>   domains; LOO-calibrated per-domain `α` PoE `-0.0083 [-0.0172,+0.0011]`; on `SoloPoE`-wrong bytes **`-0.0840
+>   [-0.1398,-0.0345]` bpb**; ~92% from `Q→N`). Live single-stream UTF-8 generation diverged cleanly (`5/10` prompts),
+>   and Carwash Riddle sampled rollouts shifted from `0/8` clear "drive" (`SoloPoE`) to `4/8` (`FusedPoE`). *(Caveat:
+>   `SoloPoE` uses fixed/LOO-domain `α`, not a learned per-position `α/β` head, and frozen v1 routers on `std_eval`.)*
+> - **3-Seed Residual Decomposition (`probe_nq_zh2` & `probe_nq_maths2`, closing Round-2 C1):** `cum_moe` beats
+>   `cum_attn` across 3 seeds on BOTH domains (`zh2`: `-0.0302 [-0.0382,-0.0225]` virgin / `-0.0324` eval, ~7.2–7.5σ;
+>   `maths2`: `-0.0369 [-0.0507,-0.0242]` virgin / `-0.0237` eval, ~4.5–5.5σ), while `embed` is null on both.
 > - **Hardware (2× CMP 170HX):** Always verify via `nvidia-smi` and set `CUDA_DEVICE_ORDER=PCI_BUS_ID`:
 >   **GPU 0 (`08:00.0`) = CMP 170HX (65 GB)**, **GPU 1 (`09:00.0`) = CMP 170HX (65 GB)**,
 >   **GPU 2 (`42:00.0`) = desktop RTX 3060 Ti (8 GB — NEVER TOUCH GPU 2!)**. `CUDA_VISIBLE_DEVICES=""` for CPU/pytest.
-> - **Next:** (1) Independent Round-2 CPU gauntlet review of the unified 5-domain bidirectional milestone,
->   (2) persistent fused-history multi-token generation / `HFFusedPair` integration (requiring float64 rule-7 audit),
->   or (3) vertical cross-layer latent model / true two-way byte-PoE shared-stream generation across both CMP cards.
+> - **Next Options:** (1) Train routers end-to-end under the Two-Way Byte-PoE objective on `sealed_v2` vs a capacity-matched
+>   per-position `α/β` Solo-PoE gating head (Round-2 §F stage 2), (2) persistent fused-history multi-token `HFFusedPair`
+>   integration (requiring full float64 rule-7 audit), or (3) fine-grained per-expert selection / cross-model expert routing
+>   on top of the confirmed 23/24-layer shared controller.
 
 **Older prompt (2026-11-29):**
 > Resume BLaMMoE: read docs/HANDOFF.md "START HERE", especially the 2026-11-29 code/ML review & repair
@@ -937,48 +945,73 @@ results in `results/toy_ab_gate/<unit>/fresh_{stale,fresh}_*.{json,log,pt}`.
     - **`de`** (base `2.5758`, **ZERO-SHOT!**): `moe_cum_all23_safe = -0.0099 [-0.0232,+0.0029]` (`-dommean = -0.0146`), **`resid = -0.0175 [-0.0332,-0.0019]`** (`-dommean = -0.0268`).
     - **`code_repo`** (base `2.3592`, **ZERO-SHOT!**): `moe_cum_all23_safe = -0.0052 [-0.0135,+0.0031]` (`wr-base = -0.0002`!), **`resid = -0.0155 [-0.0281,-0.0030]`** (`-dommean = -0.0211`).
     - **`prose_2026`** (base `2.9796`, 8 English sources where Nemotron beats Qwen, **ZERO-SHOT!**): `moe_cum_all23_safe = +0.0069 [-0.0023,+0.0158]` (tiny +0.23% cost, CI crosses 0, `-dommean = -0.0022`), `resid = +0.0132 [-0.0004,+0.0243]`.
-- **New Engines Built & Completed (2026-12-01, CPU `24 passed` across all pilot tests):**
+- **New Engines Built & Completed (2026-12-01, CPU `24 passed` across all pilot tests; Round-2 audit corrections applied):**
   - **Bidirectional `adopt_on_partner_wrong` across all 3 domains:** passes with strictly positive 95% CIs on `virgin_test`
     in ALL THREE domains and BOTH directions (`zh`: `7.27%/7.55%` vs `3.43%/2.76%` mean; `maths`: `9.86%` vs `6.10%` mean
     `[+0.94,+6.91]`; reverse `de` `N→Q`: `5.04%` vs `3.02%` mean `[+0.62,+3.49]` and `3.02%` wrong `[+0.40,+3.73]`;
-    `de` resid `6.65%/5.60%` vs `2.62%/3.39%` on BOTH splits).
+    `de` resid `6.65%/5.60%` vs `2.62%/3.39%` on BOTH splits). Note `maths`/`de` `std_eval` MoE cells are null.
   - **Complete 3×5 Bidirectional Zero-Shot Cross-Domain Matrix (`pilot_cross_domain.py`, `cross_domain_safety.json`):**
     - `zh`-only (`Q→N`) transfers zero-shot to `maths` (`-0.0189` MoE / `-0.0304` resid), `de` (`-0.0175` resid), `code_repo` (`-0.0155` resid); `prose_2026` `+0.0069` (ns).
-    - `maths`-only (`Q→N`) transfers zero-shot to `zh` (`-0.0121` MoE / `-0.0195` resid), `code_repo` (`-0.0111` MoE / `-0.0148` resid); `de` `-0.0005` (ns), `prose_2026` `+0.0112` (ns).
-    - `de`-only (`N→Q`, reverse!) transfers zero-shot to `code_repo` (`-0.0099 [-0.0169,-0.0026]` MoE), improves `prose_2026` (`-0.0045` MoE / `-0.0080` resid, `-dommean -0.0114/-0.0126`), with ZERO significant harm on `zh` (`+0.0078/+0.0030`) or `maths` (`+0.0116/-0.0002`).
-  - **Exact Residual Decomposition Control (`probe_nq_zh2/expert_select/decomp_control.json`, 5 hub layers `L22,29,34,36,38`):**
-    - `embed + cum_attn + cum_moe == resid` (`<1e-10` identity verified in `test_expert_router.py`).
-    - `virgin_test` / `std_eval`: **`cum_moe = -0.0513 / -0.0596`** (**70–77%** of `resid`'s `-0.0731 / -0.0777`),
-      `cum_attn = -0.0179 / -0.0184` (24%), `embed = -0.0036 / -0.0019` (null, crosses 0).
-    - **Paired `cum_moe − cum_attn`:** **`-0.0334 [-0.0451,-0.0217]`** virgin / **`-0.0412 [-0.0547,-0.0281]`** eval (**2.9–3.2× stronger, >6σ!**).
+    - `maths`-only (`Q→N`) transfers zero-shot to `zh` (`-0.0121` MoE / `-0.0195` resid), `code_repo` (`-0.0111` MoE / `-0.0148` resid); `de` `-0.0005` (ns), `prose_2026` `all23_safe +0.0112` (ns), while `all22_nofinal` shows small significant harm (`+0.0118 [+0.0018,+0.0204]`).
+    - `de`-only (`N→Q`, reverse!) transfers zero-shot to `code_repo` (`-0.0099 [-0.0169,-0.0026]` MoE), improves `prose_2026` (`-0.0045` MoE / `-0.0080` resid, `-dommean -0.0114/-0.0126`), with no significant harm on `zh` (`+0.0078/+0.0030`) or `maths` (`+0.0116/-0.0002`).
+  - **Exact Residual Decomposition Control — 3-Seed Confirmation (`probe_nq_zh2` & `probe_nq_maths2`, `seeds=[0,1,2]`, 3-seed+doc bootstrap CIs, closing Round-2 C1):**
+    - `embed + cum_attn + cum_moe == resid` (`<1e-10` algebra check verified in `test_expert_router.py`).
+    - **`zh2`** (5 hub layers `L22,29,34,36,38`): `virgin_test` / `std_eval` **`cum_moe = -0.0511 / -0.0554`** (68–71% of `resid -0.0755 / -0.0783`) vs `cum_attn = -0.0209 / -0.0230` vs `embed = -0.0020 / -0.0009` (null); **paired 3-seed+doc `cum_moe − cum_attn` = `-0.0302 [-0.0382,-0.0225]` virgin / `-0.0324 [-0.0410,-0.0233]` eval (~7.2–7.5σ!).**
+    - **`maths2`** (5 late hub layers `L31,34,38,45,47`): `virgin_test` / `std_eval` **`cum_moe = -0.0738 / -0.0453`** (76% / 59% of `resid -0.0969 / -0.0765`) vs `cum_attn = -0.0370 / -0.0216` vs `embed = -0.0023 / +0.0005` (null); **paired 3-seed+doc `cum_moe − cum_attn` = `-0.0369 [-0.0507,-0.0242]` virgin / `-0.0237 [-0.0347,-0.0140]` eval (~4.5–5.5σ!).**
   - **Bidirectional Self-Donor & Capacity-Matched Constant-Adapter Controls (`pilot_self_donor.py`, all 3 probes):**
-    - Self-donor (reader reading its own 9 layers including final layer = free recurrent extra compute) is statistically null on all 3 probes (`-0.0004` to `-0.0052` on virgin), and capacity-matched `const_trained_all23` is near zero (`-0.0035` to `+0.0007` virgin).
-    - Paired `real_moe_cum − self_all9_safe` (virgin / eval): `zh` **`-0.0488 / -0.0532`** (>7σ), `maths` **`-0.0652 / -0.0349`** (>6σ), reverse `de` **`-0.0131 [-0.0224,-0.0046]`** / **`-0.0044 [-0.0087,-0.0000]`** (`all22_nofinal`; `resid` beats all 3 controls strictly on BOTH splits across all 3 domains).
+    - Self-donor (reader reading its own 9 layers including final layer) is near-null on virgin (`-0.0004` to `-0.0052`; note small significant exceptions `zh self_content -0.0057`, `const -0.0035`, and some controls stopped at step 0/40).
+    - Paired `real_moe_cum − self_all9_safe` (virgin / eval): `zh` **`-0.0488 / -0.0532`**, `maths` **`-0.0652 / -0.0349`**, reverse `de` **`-0.0131 [-0.0224,-0.0046]`** virgin; on `de` `std_eval`, `all23` crosses 0 against all 3 controls while `all22_nofinal - self_safe = -0.0044 [-0.0087,-0.0000]` (`resid` beats all 3 controls strictly on BOTH splits across all 3 domains).
   - **3-Seed Write-to-Write Additive Per-Expert Selection (`probe_nq_zh2/expert_select/expert_select.json`, 24 active Qwen experts `Q35/Q41/Q47`):**
-    - Additive write-to-write single-layer experts transfer cleanly across 3 seeds (`C0_native = -0.0129 [-0.0204,-0.0053]` virgin / `-0.0099` eval; discrete hard top-6 `C2_sparse6 = -0.0102 / -0.0109`, `-mean = -0.0125 / -0.0118`, keeping ~100% of 3-layer gain using only 25% of experts).
+    - Additive write-to-write single-layer experts transfer cleanly across 3 seeds (`C0_native = -0.0129 [-0.0204,-0.0053]` virgin / `-0.0099` eval; discrete hard top-6 `C2_sparse6 = -0.0102 / -0.0109`, `-mean = -0.0125 / -0.0118`, retaining 79% virgin / ~100% eval of 3-layer native gain using 6 of 24 experts).
     - Causal hiding passes strictly on BOTH splits: `C5_hide_top4 − C5_hide_bot4 = +0.0052 [+0.0004,+0.0097]` virgin / `+0.0055 [+0.0010,+0.0101]` eval (`C5_sp_hide_top2 − bot2 = +0.0049 / +0.0050`).
-    - **Honest attribution finding (mirrors toy `toy-char-gate2`):** `C2_learned` does NOT beat `C0_native` (`+0.0026 / +0.0009`), shuffling expert IDs costs `0.0000` (`C3_shuf_id`), and 3-seed expert-ID Jaccard is low (`0.05–0.25`, `Q41` LOO Spearman `+0.14`), whereas shuffling Qwen's native weights (`C4_shuf_w`) cuts eval gain in half (`-0.0045 [-0.0092,-0.0004]`). Thus within a token's already-routed 8 experts, **Qwen's native context-sensitive routing weights already pick the right experts**, and cumulative depth aggregation (`cum_moe = -0.0513 / -0.0596`) carries ~4× more signal than 3 isolated single layers (`-0.0129 / -0.0099`).
-  - **Unified 5-Domain Bidirectional MoE Sharing (`blammoe/pilot/multidomain.py`, `scripts/pilot_multidomain.py`, `tests/test_multidomain.py`, `multidomain_{nq,qn}/multidomain_summary.json`) — COMPLETED ACROSS 3 SEEDS ON BRAND-NEW SEALED TEST SPLIT + 6 EVAL DOMAINS:**
-    - Balanced 5-domain source-disjoint plans (`en, code, maths, de, zh`; `4,200 fit / 900 val / 900 sealed` per domain, `150/150` untouched sealed sources on `en/code/maths/de`; exact-prefix cache hit **`93.2%` `Q→N` / `94.5%` `N→Q`** across all 30,000 multi-domain positions).
-    - **Universal 5-domain linear alignment confirmed in BOTH directions:** One domain-balanced pooled 5-domain WP4 ridge matches or beats single-domain ridges across all 5 domains (`resid` pooled/single = **`1.03×–1.21×` `Q→N`** and **`1.00×–1.29×` `N→Q`**; `moe_cum` `0.93×–1.06×` `Q→N`).
-    - **`Q → N` (23 Nemotron MoE layers reading Qwen, 3 seeds, ZERO domain labels):**
-      - ALL 3 variants pass the 5-domain No-Harm Gate (`worst_domain <= +0.005`) — in fact **EVERY SINGLE ONE of the 11/11 domain×split cells improved (`< 0`)**!
-      - Pre-reg `moe_cum_conf_safe` (100% MoE): `sealed_test` macro = **`-0.0189`** (worst = `-0.0048` on `en`; `code -0.0185`, `maths -0.0197`, `de -0.0303`, `zh -0.0210`, 4/5 CIs strictly `< 0`); `std_eval` `prose_2026 -0.0028` (`-dommean -0.0136`), `code_repo -0.0139`, `maths -0.0252`, `de -0.0199`, `zh -0.0218`, untouched `code_tf2026 -0.0188` (5/6 CIs strictly `< 0`).
-      - `moe_cum_noconf_safe` (100% MoE): `sealed_test` macro = **`-0.0222`** (3/3 seeds negative on ALL 5/5 domains: `en -0.0059`, `code -0.0205`, `maths -0.0250`, `de -0.0322`, `zh -0.0274`); `resid_conf_safe` macro = **`-0.0346`** (`maths -0.0515 / -0.0564`, `zh -0.0458 / -0.0442`, `de -0.0389`, `code -0.0343`).
-      - Partner-confidence gating (`conf` vs `noconf`) consistently lowered `wr-base` across all 11 `Q→N` cells, trading a few millibits of peak `zh`/`maths` gain for tighter wrong-donor safety.
-    - **Reverse `N → Q` (24 Qwen MoE layers reading Nemotron's routed-only MoE excluding shared expert, 3 seeds, ZERO domain labels):**
-      - `moe_cum_noconf_safe` (100% MoE) passes the 5-domain No-Harm Gate cleanly (**macro = `-0.0070`, worst = `+0.0012`**, zero spiky seeds!): **`sealed_test [en] = -0.0181 [-0.0308,-0.0068]`** (3/3 seeds strongly negative: `[-0.0224,-0.0156,-0.0162]`, `wr-base = +0.0004` — exact mirror complement of `Q→N`!), `de -0.0092` sealed / **`-0.0078 [-0.0148,-0.0014]`** eval, `zh -0.0052`, `maths -0.0037`, `prose_2026 -0.0050`, `code_repo -0.0052`, `code_tf2026 -0.0062`.
-      - `resid_conf_safe` passes No-Harm (**macro = `-0.0088`, worst = `+0.0022`**): **`en -0.0199 [-0.0381,-0.0052]`**, **`zh -0.0094 [-0.0203,-0.0001]`**, **`prose_2026 -0.0125 [-0.0217,-0.0059]`**, **`code_repo -0.0065 [-0.0121,-0.0015]`**, **`code_tf2026 -0.0066 [-0.0142,-0.0002]`**; zero harm on `maths`/`zh` eval.
-      - *Honest note on pre-reg `moe_cum_conf_safe` in reverse `N→Q`:* seed 0 spiked (`+0.006/+0.018/+0.029`) while seeds 1–2 were cleanly negative (`en -0.015/-0.018`, `de -0.005/-0.009`, `zh -0.004/-0.012`), causing the 3-seed average to fail No-Harm (`worst = +0.0081`). Simpler `moe_cum_noconf_safe` is the most stable all-domain MoE router across both directions (`6/6` seeds clean, both directions pass No-Harm!).
-    - **Definitive 3-Space Partner Shift on Unified 5-Domain `sealed_test` (`scripts/pilot_multidomain_shift.py`, `multidomain_{nq,qn}/multidomain_shift.json`):**
-      - **`Q → N` (pooled 4,500 sealed pos, ZERO domain labels):** ALL 3 variants pass **`DEFINITIVE_PARTNER_SHIFT = True`** (`moe_cum_conf_safe`: `flip 3.96%`, `byte_net_m +0.0022 [+0.0019,+0.0026]` +12σ, `adopt 6.87%` vs `3.44%`, `pw_adopt 5.61%` vs `2.93%` `+2.68% [+1.44,+4.05]`; `moe_cum_noconf_safe`: `flip 4.56%`, `byte_net_m +0.0029`, `adopt 7.92%` vs `4.96%`, `pw_adopt 6.76%` vs `3.95%` `+2.81% [+1.28,+4.36]`; `resid_conf_safe`: `flip 5.60%`, `byte_net_m +0.0038`, `pw_adopt 7.53%` vs `3.44%` `+4.08%`). Strictly positive `byte_net_m` on **5/5 sealed domains individually** (`en, code, maths, de, zh`).
-      - **Reverse `N → Q` (`moe_cum_noconf_safe`, 100% routed Nemotron MoE):** passes **`DEFINITIVE_PARTNER_SHIFT = True` on brand-new English `sealed_test [en]`** (`byte_net_m +0.0006 [+0.0003,+0.0008]`, `adopt 9.33%` vs `4.44%` mean, `pw_adopt 6.90%`, `+4.02%` vs mean — **4th independent domain to pass `DEFINITIVE_PARTNER_SHIFT`: `zh`, `maths`, `de`, `en`!**) and strictly positive `byte_net_m` on **5/5 sealed domains individually** (pooled `+0.0013 [+0.0010,+0.0015]`, +10σ).
-    - **Live 5-Domain Bidirectional 30B↔30B Generation (`scripts/pilot_live_twoway.py`, 45.00 GB VRAM for both 4-bit 30B MoEs + both unified routers):**
-      - `live_twoway_moe_cum_conf_safe.json`: `Q→N` `53.3%` div solo / `66.7%` vs mean; `N→Q` `56.7%` div solo / `66.7%` vs mean.
-      - `live_twoway_moe_cum_noconf_safe.json` (6/6-seed champion): `Q→N` **`76.7%` (`23/30`) div solo** (`100%` on `code_repo`, `83.3%` on `de`/`prose_2026`, `66.7%` on `zh`, `50%` on `maths`; `63.3%` vs mean); `N→Q` **`70.0%` (`21/30`) div solo** (`63.3%` vs mean), with Qwen automatically opening ~45% wider on `de` (`0.294`) and `prose_2026` (`0.271`) than `zh` (`0.198`) and `maths` (`0.199`) with zero domain labels!
-  - **Second-Domain Residual Decomposition Replication (`probe_nq_maths2/expert_select/decomp_control.json`, late reasoning hub layers `L31,34,38,45,47`):**
-    - `virgin_test` / `std_eval`: **`cum_moe = -0.0681 / -0.0385`** vs `cum_attn = -0.0380 / -0.0185` vs `embed = -0.0060 / -0.0020` (null, crosses 0), `resid = -0.0975 / -0.0812`.
-    - **Paired `cum_moe − cum_attn`:** **`-0.0301 [-0.0451,-0.0153]`** virgin (1.8×, ~4σ) / **`-0.0200 [-0.0293,-0.0113]`** eval (2.1×, >4σ) — cleanly replicating the `zh` finding (2.9–3.2×, >6σ) on mathematical reasoning!
+    - **Honest attribution finding (mirrors toy `toy-char-gate2`):** `C2_learned` does NOT beat `C0_native` (`+0.0026 / +0.0009`), shuffling expert IDs costs `0.0000` (`C3_shuf_id`), and 3-seed expert-ID Jaccard is low (`0.05–0.25`, `Q41` LOO Spearman `+0.14`), whereas shuffling Qwen's native weights (`C4_shuf_w`) cuts `std_eval` gain (`-0.0045 [-0.0092,-0.0004]`) while null on `virgin_test`. Cumulative depth hidden-state blending (`cum_moe = -0.0513 / -0.0596`) delivers ~4× larger total gain than 3-layer additive write-to-write injection (`-0.0129 / -0.0099`, noting different injection operators).
+  - **Unified 5-Domain Bidirectional MoE Sharing v1 (`blammoe/pilot/multidomain.py`, `scripts/pilot_multidomain.py`, `tests/test_multidomain.py`, `multidomain_{nq,qn}/multidomain_summary.json`) — COMPLETED ACROSS 3 SEEDS (with Round-2 Audit errata below):**
+    - Balanced 5-domain source-disjoint plans (`en, code, maths, de, zh`; `4,200 fit / 900 val / 900 sealed` per domain; `150/150` sealed sources absent from prior probe training on `en/code/maths/de`, `0/150` on `zh` because prior `zh` probes covered all 3,600 sources; exact-prefix cache hit `93.2%` `Q→N` / `94.5%` `N→Q`). *Round-2 caveat:* v1 had 16–18/150 `code` 200-char near-duplicates across splits and 94/750 `nq`-sealed sources inside `qn` fit (fixed in `sealed_v2`).
+    - **Pooled 5-domain WP4 ridge vs single-domain at one mid/late hub layer (`val`):** `Q→N` `resid 1.03×–1.21×`, `moe_cum 0.93×–1.06×`; `N→Q` `resid 1.00×–1.29×`, `moe_cum 0.79×–0.99×`.
+    - **`Q → N` (23 Nemotron MoE layers reading Qwen, 3 seeds, zero domain labels at inference):**
+      - ALL 3 variants improve all 11/11 domain×split cells in point estimate (note v1 `std_eval -dommean` was transductive `He.mean(0)`, fixed to fit-only in `v2`).
+      - Pre-reg `moe_cum_conf_safe` (100% MoE): `sealed_test` macro = **`-0.0189`** (worst = `-0.0048` on `en` [ns]; `code -0.0185`, `maths -0.0197`, `de -0.0303`, `zh -0.0210`, 4/5 CIs strictly `< 0`); `std_eval` `prose_2026 -0.0028` (ns), `code_repo -0.0139`, `maths -0.0252`, `de -0.0199`, `zh -0.0218`, untouched `code_tf2026 -0.0188` (5/6 CIs strictly `< 0`).
+      - `moe_cum_noconf_safe` (100% MoE): `sealed_test` macro = **`-0.0222`** (3/3 seeds `< 0` on all 5/5 domains: `en -0.0059` [CI hi `+0.0088`], `code -0.0205`, `maths -0.0250`, `de -0.0322`, `zh -0.0274`; untouched `code_tf2026 -0.0187`); `resid_conf_safe` macro = **`-0.0346`**.
+      - Partner-confidence gating (`conf` vs `noconf`, affected by Round-2 double-norm bug A2) lowered `wr-base` in `9/11` `Q→N` cells (exceptions: sealed `maths .0073 vs .0066`, `de .0034 vs .0016`).
+    - **Reverse `N → Q` (24 Qwen MoE layers reading Nemotron's routed-only MoE excluding shared expert, 3 seeds, zero domain labels at inference):**
+      - **Pre-registered primary `moe_cum_conf_safe` FAILED** (macro `-0.0003`, worst sealed `+0.0081`, seed 0 spiked `+0.006/+0.018/+0.029` while seeds 1–2 were negative; affected by Round-2 double-norm bug A2 and `8×` fast LR on `gate_extra_*`).
+      - Post-hoc `moe_cum_noconf_safe` (100% MoE, chosen after seeing v1 `sealed_test` — requires fresh `sealed_v2` confirmation!) achieved macro **`-0.0070`**, worst sealed **`+0.0012`** (passing the point-estimate `≤+0.005` sealed gate; `code` CI upper bound `+0.0098`; `std_eval` seed-0 `maths +0.0056`, `zh` positive 3/3 seeds at `+0.0018` mean): **`sealed_test [en] = -0.0181 [-0.0308,-0.0068]`** (only sealed domain with CI excluding 0; 3/3 seeds `[-0.0224,-0.0156,-0.0162]`, `wr-base +0.0004`), `de -0.0092` sealed / **`-0.0078 [-0.0148,-0.0014]`** eval, `zh -0.0052`, `maths -0.0037`.
+      - `resid_conf_safe` macro **`-0.0088`**, worst sealed `+0.0022` (`en -0.0199 [-0.0381,-0.0052]`, `zh -0.0094 [-0.0203,-0.0001]`, `prose_2026 -0.0125`, `code_repo -0.0065`, `code_tf2026 -0.0066`).
+    - **Definitive 3-Space Partner Shift on Unified 5-Domain `sealed_test` (`scripts/pilot_multidomain_shift.py`, seed 0 only):**
+      - **`Q → N` (pooled 4,500 sealed pos):** ALL 3 variants pass **`DEFINITIVE_PARTNER_SHIFT = True`** (`moe_cum_noconf_safe`: `flip 4.56%`, `byte_net_m +0.0029`, `adopt 7.92%` vs `4.96%`, `pw_adopt 6.76%` vs `3.95%` `+2.81% [+1.28,+4.36]`; `moe_cum_conf_safe`: `pw_adopt +2.68% [+1.44,+4.05]`; `resid_conf_safe`: `pw_adopt +4.08%`). Strictly positive `byte_net_m` on 5/5 domains individually (per-domain full `DEF_SHIFT` passes on `de` all 3 + `maths` resid).
+      - **Reverse `N → Q` (pooled 4,500 sealed pos):** **pooled `DEF_SHIFT = False` for all 3 variants** and pooled `pw_adopt` is null (`noconf +1.11% [-0.12,+2.42]`, `conf -0.11%`). Per-domain, only 1/15 domain×variant cell (`noconf` on `en`) passes full `DEF_SHIFT = True` (`byte_net_m +0.0006 [+0.0003,+0.0008]`, `adopt 9.33%` vs `4.44%`, `pw_adopt 6.90%`, `+4.02%` vs mean), while `byte_net_m` is strictly positive on 5/5 domains individually (pooled `+0.0013 [+0.0010,+0.0015]`).
+    - **Live 5-Domain Bidirectional 30B↔30B Generation (`scripts/pilot_live_twoway.py`, 45.00 GB VRAM):**
+      - `live_twoway_moe_cum_noconf_safe.json`: `Q→N` `fused≠solo 76.7% (23/30)` matching `mean≠solo 76.7% (23/30)` (`fused≠mean 63.3%`); `N→Q` `fused≠solo 70.0% (21/30)` vs `mean≠solo 46.7% (14/30)` (`fused≠mean 63.3%`). No truth-scored fluency metric on these rollouts.
+      - *Invalidated:* `live_twoway_moe_cum_conf_safe.json` is invalid as a test of the trained router due to Round-2 A2/A3 double-norm train/serve skew (`multidomain.py` normed twice vs `live_gen.py` normed once).
+  - **Exact Byte-Synchronized Two-Way Product-of-Experts (`blammoe/pilot/twoway_poe.py`, `scripts/pilot_twoway_poe.py`, `tests/test_twoway_poe.py`, `twoway_poe_moe_cum_noconf_safe.json`, 45.0 GB VRAM, frozen v1 `moe_cum_noconf_safe` routers):**
+    - Exact 256-way next-byte marginalization over incompatible BPE tokenizers (verified `<1e-12` vs brute-force enumeration and 0 exact-zero beam deaths across all 5 domains on both real vocabularies) with incremental UTF-8 validity masking.
+    - **Teacher-forced 5-domain synergy benchmark (`n=40` docs = 8/domain × 36 bytes across `zh, maths, de, prose_2026, code_repo`, exact bits/byte):**
+      - All 10/10 single-model arms improved: `N: 1.1546 → 1.1262 (-0.0284 [-0.0437,-0.0150] bpb)`, `Q: 1.1599 → 1.1488 (-0.0111 [-0.0175,-0.0049] bpb)`.
+      - **`Fused Two-Way Byte-PoE` beats `Solo Byte-PoE` strictly:** `1.0696 → 1.0610` (**`-0.0086 [-0.0161,-0.0022]` bpb**; `code_repo -0.0152 [-0.0304,-0.0013]`, `prose_2026 -0.0131`, `de -0.0089`, `maths -0.0072`, `zh +0.0014`).
+      - **Controls & attribution:** `Fused Linear Mix − Solo Linear Mix = -0.0092 [-0.0169,-0.0027]` bpb (negative in 5/5 domains); LOO-calibrated per-domain `α` PoE = `-0.0083 [-0.0172,+0.0011]`; half-fused attribution shows `PoE(N_fused, Q_solo) − SoloPoE = -0.0080 [-0.0152,-0.0016]` (~92% from `Q→N`) vs `PoE(N_solo, Q_fused) − SoloPoE = -0.0006 [-0.0032,+0.0021]`. On bytes where `SoloPoE` got the next byte wrong (`n=39` docs): **`-0.0840 [-0.1398,-0.0345]` bpb**. *(Caveat per Round-2 §F: Solo PoE uses fixed/LOO-domain `α`, not a learned per-position `α/β` gating head, and uses v1 routers on `std_eval`.)*
+    - **Live single-stream two-way generation & Carwash Riddle:** `5/10` prompts diverged cleanly between `SoloPoE` and `FusedPoE` (100% valid UTF-8 across all 5 languages, e.g. `wiki-de#93` fixed `'- tschen'` → `'- tischen'`); on the Carwash Riddle, forced-choice `drive_share` shifted `32.0% → 32.7%` and free-running sampled rollouts shifted from **`0/8` clear "drive" (`SoloPoE`) to `4/8` clear "drive" (`FusedPoE`)**.
+  - **Confirmatory `sealed_v2` & Vertical Cross-Layer Latent Controller ("Latent Model v1", `blammoe/pilot/latent_controller.py`, `tests/test_latent_controller.py`, `multidomain_v2_{nq,qn}`):**
+    - Built canonical shared `sealed_v2` split (`plan-seed 2027`, alignment-invariant 200-char winnowing dedup, `750/750` sealed windows brand-new vs v1, `600/750` untouched by any prior probe, zero source or content overlap across splits or directions).
+    - Tested 4 pre-registered 100%-routed-MoE (`moe_cum`) variants across 3 seeds (`0,1,2`, 400 steps) with all Round-2 bugs fixed (`head_from_normed`, 100% cross-domain `p_wrong=0.15`, normal `1×` LR on `gate_extra_*`, fit-only `std_eval` dommean, all seeds' checkpoints + `sealed_nats.pt` saved): `indep_noconf`, `vgru_reset` (shared layer-embedded cross-layer MLP with zeroed state = exact capacity control), `vgru_vertical` (shared vertical GRU carrying depth state `z_l` + `vgru_tokshuf` causal state-shuffle control), and `indep_conf_fixed`.
+    - **Reverse `N → Q` (`multidomain_v2_qn`, 24 Qwen MoE layers reading Nemotron routed-only MoE excluding shared expert) — CONFIRMED across all 4 variants & all 12 seeds:**
+      - **`indep_conf_fixed`** (single-norm + 1× LR): 5-dom macro & pooled **`-0.0094 [-0.0141,-0.0047]`** (seeds `[-.0103,-.0095,-.0084]`, **15/15 domain×seed cells negative**, worst `-0.0024` [CI hi `+0.0054`], `wr-base` `-0.0023..+0.0020`; `std_eval` significant on `prose_2026 -0.0090*`, `de -0.0121*`, untouched `code_tf2026 -0.0078*`). Directly confirms the v1 `N→Q` `conf` failure was caused by the Round-2 double-norm + 8× LR bugs.
+      - **`vgru_reset`:** macro **`-0.0088 [-0.0146,-0.0032]`** (all 5/5 domains negative, worst `-0.0023` [CI hi `+0.0059`]).
+      - **`vgru_vertical` (primary):** macro **`-0.0086 [-0.0133,-0.0042]`** (all 5/5 domains negative: `en -0.0152*`, `de -0.0138*`, `zh -0.0067`, `maths -0.0057`, `code -0.0017`, `wr-base ≤ +0.0021` on all 5 sealed domains and `-0.0069` on `std_eval [de]`).
+      - **`indep_noconf`:** macro **`-0.0077 [-0.0117,-0.0039]`** (`en -0.0106*`, `de -0.0125*`, `zh -0.0106*`, worst `+0.0003`; seed 1 leaked `wr-base +0.0495..+0.0915`).
+      - **Vertical latent state contrasts (`N → Q`, honest null on CE):** `vgru_vertical − vgru_reset = +0.0002 [-0.0044,+0.0051]`, `vgru_vertical − vgru_tokshuf = +0.0005 [-0.0014,+0.0023]` (shared cross-layer MLP + fixed confidence drive the CE gain; recurrent `z_l` is CE-null in `N→Q` while sharply stabilizing `wr-base`).
+      - **3-Seed Partner Shift (`multidomain_v2_qn/multidomain_shift.json`):** `vgru_reset` passes pooled `DEF_SHIFT = True` in **`2/3` seeds** AND pooled **`adopt_on_partner_wrong` CI > 0 in `2/3` seeds** (`+2.08% [+0.78,+3.34]` seed 1, `+1.86% [+0.42,+3.44]` seed 2; mean `+1.68%` — first reverse `N→Q` pooled `pw_adopt` confirmation!); `indep_conf_fixed` passes pooled `DEF_SHIFT` in **`2/3` seeds** (`pw_adopt +1.10%` mean); `vgru_vertical` `1/3`; `indep_noconf` `0/3`. All `12/12` variant×seed runs have strictly positive `byte_net_m`.
+    - **Forward `Q → N` (`multidomain_v2_nq`, 23 Nemotron MoE layers reading Qwen's 100% routed MoE) — CONFIRMED across all 4 variants & all 12 seeds:**
+      - **`vgru_vertical` (primary):** 5-dom macro & pooled **`-0.0231 [-0.0325,-0.0142]`** (seeds `[-.0237,-.0220,-.0237]`, **15/15 domain×seed cells negative**, worst `-0.0025` [CI hi `+0.0117`]: `zh -0.0487*`, `maths -0.0263*`, `code -0.0224*`, `de -0.0159`, `en -0.0025`; `std_eval` significant on `maths -0.0438*`, `zh -0.0389*`, `de -0.0210*`, untouched `code_tf2026 -0.0211*`), with the **lowest wrong-donor harm on every domain** (`zh wr-base +0.0063` vs `+0.0261` `indep_noconf` and `+0.0148` `vgru_reset`; `std_eval de +0.0101` vs `+0.0260 / +0.0338`).
+      - **`indep_noconf`:** macro **`-0.0224 [-0.0316,-0.0131]`** (`zh -0.0469*`, `code -0.0257*`, `maths -0.0247*`, `de -0.0155`, `en +0.0008`).
+      - **`vgru_reset`:** macro **`-0.0223 [-0.0319,-0.0121]`** (`zh -0.0465*`, `maths -0.0270*`, `code -0.0248*`, `de -0.0149`, `en +0.0016`).
+      - **`indep_conf_fixed`:** macro **`-0.0193 [-0.0293,-0.0083]`** (`zh -0.0312` [seed 0 `-0.0140` vs seeds 1–2 `-0.0394/-0.0402`; paired vs `indep_noconf` `+0.0157 [+0.0003,+0.0496]` on `zh`], `maths -0.0249*`, `code -0.0230*`, `de -0.0181*`, `en +0.0007`).
+      - **Vertical latent state contrasts (`Q → N`, honest CE null mirroring `N → Q`):** `vgru_vertical − vgru_reset = -0.0008 [-0.0042,+0.0022]`, `vgru_vertical − indep_noconf = -0.0008 [-0.0045,+0.0029]`, `vgru_vertical − vgru_tokshuf = -0.0002 [-0.0016,+0.0013]`. Confirms in both directions that the external recurrent depth state `z_l` adds no clean-partner CE beyond the receiver's own residual stream, while consistently improving wrong-donor safety / depth regularization.
+      - **3-Seed Partner Shift (`multidomain_v2_nq/multidomain_shift.json`):** **`12/12` (all 4 variants × all 3 seeds) pass pooled `DEF_SHIFT = True` AND pooled `adopt_on_partner_wrong` CI > 0** (`vgru_reset +3.29%` mean [up to `+4.64% [+3.00,+6.24]`], `vgru_vertical +2.94%`, `indep_noconf +2.44%`, `indep_conf_fixed +2.44%`; `byte_net_m +0.0033..+0.0042`).
+  - **Round-2 Independent Dual-Model CPU Audit (`review_20261201_claude.md`, `review_20261201_codex.md`, 2026-12-01) — ALL CODE BUGS FIXED:**
+    1. **Bug A2/A3 (double-normed donor confidence):** `compute_donor_confidence` passed already-normed `resid_norm` into `stack.head` (re-applying `final_norm`, distorting entropy by 1.3–1.9 bits and skewing live vs train). Fixed via `HFStack.head_from_normed` (`hf_pair.py` + `multidomain.py`, unit-tested to `<1e-5`).
+    2. **Bug A4 (100% same-domain training `p_wrong` roll):** rolling 10 round-robin 5-domain windows by `M // 2 = 30` landed 100% same-domain. Fixed via `midrouter.cross_domain_wrong_indices` (100% cross-window & cross-domain, unit-tested). Moved `gate_extra_*` out of `8×` fast LR group.
+    3. **Bug A10 & E6 (code near-dupes & cross-direction overlap):** upgraded `build_multidomain_plan` with alignment-invariant 200-char winnowing dedup + `shared_split_sources` + `avoid_sealed_hard` (100% disjoint from v1 and shared across `nq`/`qn`).
+    4. **Bug A11 & E3 (transductive `std_eval` dommean & seed persistence):** `pilot_multidomain.py` now uses strictly fit-only domain means on `std_eval`, saves ALL seeds' checkpoints (`multidomain_all_seeds_ckpt.pt`) + per-position `sealed_nats.pt`, and reports CI upper bounds for No-Harm.
 
 **Next options as of 2026-11-04 (before the decision above):**
 - (1) **Small-level real-MoE pilot** (the size ladder's next rung; the toy depth result argues for

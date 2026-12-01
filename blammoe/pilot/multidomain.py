@@ -13,6 +13,8 @@ Provides:
 """
 from __future__ import annotations
 
+from collections import deque
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -43,13 +45,15 @@ def compute_donor_confidence(
     post-norm final residuals ``resid_norm [N, D]``:
     ``[entropy_bits, max_prob, top1_minus_top2_prob]``.
 
-    Strictly causal: uses only the donor's own state at ``text[:p]`` and frozen LM head."""
+    Strictly causal: applies ONLY ``lm_head`` (``head_from_normed``) to already-normed
+    ``resid_norm`` so ``final_norm`` is never applied twice (fixing Round-2 audit A2)."""
     dev = next(stack.lm.parameters()).device
     N = resid_norm.shape[0]
     out = torch.empty((N, 3), dtype=torch.float32)
+    head_fn = stack.head_from_normed if hasattr(stack, "head_from_normed") else stack.head
     for s in range(0, N, chunk):
         h = resid_norm[s:s + chunk].to(device=dev)
-        logits = stack.head(h).float()
+        logits = head_fn(h).float()
         log_p = F.log_softmax(logits, dim=-1)
         p = log_p.exp()
         ent_bits = -(p * log_p).sum(dim=-1) / LN2
@@ -159,6 +163,37 @@ def fit_mid_ridge_balanced(
     return aff_by_l, stats_by_l
 
 
+def _text_shingles(txt: str, span: int = 200) -> set[bytes]:
+    """Deterministic alignment-invariant winnowing fingerprints guaranteeing ZERO false negatives
+    for any exact substring overlap of length ``>= span`` at ANY character offset.
+
+    Uses ``k = span // 2`` character k-grams hashed with 64-bit BLAKE2b and a sliding minimum
+    window of ``w = span - k + 1``. Any two documents sharing an exact substring of length
+    ``>= span`` share an identical window of ``w`` consecutive ``k``-grams and therefore emit
+    at least one identical fingerprint regardless of alignment."""
+    k = max(1, span // 2)
+    if len(txt) < k:
+        return {hashlib.blake2b(txt.encode("utf-8", "ignore"), digest_size=8).digest()}
+    w = max(1, span - k + 1)
+    hs = [
+        hashlib.blake2b(txt[i : i + k].encode("utf-8", "ignore"), digest_size=8).digest()
+        for i in range(len(txt) - k + 1)
+    ]
+    if len(hs) <= w:
+        return {min(hs)}
+    dq: deque[tuple[int, bytes]] = deque()
+    fps: set[bytes] = set()
+    for i, h in enumerate(hs):
+        while dq and dq[-1][1] >= h:
+            dq.pop()
+        dq.append((i, h))
+        if dq[0][0] <= i - w:
+            dq.popleft()
+        if i >= w - 1:
+            fps.add(dq[0][1])
+    return fps
+
+
 def build_multidomain_plan(
     train_jsonl: Path,
     reader_views_pt: Path,
@@ -175,13 +210,23 @@ def build_multidomain_plan(
     skip_chars: int = 64,
     seed: int = 2026,
     avoid_sealed_sources: set[str] | None = None,
+    avoid_sealed_hard: set[str] | None = None,
+    shared_split_sources: dict[str, dict[str, list[str]]] | None = None,
+    content_dedup_span: int = 200,
 ) -> dict:
-    """Build a balanced 5-domain source-disjoint ``fit / val / sealed_test`` sampling plan.
+    """Build a balanced 5-domain source-disjoint AND content-deduplicated ``fit / val / sealed_test``
+    sampling plan.
 
-    Sources in ``avoid_sealed_sources`` (e.g. sources previously evaluated in single-domain
-    exploratory probes) are excluded from ``sealed_test`` whenever enough untouched sources exist,
-    ensuring ``sealed_test`` contains genuinely unseen sources."""
+    Fixes Round-2 audit findings A9–A10 & E6:
+    - Enforces zero alignment-invariant ``content_dedup_span``-char content overlap between
+      ``sealed_test``, ``val``, and ``fit`` so duplicate code files under different source IDs
+      never cross splits.
+    - Prioritizes ``sealed_test`` candidates outside both ``avoid_sealed_hard`` (e.g. all v1
+      multidomain sources) and ``avoid_sealed_sources`` (e.g. prior single-domain probe sources).
+    - Accepts ``shared_split_sources`` so both ``nq`` and ``qn`` can share ONE identical canonical
+      ``fit / val / sealed_v2`` partition with zero cross-direction source contamination."""
     avoid = avoid_sealed_sources or set()
+    avoid_hard = avoid_sealed_hard or set()
     vr = load_views(reader_views_pt)
     vd = load_views(donor_views_pt)
 
@@ -198,43 +243,73 @@ def build_multidomain_plan(
     gen = torch.Generator().manual_seed(seed)
     splits_out: dict[str, list[dict]] = {"fit": [], "val": [], "sealed_test": []}
     counts_out: dict[str, dict[str, dict[str, int]]] = {}
+    chosen_sources: dict[str, dict[str, list[str]]] = {}
 
     for d in domains:
         rows_d = by_dom[d]
-        # Group by source (usually 1 window/source, keep deterministic order)
         src_map: dict[str, list[tuple[int, dict]]] = {}
         for wi, r in rows_d:
             src_map.setdefault(r["source"], []).append((wi, r))
-        all_srcs = sorted(src_map.keys())
-        fresh_srcs = [s for s in all_srcs if s not in avoid]
-        used_srcs = [s for s in all_srcs if s in avoid]
 
-        # Deterministically permute fresh and previously-seen pools separately
         def _shuf(lst: list[str]) -> list[str]:
             if not lst:
                 return []
             p = torch.randperm(len(lst), generator=gen).tolist()
             return [lst[i] for i in p]
 
-        fresh_s = _shuf(fresh_srcs)
-        used_s = _shuf(used_srcs)
-        # Prioritize untouched fresh sources for sealed_test!
-        pool = fresh_s + used_s
-        need_tot = n_fit_per_dom + n_val_per_dom + n_sealed_per_dom
-        if len(pool) < need_tot:
-            raise ValueError(f"Domain {d!r} has only {len(pool)} sources, need {need_tot}")
+        if shared_split_sources is not None and d in shared_split_sources:
+            sealed_srcs = list(shared_split_sources[d]["sealed_test"])
+            val_srcs = list(shared_split_sources[d]["val"])
+            fit_srcs = list(shared_split_sources[d]["fit"])
+        else:
+            all_srcs = sorted(src_map.keys())
+            tier0 = _shuf([s for s in all_srcs if s not in avoid_hard and s not in avoid])
+            tier1 = _shuf([s for s in all_srcs if s not in avoid_hard and s in avoid])
+            tier2 = _shuf([s for s in all_srcs if s in avoid_hard])
+            # Pick sealed_test first from freshest tiers, deduplicating content fingerprints
+            seen_shingles: set[bytes] = set()
 
-        sealed_srcs = pool[:n_sealed_per_dom]
-        rem = _shuf(pool[n_sealed_per_dom:])
-        val_srcs = rem[:n_val_per_dom]
-        fit_srcs = rem[n_val_per_dom:n_val_per_dom + n_fit_per_dom]
+            def _take_dedup(cands: list[str], target_n: int) -> list[str]:
+                picked = []
+                for s in cands:
+                    if len(picked) >= target_n:
+                        break
+                    txt = src_map[s][0][1]["text"]
+                    sh = _text_shingles(txt, span=content_dedup_span) if content_dedup_span > 0 else set()
+                    if sh and (sh & seen_shingles):
+                        continue
+                    seen_shingles.update(sh)
+                    picked.append(s)
+                return picked
 
-        # Strict source-disjointness assertion
+            sealed_srcs = _take_dedup(tier0 + tier1 + tier2, n_sealed_per_dom)
+            sealed_set = set(sealed_srcs)
+            rem = _shuf([s for s in all_srcs if s not in sealed_set])
+            val_srcs = _take_dedup(rem, n_val_per_dom)
+            val_set = set(val_srcs)
+            rem2 = [s for s in rem if s not in val_set]
+            fit_srcs = _take_dedup(rem2, n_fit_per_dom)
+            if len(sealed_srcs) < n_sealed_per_dom or len(val_srcs) < n_val_per_dom or len(fit_srcs) < n_fit_per_dom:
+                raise ValueError(
+                    f"Domain {d!r} after content dedup has fit={len(fit_srcs)}/{n_fit_per_dom}, "
+                    f"val={len(val_srcs)}/{n_val_per_dom}, sealed={len(sealed_srcs)}/{n_sealed_per_dom}"
+                )
+
+        # Strict source-disjointness AND alignment-invariant content-disjointness assertions!
         s_fit, s_val, s_seal = set(fit_srcs), set(val_srcs), set(sealed_srcs)
         assert not (s_fit & s_val) and not (s_fit & s_seal) and not (s_val & s_seal)
+        if content_dedup_span > 0:
+            sh_seal = set().union(*(_text_shingles(src_map[s][0][1]["text"], span=content_dedup_span) for s in sealed_srcs))
+            sh_fv = set().union(*(_text_shingles(src_map[s][0][1]["text"], span=content_dedup_span) for s in fit_srcs + val_srcs))
+            assert not (sh_seal & sh_fv), f"Content overlap detected in domain {d!r}!"
 
-        n_untouched_sealed = sum(1 for s in sealed_srcs if s not in avoid)
-        counts_out[d] = {"untouched_in_sealed": n_untouched_sealed}
+        chosen_sources[d] = {"fit": fit_srcs, "val": val_srcs, "sealed_test": sealed_srcs}
+        n_untouched_sealed = sum(1 for s in sealed_srcs if s not in avoid and s not in avoid_hard)
+        n_fresh_from_hard = sum(1 for s in sealed_srcs if s not in avoid_hard)
+        counts_out[d] = {
+            "untouched_in_sealed": n_untouched_sealed,
+            "fresh_from_hard_in_sealed": n_fresh_from_hard,
+        }
 
         for sp_name, src_list in (("fit", fit_srcs), ("val", val_srcs), ("sealed_test", sealed_srcs)):
             n_win_ok, n_pos_ok = 0, 0
@@ -270,6 +345,8 @@ def build_multidomain_plan(
         "seed": seed,
         "k_per_win": k_per_win,
         "skip_chars": skip_chars,
+        "content_dedup_span": content_dedup_span,
         "counts": counts_out,
+        "split_sources": chosen_sources,
         "splits": splits_out,
     }

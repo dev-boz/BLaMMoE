@@ -24,7 +24,7 @@ from transformers import AutoTokenizer
 
 from blammoe.models.hf_pair import HFStack
 from blammoe.models.loader import load_quantized
-from blammoe.pilot import midprobe, midrouter, multidomain as md, probe, shift, vocab_bridge as vb
+from blammoe.pilot import latent_controller as lc, midprobe, midrouter, multidomain as md, probe, shift, vocab_bridge as vb
 from blammoe.pilot.config import PilotConfig, views_path
 from blammoe.pilot.data import load_views, pad_id
 from scripts.pilot_all_layers import _stack_family_raw
@@ -59,19 +59,36 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Definitive 3-space partner-shift on unified 5-domain sealed_test.")
     ap.add_argument("config")
     ap.add_argument("--direction", choices=("nq", "qn"), required=True)
-    ap.add_argument("--variants", default="moe_cum_noconf_safe,moe_cum_conf_safe,resid_conf_safe")
+    ap.add_argument("--tag", default="", help="Optional run tag (e.g. 'v2' -> multidomain_v2_{nq,qn})")
+    ap.add_argument("--variants", default="")
+    ap.add_argument("--seeds", default="0", help="Comma-separated seeds (e.g. '0,1,2' when all-seeds ckpt exists)")
     args = ap.parse_args()
 
     t0 = time.time()
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     cfg = PilotConfig.from_yaml(args.config)
-    out_dir = Path(cfg.out_dir) / f"multidomain_{args.direction}"
-    ckpt = torch.load(out_dir / "multidomain_seed0_ckpt.pt", map_location="cpu", weights_only=False)
+    sub = f"multidomain_{args.tag}_{args.direction}" if args.tag else f"multidomain_{args.direction}"
+    out_dir = Path(cfg.out_dir) / sub
+    all_ckpt_p = out_dir / "multidomain_all_seeds_ckpt.pt"
+    if all_ckpt_p.exists():
+        ckpt = torch.load(all_ckpt_p, map_location="cpu", weights_only=False)
+        routers_by_seed = ckpt["routers_by_seed"]
+    else:
+        ckpt = torch.load(out_dir / "multidomain_seed0_ckpt.pt", map_location="cpu", weights_only=False)
+        routers_by_seed = {"0": ckpt["routers"]}
     reader, donor = ckpt["reader"], ckpt["donor"]
     r_layers, d_layers = list(ckpt["reader_layers"]), list(ckpt["donor_layers"])
     ta = ckpt["train_args"]
-    want = [v.strip() for v in args.variants.split(",") if v.strip()]
-    vspecs = [v for v in ckpt["variant_specs"] if v[0] in set(want)]
+    # Normalize variant specs to 5-tuples: (name, family, extra_gate_dim, p_wrong, arch)
+    raw_specs = [v if len(v) == 5 else (*v, "indep") for v in ckpt["variant_specs"]]
+    if args.variants.strip():
+        want = {v.strip() for v in args.variants.split(",") if v.strip()}
+        vspecs = [v for v in raw_specs if v[0] in want]
+    else:
+        vspecs = raw_specs
+    seeds = [s.strip() for s in args.seeds.split(",") if s.strip() and s.strip() in routers_by_seed]
+    if not seeds:
+        seeds = [sorted(routers_by_seed.keys())[0]]
 
     plan = json.loads((out_dir / "plan.json").read_text())
     MR = torch.load(out_dir / "reader_all.pt", map_location="cpu", weights_only=False)
@@ -162,27 +179,41 @@ def main() -> int:
     if dev.type == "cuda":
         torch.cuda.empty_cache()
 
-    # Load frozen reader & trained routers
-    print(f"[md_shift] Loading reader ({reader}) & streaming {len(vspecs)} unified 5-domain routers...", flush=True)
+    # Load frozen reader & trained routers across all requested seeds!
+    print(f"[md_shift] Loading reader ({reader}) & streaming {len(vspecs)} variants x {len(seeds)} seeds...", flush=True)
     stack = HFStack(load_quantized(cfg.models[reader], dev))
     pad_r = pad_id(tok_r)
     seal_rows, seal_pos, seal_tgts = _window_inputs(seal_wins, vr)
     seal_tgts_flat = [t for ts in seal_tgts for t in ts]
 
-    routers = {}
-    for vn, fam, eg_dim, _ in vspecs:
-        rtr = midrouter.MultiLayerMidRouter(
-            r_layers, ckpt["d_model"], n_slots=len(d_layers),
-            geom_only=False, d_proj=ta["d_proj"], dropout=ta["dropout"],
-            null_bias_init=ta["null_bias_init"], extra_gate_dim=eg_dim,
-        )
-        rtr.load_state_dict(ckpt["routers"][vn])
-        rtr.to(dev).eval()
-        routers[vn] = rtr
+    def _build_router(vn: str, eg_dim: int, arch: str, state: dict):
+        if arch in ("vgru_vertical", "vgru_reset"):
+            rtr = lc.VerticalGRURouter(
+                r_layers, ckpt["d_model"], n_slots=len(d_layers),
+                geom_only=False, d_proj=ta["d_proj"], dropout=ta["dropout"],
+                null_bias_init=ta["null_bias_init"], extra_gate_dim=eg_dim,
+                d_ctrl=ta.get("d_ctrl", 24), d_layer_emb=ta.get("d_layer_emb", 16),
+                reset_state=(arch == "vgru_reset"),
+            )
+        else:
+            rtr = midrouter.MultiLayerMidRouter(
+                r_layers, ckpt["d_model"], n_slots=len(d_layers),
+                geom_only=False, d_proj=ta["d_proj"], dropout=ta["dropout"],
+                null_bias_init=ta["null_bias_init"], extra_gate_dim=eg_dim,
+            )
+        rtr.load_state_dict(state)
+        return rtr.to(dev).eval()
 
-    accs = {
-        vn: shift.ShiftAccumulator(spell_r, spell_d, kb_seal, top_i_d, top_p_d, p_byte_d, table_s)
-        for vn, _, _, _ in vspecs
+    routers_all = {
+        sd: {vn: _build_router(vn, eg_dim, arch, routers_by_seed[sd][vn]) for vn, _, eg_dim, _, arch in vspecs}
+        for sd in seeds
+    }
+    accs_all = {
+        sd: {
+            vn: shift.ShiftAccumulator(spell_r, spell_d, kb_seal, top_i_d, top_p_d, p_byte_d, table_s)
+            for vn, _, _, _, _ in vspecs
+        }
+        for sd in seeds
     }
     min_l = r_layers[0]
     nonempty = [(r, ps, ts) for r, ps, ts in zip(seal_rows, seal_pos, seal_tgts, strict=True) if ps]
@@ -212,51 +243,70 @@ def main() -> int:
                 p_cache[(fam, suf)] = projs[fam][suf].for_batch(r_layers, sl_b, dev, base_h.dtype)
                 e_cache[(fam, suf)] = projs[fam][suf].for_batch_extra(sl_b, dev)
 
-        for vn, fam, eg_dim, _ in vspecs:
-            rtr = routers[vn]
-            eb = [e_cache[(fam, "ok")], e_cache[(fam, "mean")], e_cache[(fam, "wrong")]] if eg_dim > 0 else None
-            h_cm, _ = midrouter._propagate_routers_batch(
-                stack, [rtr, rtr, rtr], base_h, past, win_idx, pos_idx,
-                [p_cache[(fam, "ok")], p_cache[(fam, "mean")], p_cache[(fam, "wrong")]],
-                r_layers, return_weights=False, extra_batch=eb,
-            )
-            accs[vn].update(logits_solo, stack.head(h_cm[0]).float(), stack.head(h_cm[1]).float(), stack.head(h_cm[2]).float())
-            del h_cm
+        for sd in seeds:
+            for vn, fam, eg_dim, _, _ in vspecs:
+                rtr = routers_all[sd][vn]
+                eb = [e_cache[(fam, "ok")], e_cache[(fam, "mean")], e_cache[(fam, "wrong")]] if eg_dim > 0 else None
+                h_cm, _ = midrouter._propagate_routers_batch(
+                    stack, [rtr, rtr, rtr], base_h, past, win_idx, pos_idx,
+                    [p_cache[(fam, "ok")], p_cache[(fam, "mean")], p_cache[(fam, "wrong")]],
+                    r_layers, return_weights=False, extra_batch=eb,
+                )
+                accs_all[sd][vn].update(
+                    logits_solo, stack.head(h_cm[0]).float(), stack.head(h_cm[1]).float(), stack.head(h_cm[2]).float()
+                )
+                del h_cm
         del logits_solo, p_cache, e_cache, past, x_clean, base_h
         offset += M
 
-    out = {"direction": args.direction, "reader": reader, "donor": donor, "pooled_5dom": {}, "per_domain": {}}
-    print(f"\n=== UNIFIED 5-DOMAIN PARTNER SHIFT: POOLED SEALED_TEST ({reader} <- {donor}, n={len(seal_srcs)}) ===", flush=True)
-    for vn, _, _, _ in vspecs:
-        sm, _ = accs[vn].finalize(seal_srcs, seal_cl, targets=seal_tgts_flat)
-        out["pooled_5dom"][vn] = sm
-        v = sm["verdict"]
-        ts, bs, cc = sm["token_space"], sm["byte_space"], sm["continuation_compat"]
-        pw = cc["adopt_on_partner_wrong_diff_vs_mean"]
-        print(f"  {vn:22s}: DEF={v['DEFINITIVE_PARTNER_SHIFT']} | flip={ts['top1_flip']['diff']*100:.2f}% | "
-              f"byte_net_m={bs['net_attraction_vs_mean']['diff']:+.4f} [{bs['net_attraction_vs_mean']['lo']:+.4f},{bs['net_attraction_vs_mean']['hi']:+.4f}] | "
-              f"adopt={cc['top1_adopt_on_disagree_merged']*100:.2f}% (m={cc['top1_adopt_on_disagree_mean']*100:.2f}%) | "
-              f"pw={cc['adopt_on_partner_wrong_merged']*100:.2f}% vs {cc['adopt_on_partner_wrong_mean']*100:.2f}% "
-              f"({pw['diff']*100:+.2f}% [{pw['lo']*100:+.2f},{pw['hi']*100:+.2f}])", flush=True)
-
-    for d in md.DOMAINS_5:
-        idx_d = [i for i, x in enumerate(dom_seal) if x == d]
-        out["per_domain"][d] = {}
-        print(f"\n--- sealed_test [{d}] (n={len(idx_d)}) ---", flush=True)
-        for vn, _, _, _ in vspecs:
-            sm = _slice_acc_finalize(accs[vn], idx_d, seal_srcs, seal_cl, seal_tgts_flat)
-            out["per_domain"][d][vn] = sm
+    out = {"direction": args.direction, "tag": args.tag, "reader": reader, "donor": donor, "seeds": seeds, "by_seed": {}, "multi_seed_summary": {}}
+    for sd in seeds:
+        sd_out = {"pooled_5dom": {}, "per_domain": {}}
+        print(f"\n=== UNIFIED 5-DOMAIN PARTNER SHIFT SEED {sd}: POOLED SEALED ({reader} <- {donor}, n={len(seal_srcs)}) ===", flush=True)
+        for vn, _, _, _, _ in vspecs:
+            sm, _ = accs_all[sd][vn].finalize(seal_srcs, seal_cl, targets=seal_tgts_flat)
+            sd_out["pooled_5dom"][vn] = sm
             v = sm["verdict"]
-            bs, cc = sm["byte_space"], sm["continuation_compat"]
+            ts, bs, cc = sm["token_space"], sm["byte_space"], sm["continuation_compat"]
             pw = cc["adopt_on_partner_wrong_diff_vs_mean"]
-            print(f"  {vn:22s}: DEF={v['DEFINITIVE_PARTNER_SHIFT']} | "
+            print(f"  {vn:18s}: DEF={str(v['DEFINITIVE_PARTNER_SHIFT']):5s} | flip={ts['top1_flip']['diff']*100:.2f}% | "
                   f"byte_net_m={bs['net_attraction_vs_mean']['diff']:+.4f} [{bs['net_attraction_vs_mean']['lo']:+.4f},{bs['net_attraction_vs_mean']['hi']:+.4f}] | "
                   f"adopt={cc['top1_adopt_on_disagree_merged']*100:.2f}% (m={cc['top1_adopt_on_disagree_mean']*100:.2f}%) | "
-                  f"pw={cc['adopt_on_partner_wrong_merged']*100:.2f}% ({pw['diff']*100:+.2f}%)", flush=True)
+                  f"pw={cc['adopt_on_partner_wrong_merged']*100:.2f}% vs {cc['adopt_on_partner_wrong_mean']*100:.2f}% "
+                  f"({pw['diff']*100:+.2f}% [{pw['lo']*100:+.2f},{pw['hi']*100:+.2f}])", flush=True)
+        for d in md.DOMAINS_5:
+            idx_d = [i for i, x in enumerate(dom_seal) if x == d]
+            sd_out["per_domain"][d] = {}
+            for vn, _, _, _, _ in vspecs:
+                sd_out["per_domain"][d][vn] = _slice_acc_finalize(accs_all[sd][vn], idx_d, seal_srcs, seal_cl, seal_tgts_flat)
+        out["by_seed"][sd] = sd_out
 
+    print(f"\n=== MULTI-SEED PARTNER SHIFT SUMMARY ({reader} <- {donor}, seeds={seeds}) ===", flush=True)
+    for vn, _, _, _, _ in vspecs:
+        n_def = sum(1 for sd in seeds if out["by_seed"][sd]["pooled_5dom"][vn]["verdict"]["DEFINITIVE_PARTNER_SHIFT"])
+        bn_vals = [out["by_seed"][sd]["pooled_5dom"][vn]["byte_space"]["net_attraction_vs_mean"]["diff"] for sd in seeds]
+        pw_vals = [out["by_seed"][sd]["pooled_5dom"][vn]["continuation_compat"]["adopt_on_partner_wrong_diff_vs_mean"]["diff"] for sd in seeds]
+        pw_pass = sum(1 for sd in seeds if out["by_seed"][sd]["pooled_5dom"][vn]["continuation_compat"]["adopt_on_partner_wrong_diff_vs_mean"]["lo"] > 0)
+        dom_def = {
+            d: sum(1 for sd in seeds if out["by_seed"][sd]["per_domain"][d][vn]["verdict"]["DEFINITIVE_PARTNER_SHIFT"])
+            for d in md.DOMAINS_5
+        }
+        out["multi_seed_summary"][vn] = {
+            "pooled_def_pass": f"{n_def}/{len(seeds)}",
+            "pooled_byte_net_m_mean": round(sum(bn_vals) / len(seeds), 5),
+            "pooled_pw_adopt_diff_mean": round(sum(pw_vals) / len(seeds), 5),
+            "pooled_pw_adopt_ci_pass": f"{pw_pass}/{len(seeds)}",
+            "per_domain_def_pass": dom_def,
+        }
+        print(f"  {vn:18s}: pooled_DEF={n_def}/{len(seeds)} | byte_net_m={sum(bn_vals)/len(seeds):+.4f} | "
+              f"pw_adopt_diff={sum(pw_vals)/len(seeds)*100:+.2f}% (CI>0: {pw_pass}/{len(seeds)}) | dom_DEF={dom_def}", flush=True)
+
+    # Keep backwards-compatible top-level pooled_5dom / per_domain from first seed
+    out["pooled_5dom"] = out["by_seed"][seeds[0]]["pooled_5dom"]
+    out["per_domain"] = out["by_seed"][seeds[0]]["per_domain"]
     out_p = out_dir / "multidomain_shift.json"
     out_p.write_text(json.dumps(out, indent=2))
-    print(f"\nMULTIDOMAIN SHIFT COMPLETE ({args.direction}) in {time.time() - t0:.1f}s -> {out_p}", flush=True)
+    print(f"\nMULTIDOMAIN SHIFT COMPLETE ({args.direction}, tag={args.tag or 'v1'}) in {time.time() - t0:.1f}s -> {out_p}", flush=True)
     return 0
 
 

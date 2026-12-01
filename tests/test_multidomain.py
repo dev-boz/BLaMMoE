@@ -48,18 +48,27 @@ def test_balanced_ridge_protects_minority_domain():
 
 
 def test_donor_confidence_exact():
-    """compute_donor_confidence matches direct softmax entropy/max_p/margin to <1e-5."""
+    """compute_donor_confidence applies lm_head ONCE (head_from_normed) without double-norming,
+    matching stack.head(h_raw) to < 1e-5 (regression test for Round-2 audit A2)."""
     class _FakeStack:
         def __init__(self):
-            self.lm = torch.nn.Linear(8, 10, bias=False)
-        def head(self, h):
-            return self.lm(h)
+            self.norm = torch.nn.RMSNorm(8)
+            self.lm = torch.nn.Module()
+            self.lm.lm_head = torch.nn.Linear(8, 10, bias=False)
+        def final_norm(self, h):
+            return self.norm(h)
+        def head_from_normed(self, h_normed):
+            return self.lm.lm_head(h_normed)
+        def head(self, h_raw):
+            return self.head_from_normed(self.final_norm(h_raw))
 
     torch.manual_seed(7)
     st = _FakeStack()
-    h = torch.randn(15, 8)
-    got = md.compute_donor_confidence(st, h, chunk=4)
-    logits = st.head(h)
+    # Non-unit norm input where double-norming would measurably distort logits!
+    h_raw = torch.randn(15, 8) * 3.5 + 1.2
+    h_normed = st.final_norm(h_raw)
+    got = md.compute_donor_confidence(st, h_normed, chunk=4)
+    logits = st.head(h_raw)
     p = F.softmax(logits, dim=-1)
     ent = -(p * p.clamp_min(1e-12).log()).sum(dim=-1) / math.log(2.0)
     top2 = torch.topk(p, k=2, dim=-1).values
@@ -70,6 +79,21 @@ def test_donor_confidence_exact():
     mu, sd, normed = md.standardize_extra(got[:10], got[10:])
     assert normed[0].mean(0).abs().max() < 1e-5
     assert (normed[0].std(0, unbiased=False) - 1.0).abs().max() < 1e-4
+
+
+def test_cross_domain_wrong_indices_never_same_domain_or_window():
+    """Regression test for Round-2 audit A4: a 10-window balanced 5-domain batch must roll
+    100% of samples to BOTH a different window AND a different domain."""
+    win_lens = [6] * 10
+    win_doms = ["code", "de", "en", "maths", "zh"] * 2
+    samp_win = [w for w, ln in enumerate(win_lens) for _ in range(ln)]
+    samp_dom = [win_doms[w] for w in samp_win]
+    gen = torch.Generator().manual_seed(123)
+    for _ in range(20):
+        wi = midrouter.cross_domain_wrong_indices(win_lens, win_doms, gen).tolist()
+        for i, j in enumerate(wi):
+            assert samp_win[i] != samp_win[j], "wrong donor landed in same window"
+            assert samp_dom[i] != samp_dom[j], "wrong donor landed in same domain"
 
 
 def test_extra_gate_dim_zero_init_and_learns_confidence_gating():
@@ -113,3 +137,16 @@ def test_extra_gate_dim_zero_init_and_learns_confidence_gating():
         open_help = float((1.0 - w[helpful, 0]).mean())
         open_harm = float((1.0 - w[~helpful, 0]).mean())
     assert open_help > 0.75 and open_harm < 0.25, f"open_help={open_help:.3f}, open_harm={open_harm:.3f}"
+
+
+def test_text_shingles_alignment_invariant_200_char_overlap():
+    """Winnowing fingerprints must catch any >=200-char shared span regardless of offset alignment."""
+    shared = "def compute_eigenvalues(matrix, tol=1e-9):\n" * 6  # > 240 chars
+    doc_a = ("A" * 37) + shared + ("B" * 180)
+    doc_b = ("C" * 113) + shared + ("D" * 90)
+    doc_c = "completely different document text " * 20
+    fa = md._text_shingles(doc_a, span=200)
+    fb = md._text_shingles(doc_b, span=200)
+    fc = md._text_shingles(doc_c, span=200)
+    assert fa & fb, "Failed to detect offset-shifted >200-char overlap!"
+    assert not (fa & fc), "Unexpected collision between disjoint documents!"
