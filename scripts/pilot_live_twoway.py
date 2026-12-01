@@ -31,62 +31,92 @@ from transformers import AutoTokenizer
 
 from blammoe.models.hf_pair import HFStack
 from blammoe.models.loader import load_quantized
-from blammoe.pilot import live_gen, midrouter, multidomain as md, vocab_bridge as vb
+from blammoe.pilot import latent_controller as lc, live_gen, midrouter, multidomain as md, vocab_bridge as vb
 from blammoe.pilot.config import PilotConfig
 from scripts.pilot_all_layers import _stack_family_raw
 from scripts.pilot_probe import hf_id_of
 
 
-def _load_direction_bundle(out_dir: Path, variant: str, dev_reader: torch.device) -> dict:
-    """Load trained seed-0 unified 5-domain router + refit balanced 5-domain WP4 ridges."""
-    ckpt = torch.load(out_dir / "multidomain_seed0_ckpt.pt", map_location="cpu", weights_only=False)
-    vmap = {v[0]: v for v in ckpt["variant_specs"]}
+def _load_direction_bundle(out_dir: Path, variant: str, dev_reader: torch.device, seed: int = 0) -> dict:
+    """Load trained unified 5-domain router (v1 or v2, MultiLayerMidRouter or VerticalGRURouter)
+    + balanced 5-domain WP4 ridges (cached on disk as ``ridges_<fam>.pt`` after first fit)."""
+    all_p = out_dir / "multidomain_all_seeds_ckpt.pt"
+    if all_p.exists():
+        ckpt = torch.load(all_p, map_location="cpu", weights_only=False)
+        state = ckpt["routers_by_seed"][str(seed)][variant]
+    else:
+        ckpt = torch.load(out_dir / "multidomain_seed0_ckpt.pt", map_location="cpu", weights_only=False)
+        state = ckpt["routers"][variant]
+    raw_specs = [v if len(v) == 5 else (*v, "indep") for v in ckpt["variant_specs"]]
+    vmap = {v[0]: v for v in raw_specs}
     if variant not in vmap:
         raise KeyError(f"variant {variant!r} not in {list(vmap)}")
-    _, fam, eg_dim, _ = vmap[variant]
+    _, fam, eg_dim, _, arch = vmap[variant]
     r_layers = list(ckpt["reader_layers"])
     d_layers = list(ckpt["donor_layers"])
     ta = ckpt["train_args"]
 
-    rtr = midrouter.MultiLayerMidRouter(
-        r_layers, ckpt["d_model"], n_slots=len(d_layers),
-        geom_only=False, d_proj=ta["d_proj"], dropout=ta["dropout"],
-        null_bias_init=ta["null_bias_init"], extra_gate_dim=eg_dim,
-    )
-    rtr.load_state_dict(ckpt["routers"][variant])
+    if arch in ("vgru_vertical", "vgru_reset"):
+        rtr = lc.VerticalGRURouter(
+            r_layers, ckpt["d_model"], n_slots=len(d_layers),
+            geom_only=False, d_proj=ta["d_proj"], dropout=ta["dropout"],
+            null_bias_init=ta["null_bias_init"], extra_gate_dim=eg_dim,
+            d_ctrl=ta.get("d_ctrl", 24), d_layer_emb=ta.get("d_layer_emb", 16),
+            reset_state=(arch == "vgru_reset"),
+        )
+    else:
+        rtr = midrouter.MultiLayerMidRouter(
+            r_layers, ckpt["d_model"], n_slots=len(d_layers),
+            geom_only=False, d_proj=ta["d_proj"], dropout=ta["dropout"],
+            null_bias_init=ta["null_bias_init"], extra_gate_dim=eg_dim,
+        )
+    rtr.load_state_dict(state)
     rtr.to(dev_reader).eval()
 
-    plan = json.loads((out_dir / "plan.json").read_text())
-    MR = torch.load(out_dir / "reader_all.pt", map_location="cpu", weights_only=False)
-    MD = torch.load(out_dir / "donor_all.pt", map_location="cpu", weights_only=False)
-    sl = MR["split_lens"]
-    fit_sl = slice(0, sl["fit"])
-    val_sl = slice(sl["fit"], sl["fit"] + sl["val"])
-    dom_fit = [r["domain"] for r in plan["splits"]["fit"] for _ in r["samples"]]
-    dom_val = [r["domain"] for r in plan["splits"]["val"] for _ in r["samples"]]
-    y_fit = {l: MR["all"]["layers"][l]["x"][fit_sl] for l in r_layers}
-    y_val = {l: MR["all"]["layers"][l]["x"][val_sl] for l in r_layers}
-    H_tr = _stack_family_raw(MD["all"], d_layers, fam)
-    Wb, bb = {l: [] for l in r_layers}, {l: [] for l in r_layers}
-    for ki in range(H_tr.shape[1]):
-        aff_l, _ = md.fit_mid_ridge_balanced(
-            H_tr[fit_sl, ki].to(dev_reader, torch.float32), y_fit, dom_fit,
-            H_tr[val_sl, ki].to(dev_reader, torch.float32), y_val, dom_val,
-        )
-        for l in r_layers:
-            Wb[l].append(aff_l[l][0].to(torch.bfloat16))
-            bb[l].append(aff_l[l][1].to(torch.bfloat16))
-    W_eff = {l: torch.stack(Wb[l], dim=0).to(dev_reader) for l in r_layers}
-    b_eff = {l: torch.stack(bb[l], dim=0).to(dev_reader) for l in r_layers}
-    H_mean = H_tr[fit_sl].float().mean(0, keepdim=True).to(dev_reader, torch.bfloat16)
+    ridge_cache = out_dir / f"ridges_{fam}.pt"
+    if ridge_cache.exists():
+        rc = torch.load(ridge_cache, map_location="cpu", weights_only=False)
+        W_eff = {l: t.to(dev_reader) for l, t in rc["W_eff"].items()}
+        b_eff = {l: t.to(dev_reader) for l, t in rc["b_eff"].items()}
+        H_mean = rc["H_mean"].to(dev_reader)
+    else:
+        plan = json.loads((out_dir / "plan.json").read_text())
+        MR = torch.load(out_dir / "reader_all.pt", map_location="cpu", weights_only=False)
+        MD = torch.load(out_dir / "donor_all.pt", map_location="cpu", weights_only=False)
+        sl = MR["split_lens"]
+        fit_sl = slice(0, sl["fit"])
+        val_sl = slice(sl["fit"], sl["fit"] + sl["val"])
+        dom_fit = [r["domain"] for r in plan["splits"]["fit"] for _ in r["samples"]]
+        dom_val = [r["domain"] for r in plan["splits"]["val"] for _ in r["samples"]]
+        y_fit = {l: MR["all"]["layers"][l]["x"][fit_sl] for l in r_layers}
+        y_val = {l: MR["all"]["layers"][l]["x"][val_sl] for l in r_layers}
+        H_tr = _stack_family_raw(MD["all"], d_layers, fam)
+        Wb, bb = {l: [] for l in r_layers}, {l: [] for l in r_layers}
+        for ki in range(H_tr.shape[1]):
+            aff_l, _ = md.fit_mid_ridge_balanced(
+                H_tr[fit_sl, ki].to(dev_reader, torch.float32), y_fit, dom_fit,
+                H_tr[val_sl, ki].to(dev_reader, torch.float32), y_val, dom_val,
+            )
+            for l in r_layers:
+                Wb[l].append(aff_l[l][0].to(torch.bfloat16))
+                bb[l].append(aff_l[l][1].to(torch.bfloat16))
+        W_eff = {l: torch.stack(Wb[l], dim=0).to(dev_reader) for l in r_layers}
+        b_eff = {l: torch.stack(bb[l], dim=0).to(dev_reader) for l in r_layers}
+        H_mean = H_tr[fit_sl].float().mean(0, keepdim=True).to(dev_reader, torch.bfloat16)
+        torch.save({
+            "W_eff": {l: t.cpu() for l, t in W_eff.items()},
+            "b_eff": {l: t.cpu() for l, t in b_eff.items()},
+            "H_mean": H_mean.cpu(),
+        }, ridge_cache)
+        del MR, MD, H_tr, y_fit, y_val
+        gc.collect()
     conf_mu = ckpt["conf_mu"].to(dev_reader)
     conf_sd = ckpt["conf_sd"].to(dev_reader)
     conf_mean = torch.zeros(1, 3, device=dev_reader, dtype=torch.float32)
 
-    del MR, MD, H_tr, y_fit, y_val
-    gc.collect()
     return {
-        "router": rtr, "family": fam, "r_layers": r_layers, "d_layers": d_layers,
+        "router": rtr, "family": fam, "arch": arch, "extra_gate_dim": eg_dim,
+        "r_layers": r_layers, "d_layers": d_layers,
         "W_eff": W_eff, "b_eff": b_eff, "H_mean": H_mean,
         "conf_mu": conf_mu, "conf_sd": conf_sd, "conf_mean": conf_mean,
     }

@@ -169,6 +169,11 @@ def receiver_step_logits(
         gates_open: dict[int, float] = {}
         H_d = None if donor_H is None else donor_H.to(device=dev, dtype=h.dtype)
         eg_d = None if extra_gate is None else extra_gate.to(device=dev, dtype=torch.float32)
+        vstate = (
+            router.init_vertical_state(1, dev)
+            if (router is not None and hasattr(router, "init_vertical_state"))
+            else None
+        )
 
         for li in range(reader_stack.n_blocks):
             h = reader_stack.block(li, h, ctx)
@@ -178,7 +183,12 @@ def receiver_step_logits(
                 bl = b_eff[li].to(device=dev, dtype=h.dtype)
                 preds_l = torch.einsum("mkd,kdo->mko", H_d, Wl) + bl[None, :, :]  # [1, K, D]
                 h_last = h[:, -1, :]  # [1, D]
-                h_new, w = router.step_layer(li, h_last, preds_l, extra_gate=eg_d)
+                if hasattr(router, "step_layer_stateful"):
+                    h_new, w, vstate = router.step_layer_stateful(
+                        li, h_last, preds_l, extra_gate=eg_d, vstate=vstate
+                    )
+                else:
+                    h_new, w = router.step_layer(li, h_last, preds_l, extra_gate=eg_d)
                 h = h.clone()
                 h[:, -1, :] = h_new
                 gates_open[li] = round(1.0 - float(w[0, 0]), 4)
