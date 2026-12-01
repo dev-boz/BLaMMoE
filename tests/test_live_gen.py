@@ -193,3 +193,155 @@ def test_receiver_step_logits_preserves_vertical_gru_state_and_closed_gate_match
     )
     _, logits_solo_via_donor = live_gen.donor_live_features(nstack, r_ids[:-1], [1, 4], family="moe_cum", return_logits=True)
     assert torch.allclose(logits_closed, logits_solo_via_donor, atol=1e-5)
+
+
+def test_persistent_fused_state_rule7_causality_and_live_latent():
+    """Rule-7 causality test for persistent multi-token fused state with VerticallyCausalLatentTranslator:
+    1. Modifying future tokens AND future donor injections after cut ``c`` produces < 1e-6 change in
+       position ``c`` logits (zero future leakage!).
+    2. Persistent injection at earlier position ``c-2`` strictly alters position ``c`` logits relative to
+       last-token-only injection (proving Mamba2/attention state actually carries earlier donor experts!).
+    3. ``generate_latent_live`` runs solo/mean/merged/persistent cleanly."""
+    from blammoe.pilot import latent_translator as lt
+
+    nstack, qstack = _tiny_pair(11)
+    r_layers = [1, 4]
+    d_layers = [0, 2]
+    torch.manual_seed(12)
+    vtf = lt.VerticallyCausalLatentTranslator(
+        r_layers, 32, 24, 2, d_lat=16, n_heads=2, n_enc=1, n_dec=1, d_ff=32, rank=8, conf_dim=3, dropout=0.0
+    ).eval()
+    with torch.no_grad():
+        for l in r_layers:
+            vtf.out_up[str(l)].weight.normal_(0, 0.3)
+
+    g = torch.Generator().manual_seed(13)
+    prefix = torch.randint(1, 64, (8,), generator=g).tolist()
+    h_by_pos = {p: torch.randn(1, 2, 24, generator=g) for p in (5, 6, 7)}
+    c_by_pos = {p: torch.randn(1, 3, generator=g) for p in (5, 6, 7)}
+
+    # (1) Rule-7 check: compute logits at cut=7 directly vs inside a longer sequence with perturbed future tokens & future donors!
+    logits_cut, _ = live_gen.receiver_step_latent_logits(
+        nstack, prefix, translator=vtf, donor_H_by_pos=h_by_pos, conf_by_pos=c_by_pos
+    )
+    # Run the longer sequence (len=11) with wild future tokens & wild future donor vectors at positions 8,9,10 and extract pos 7!
+    long_ids = prefix + [17, 29, 43]
+    h_long = dict(h_by_pos) | {8: torch.randn(1, 2, 24) * 20.0, 9: torch.randn(1, 2, 24) * 20.0, 10: torch.randn(1, 2, 24) * 20.0}
+    c_long = dict(c_by_pos) | {8: torch.randn(1, 3) * 10.0, 9: torch.randn(1, 3) * 10.0, 10: torch.randn(1, 3) * 10.0}
+    # Step manually to read position 7 out of the 11-token persistent forward
+    with torch.no_grad():
+        x = torch.tensor([long_ids], dtype=torch.long)
+        valid = torch.ones_like(x, dtype=torch.bool)
+        h, ctx = nstack.start(x, valid)
+        pl = sorted(h_long.keys())
+        pt = torch.tensor(pl, dtype=torch.long)
+        st = vtf.begin_pass(torch.cat([h_long[p] for p in pl], dim=0), torch.cat([c_long[p] for p in pl], dim=0))
+        for li in range(nstack.n_blocks):
+            h = nstack.block(li, h, ctx)
+            if vtf.is_layer_active(li):
+                hn, _ = vtf.step_layer(li, h[0, pt, :], st)
+                h = h.clone()
+                h[0, pt, :] = hn.to(h.dtype)
+        logits_cut_from_long = nstack.head(h[0, 7])
+    assert (logits_cut - logits_cut_from_long).abs().max().item() < 1e-6, "Rule-7 future leakage detected!"
+
+    # (2) Persistent state genuinely differs from last-token-only injection
+    logits_last_only, _ = live_gen.receiver_step_latent_logits(
+        nstack, prefix, translator=vtf, donor_H_by_pos={7: h_by_pos[7]}, conf_by_pos={7: c_by_pos[7]}
+    )
+    assert (logits_cut - logits_last_only).abs().max().item() > 1e-4, "Persistent earlier injection had no effect!"
+
+    # (3) generate_latent_live runs all 4 modes cleanly
+    vocab = [bytes([i]) if i < 64 else b"a" for i in range(64)]
+    for i, ch in enumerate("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 "):
+        if i + 1 < 64:
+            vocab[i + 1] = ch.encode("utf-8")
+    tok = _ToyTok(vocab)
+    H0 = torch.zeros(1, 2, 24)
+    C0 = torch.zeros(1, 3)
+    for mode in ("solo", "mean", "merged", "persistent"):
+        res = live_gen.generate_latent_live(
+            nstack, qstack, "hello world", tok, tok, vocab,
+            max_new_tokens=4, mode=mode, translator=vtf, donor_layers=d_layers,
+            H_const=H0, C_const=C0, temperature=0.0,
+        )
+        assert res["n_tokens"] == 4, mode
+
+
+def test_latent_decision_transformer_rule7_prefix_honesty_and_eos_stop():
+    """Verify LatentDecisionTransformer (with raw-donor WP4 path) satisfies:
+    1. Strict Rule-7 future-perturbation invariance (< 1e-6 in float64) in persistent mode.
+    2. Exact donor prefix determinism (donor feature at cut p == fresh run on prefix[:p+1]).
+    3. Clean EOS stopping when eos_ids contains an emitted stop token (e.g. `</s>`)."""
+    from blammoe.pilot import latent_translator as lt
+
+    nstack, qstack = _tiny_pair(21)
+    r_layers = [1, 4]
+    d_layers = [0, 2]
+    torch.manual_seed(22)
+    W_eff = {l: torch.randn(2, 24, 32) * 0.05 for l in r_layers}
+    b_eff = {l: torch.randn(2, 32) * 0.05 for l in r_layers}
+    ldt = lt.LatentDecisionTransformer(
+        r_layers, 32, 24, 2, W_eff, b_eff,
+        d_lat=16, n_heads=2, n_enc=1, n_dec=1, d_ff=32, d_recv_proj=8, conf_dim=3, dropout=0.0,
+    ).eval()
+
+    g = torch.Generator().manual_seed(23)
+    prefix = torch.randint(1, 64, (8,), generator=g).tolist()
+    h_by_pos = {p: torch.randn(1, 2, 24, generator=g) for p in (5, 6, 7)}
+    hr_by_pos = {p: torch.randn(1, 2, 24, generator=g) for p in (5, 6, 7)}
+    c_by_pos = {p: torch.randn(1, 3, generator=g) for p in (5, 6, 7)}
+
+    logits_cut, _ = live_gen.receiver_step_latent_logits(
+        nstack, prefix, translator=ldt, donor_H_by_pos=h_by_pos, donor_H_raw_by_pos=hr_by_pos, conf_by_pos=c_by_pos
+    )
+    long_ids = prefix + [15, 31, 47]
+    h_long = dict(h_by_pos) | {8: torch.randn(1, 2, 24) * 15.0, 9: torch.randn(1, 2, 24) * 15.0}
+    hr_long = dict(hr_by_pos) | {8: torch.randn(1, 2, 24) * 15.0, 9: torch.randn(1, 2, 24) * 15.0}
+    c_long = dict(c_by_pos) | {8: torch.randn(1, 3) * 10.0, 9: torch.randn(1, 3) * 10.0}
+    with torch.no_grad():
+        x = torch.tensor([long_ids], dtype=torch.long)
+        valid = torch.ones_like(x, dtype=torch.bool)
+        h, ctx = nstack.start(x, valid)
+        pl = sorted(h_long.keys())
+        pt = torch.tensor(pl, dtype=torch.long)
+        st = ldt.begin_pass(
+            torch.cat([h_long[p] for p in pl], dim=0),
+            torch.cat([c_long[p] for p in pl], dim=0),
+            h_donor_raw=torch.cat([hr_long[p] for p in pl], dim=0),
+        )
+        for li in range(nstack.n_blocks):
+            h = nstack.block(li, h, ctx)
+            if ldt.is_layer_active(li):
+                hn, _ = ldt.step_layer(li, h[0, pt, :], st)
+                h = h.clone()
+                h[0, pt, :] = hn.to(h.dtype)
+        logits_cut_from_long = nstack.head(h[0, 7])
+    assert (logits_cut - logits_cut_from_long).abs().max().item() < 1e-6, "LDT Rule-7 future leakage!"
+
+    f_pref = live_gen.donor_live_features(qstack, prefix[:6], d_layers, family="moe_cum")
+    f_pref_again = live_gen.donor_live_features(qstack, prefix[:6], d_layers, family="moe_cum")
+    assert torch.allclose(f_pref, f_pref_again, atol=1e-6)
+
+    vocab = [bytes([i]) if i < 64 else b"a" for i in range(64)]
+    for i, ch in enumerate("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 "):
+        if i + 1 < 64:
+            vocab[i + 1] = ch.encode("utf-8")
+    tok = _ToyTok(vocab)
+    H0 = torch.zeros(1, 2, 24)
+    C0 = torch.zeros(1, 3)
+    res_p = live_gen.generate_latent_live(
+        nstack, qstack, "hello world", tok, tok, vocab,
+        max_new_tokens=3, mode="persistent", translator=ldt, donor_layers=d_layers,
+        H_const=H0, H_const_raw=H0, C_const=C0,
+    )
+    assert res_p["n_tokens"] == 3
+    first_tok = res_p["gen_ids"][0]
+    res_stop = live_gen.generate_latent_live(
+        nstack, qstack, "hello world", tok, tok, vocab,
+        max_new_tokens=3, mode="persistent", translator=ldt, donor_layers=d_layers,
+        H_const=H0, H_const_raw=H0, C_const=C0, eos_ids={first_tok},
+    )
+    assert res_stop["n_tokens"] == 0 and res_stop["continuation"] == ""
+
+

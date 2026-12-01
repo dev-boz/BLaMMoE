@@ -131,8 +131,8 @@ def test_hide_masks_zero_without_renormalizing_and_shuf_id_train_eval_parity():
         r_shuf.eid_bias[0, :, 0] = 5.0  # strong bias on expert 0
     r_shuf.eval()
     w_eval = r_shuf.expert_weights(1, x, slots, top_w, idx)
-    assert float(w_eval[:, :, 0].mean()) > 0.95  # eval uses real idx=0!
+    assert float(w_eval[:, :, 0].detach().mean()) > 0.95  # eval uses real idx=0!
     r_shuf.train()
     gen = torch.Generator().manual_seed(123)
     w_tr = r_shuf.expert_weights(1, x, slots, top_w, idx, shuffle_ids_gen=gen)
-    assert float(w_tr[:, :, 0].mean()) < 0.60  # train shuffled away from expert 0!
+    assert float(w_tr[:, :, 0].detach().mean()) < 0.60  # train shuffled away from expert 0!

@@ -274,7 +274,7 @@ def test_additive_low_rank_poe_router_zero_init_and_learns():
     hd = torch.randn(10, K, D_d)
     xo, g = rtr.step_layer_raw(1, x, hd)
     assert torch.allclose(xo, x, atol=1e-6)
-    assert float(g.mean()) > 0.1 and float(g.mean()) < 0.3
+    assert float(g.detach().mean()) > 0.1 and float(g.detach().mean()) < 0.3
 
     # Verify gradients flow through both down/up and gate_lin when matching an additive target
     rtr.train()

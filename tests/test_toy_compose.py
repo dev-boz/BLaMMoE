@@ -68,3 +68,57 @@ def test_hub_linear_low_rank_translator_and_attn_decomposition():
     lb0, _ = tc.forward_receiver_with_injector(mb, ids, lambda li, h: h)
     lb1, _ = tc.forward_receiver_with_injector(mb, ids, lambda li, h: hub.inject(li, h, cum_moe))
     assert torch.allclose(lb0, lb1, atol=1e-5)
+
+
+def test_scaled_world_latent_transformer_causality_and_temp_calibration():
+    w = tc.ScaledComposeWorld.build(seed=42, n_b1=12, n_b2=12, n_t1=24, n_t2=24, n_op=8, n_ans=32)
+    st, sv, ste = set(w.b_train), set(w.b_val), set(w.b_test)
+    assert len(st) == 108 and len(sv) == 12 and len(ste) == 24
+    assert not (st & sv) and not (st & ste) and not (sv & ste)
+    assert len(st | sv | ste) == 144
+    es = [set(w.e_train), set(w.e_test_seen_b), set(w.e_val), set(w.e_test_unseen_b)]
+    assert sum(len(s) for s in es) == 576 and len(set().union(*es)) == 576
+    assert not ({int(w.f_a[e]) for e in w.e_train} & ste)
+
+    torch.manual_seed(7)
+    cfg = tc.ToyMoEConfig(vocab_size=w.vocab_size, d_model=32, n_layers=4, n_heads=4, n_experts=4, top_k=2, d_expert=32, max_len=16)
+    ma = tc.ToyMoELM(cfg).eval()
+    mb = tc.ToyMoELM(cfg).eval()
+    ids = torch.randint(1, w.vocab_size, (4, 7))
+    moe_a, _, _ = tc.extract_donor_routed_moe(ma, ids, [0, 1, 2, 3])
+    lb0, _ = tc.forward_receiver_with_injector(mb, ids, lambda li, h: h)
+
+    for hybrid in (False, True):
+        lt = tc.ToyLatentTransformerTranslator([1, 2], [0, 1, 2, 3], 32, d_lat=32, n_heads=4, n_enc=2, n_dec=2, rank=8, linear_bypass=hybrid).eval()
+        lb1, _ = tc.forward_receiver_with_injector(mb, ids, lt.make_injector(moe_a))
+        assert torch.allclose(lb0, lb1, atol=1e-5)
+        # Non-zero output weights: verify strict vertical causality!
+        # (1) Perturbing layer 2 input never changes layer 1 output;
+        # (2) Perturbing layer 1 input DOES causally propagate into layer 2 output via vertical self-attention!
+        with torch.no_grad():
+            for l in [1, 2]:
+                lt.out_proj[str(l)].weight.normal_(0, 0.1)
+        inj1 = lt.make_injector(moe_a)
+        inj2 = lt.make_injector(moe_a)
+        x1 = torch.randn(4, 7, 32)
+        x2a = torch.randn(4, 7, 32)
+        x2b = x2a + 5.0
+        y1a = inj1(1, x1)
+        y1b = inj2(1, x1)
+        assert torch.allclose(y1a, y1b, atol=1e-6)
+        y2a = inj1(2, x2a)
+        y2b = inj2(2, x2b)
+        assert not torch.allclose(y2a, y2b, atol=1e-4)
+
+        inj3 = lt.make_injector(moe_a)
+        _ = inj3(1, x1 + 5.0)
+        y2c = inj3(2, x2a)
+        assert not torch.allclose(y2a, y2c, atol=1e-5), "Layer 1 input must propagate causally to Layer 2!"
+
+    # Temperature calibration improves overconfident logits
+    logits = torch.randn(64, 32) * 8.0
+    targets = torch.randint(0, 32, (64,))
+    t_opt = tc.fit_val_temperature(logits, targets)
+    assert t_opt > 1.5
+    assert torch.nn.functional.cross_entropy(logits / t_opt, targets) < torch.nn.functional.cross_entropy(logits, targets)
+

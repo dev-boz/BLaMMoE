@@ -317,13 +317,209 @@ def score_continuation_bpc(
     if lcp >= len(full_ids) or len(full_ids) < 2:
         return float("nan"), len(continuation_text)
     dev = next(stack.lm.parameters()).device
-    x = torch.tensor([full_ids], dtype=torch.long, device=dev)
-    valid = torch.ones_like(x, dtype=torch.bool)
-    h, ctx = stack.start(x, valid)
-    for li in range(stack.n_blocks):
-        h = stack.block(li, h, ctx)
-    start = max(1, lcp)
-    logits = stack.head(h[0, start - 1 : len(full_ids) - 1]).double()
-    tgts = x[0, start:len(full_ids)]
-    total_bits = float(F.cross_entropy(logits, tgts, reduction="sum")) / LN2
+    with torch.cuda.device(dev) if dev.type == "cuda" else contextlib.nullcontext():
+        x = torch.tensor([full_ids], dtype=torch.long, device=dev)
+        valid = torch.ones_like(x, dtype=torch.bool)
+        h, ctx = stack.start(x, valid)
+        for li in range(stack.n_blocks):
+            h = stack.block(li, h, ctx)
+        start = max(1, lcp)
+        logits = stack.head(h[0, start - 1 : len(full_ids) - 1]).double()
+        tgts = x[0, start:len(full_ids)]
+        total_bits = float(F.cross_entropy(logits, tgts, reduction="sum")) / LN2
     return total_bits / max(1, len(continuation_text)), len(continuation_text)
+
+
+@torch.no_grad()
+def receiver_step_latent_logits(
+    reader_stack: HFStack,
+    r_ids: list[int],
+    *,
+    translator=None,
+    donor_H_by_pos: dict[int, torch.Tensor] | None = None,
+    donor_H_raw_by_pos: dict[int, torch.Tensor] | None = None,
+    conf_by_pos: dict[int, torch.Tensor | None] | None = None,
+) -> tuple[torch.Tensor, dict[int, float]]:
+    """Run ``reader_stack`` causally on ``r_ids`` (``batch=1``), injecting an end-to-end latent
+    translator (``VerticallyCausalLatentTranslator``, ``VerticallyCausalLatentHybrid``, or
+    ``E2ELowRankIndepTranslator``) at EVERY position listed in ``donor_H_by_pos`` (strictly
+    prefix-honest: each position ``p`` uses only donor features computed on valid UTF-8 prefix
+    bytes ``<= p``!)."""
+    dev = next(reader_stack.lm.parameters()).device
+    with torch.cuda.device(dev) if dev.type == "cuda" else contextlib.nullcontext():
+        x = torch.tensor([r_ids], dtype=torch.long, device=dev)
+        valid = torch.ones_like(x, dtype=torch.bool)
+        h, ctx = reader_stack.start(x, valid)
+        gates_open: dict[int, float] = {}
+
+        pos_list = sorted(donor_H_by_pos.keys()) if (translator is not None and donor_H_by_pos) else []
+        state = None
+        if pos_list:
+            pos_t = torch.tensor(pos_list, dtype=torch.long, device=dev)
+            H_stack = torch.cat([donor_H_by_pos[p].to(device=dev, dtype=torch.float32) for p in pos_list], dim=0)  # [P, K, D_d]
+            if conf_by_pos is not None and any(conf_by_pos.get(p) is not None for p in pos_list):
+                C_stack = torch.cat([conf_by_pos[p].to(device=dev, dtype=torch.float32) for p in pos_list], dim=0)  # [P, C]
+            else:
+                C_stack = None
+            if donor_H_raw_by_pos is not None:
+                Hr_stack = torch.cat([donor_H_raw_by_pos[p].to(device=dev) for p in pos_list], dim=0)
+                state = translator.begin_pass(H_stack, C_stack, h_donor_raw=Hr_stack)
+            else:
+                state = translator.begin_pass(H_stack, C_stack)
+
+        for li in range(reader_stack.n_blocks):
+            h = reader_stack.block(li, h, ctx)
+            if pos_list and translator.is_layer_active(li):
+                h_sel = h[0, pos_t, :]  # [P, D_r]
+                h_new, g = translator.step_layer(li, h_sel, state)
+                h = h.clone()
+                h[0, pos_t, :] = h_new.to(h.dtype)
+                gates_open[li] = round(float(g[-1, 0]), 4)
+        logits = reader_stack.head(h[0, -1])
+        if logits.dtype != torch.float64:
+            logits = logits.float()
+    return logits, gates_open
+
+
+def _sample_next_token(logits: torch.Tensor, *, temperature: float = 0.0, top_p: float = 0.9, gen: torch.Generator | None = None) -> int:
+    if temperature <= 0.0:
+        return int(logits.argmax())
+    probs = F.softmax(logits.float() / temperature, dim=-1)
+    if 0.0 < top_p < 1.0:
+        sorted_p, sorted_idx = torch.sort(probs, descending=True)
+        cdf = torch.cumsum(sorted_p, dim=-1)
+        remove = cdf > top_p
+        remove[..., 1:] = remove[..., :-1].clone()
+        remove[..., 0] = False
+        sorted_p = sorted_p.masked_fill(remove, 0.0)
+        sorted_p = sorted_p / sorted_p.sum().clamp_min(1e-12)
+        pick = int(torch.multinomial(sorted_p.cpu(), 1, generator=gen).item())
+        return int(sorted_idx[pick].item())
+    return int(torch.multinomial(probs.cpu(), 1, generator=gen).item())
+
+
+@torch.no_grad()
+def generate_latent_live(
+    reader_stack: HFStack,
+    donor_stack: HFStack | None,
+    prompt_text: str,
+    tok_r,
+    tok_d,
+    spell_r: list[bytes],
+    *,
+    max_new_tokens: int = 48,
+    mode: str = "merged",
+    translator=None,
+    donor_layers: Sequence[int] = (),
+    h_mu: torch.Tensor | None = None,
+    h_rms: torch.Tensor | None = None,
+    conf_mu: torch.Tensor | None = None,
+    conf_sd: torch.Tensor | None = None,
+    H_const: torch.Tensor | None = None,
+    H_const_raw: torch.Tensor | None = None,
+    C_const: torch.Tensor | None = None,
+    temperature: float = 0.0,
+    top_p: float = 0.9,
+    seed: int = 0,
+    eos_ids: set[int] | None = None,
+) -> dict:
+    """Live autoregressive generation with an end-to-end activation-space latent translator.
+
+    ``mode``:
+      - ``"solo"``: frozen receiver alone (no donor, no translator).
+      - ``"mean"``: constant fit-mean donor through the exact same translator (last-token).
+      - ``"merged"``: live causal donor routed-only MoE injected at the current token ``-1``.
+      - ``"persistent"``: live causal donor routed-only MoE injected at EVERY generated token
+        position (strictly causal prefix-honest history persisted inside Nemotron's Mamba2 +
+        attention states across tokens!).
+    """
+    if mode not in ("solo", "mean", "merged", "persistent"):
+        raise ValueError(f"unknown mode {mode!r}")
+    r_ids = tok_r.encode(prompt_text, add_special_tokens=False)
+    if not r_ids:
+        raise ValueError("empty prompt tokenization")
+    buf_bytes = b"".join(spell_r[tid] for tid in r_ids)
+    prompt_len_bytes = len(buf_bytes)
+
+    use_conf = translator is not None and getattr(translator, "conf_dim", 0) > 0
+    needs_raw = H_const_raw is not None
+    gen = torch.Generator().manual_seed(seed)
+    gen_ids: list[int] = []
+    step_gates: list[dict[int, float]] = []
+    hist_H: dict[int, torch.Tensor] = {}
+    hist_Hr: dict[int, torch.Tensor] = {}
+    hist_C: dict[int, torch.Tensor | None] = {}
+    last_q_ids: list[int] | None = None
+    last_H: torch.Tensor | None = None
+    last_Hr: torch.Tensor | None = None
+    last_C: torch.Tensor | None = None
+    q_calls = 0
+
+    for _ in range(max_new_tokens):
+        cur_pos = len(r_ids) - 1
+        if mode == "solo":
+            logits, g_step = receiver_step_latent_logits(reader_stack, r_ids)
+        elif mode == "mean":
+            logits, g_step = receiver_step_latent_logits(
+                reader_stack, r_ids, translator=translator,
+                donor_H_by_pos={cur_pos: H_const},
+                donor_H_raw_by_pos=({cur_pos: H_const_raw} if needs_raw else None),
+                conf_by_pos={cur_pos: C_const} if use_conf else None,
+            )
+        else:
+            assert donor_stack is not None
+            prefix_str = strict_utf8_prefix(buf_bytes)
+            q_ids = tok_d.encode(prefix_str, add_special_tokens=False)
+            if not q_ids:
+                H_cur, Hr_cur, C_cur = H_const, H_const_raw, (C_const if use_conf else None)
+            elif q_ids == last_q_ids and last_H is not None:
+                H_cur, Hr_cur, C_cur = last_H, last_Hr, last_C
+            else:
+                if use_conf:
+                    H_raw, c_raw = donor_live_features(donor_stack, q_ids, donor_layers, family="moe_cum", return_conf=True)
+                    C_cur = ((c_raw.cpu() - conf_mu) / conf_sd) if (conf_mu is not None and conf_sd is not None) else c_raw.cpu()
+                else:
+                    H_raw = donor_live_features(donor_stack, q_ids, donor_layers, family="moe_cum")
+                    C_cur = None
+                Hr_cur = H_raw.cpu().to(torch.bfloat16)
+                H_cur = ((H_raw.cpu().float() - h_mu) / h_rms) if (h_mu is not None and h_rms is not None) else H_raw.cpu().float()
+                last_q_ids, last_H, last_Hr, last_C = q_ids, H_cur, Hr_cur, C_cur
+                q_calls += 1
+
+            hist_H[cur_pos] = H_cur
+            if needs_raw:
+                hist_Hr[cur_pos] = Hr_cur
+            hist_C[cur_pos] = C_cur
+            if mode == "merged":
+                dH = {cur_pos: H_cur}
+                dHr = {cur_pos: Hr_cur} if needs_raw else None
+                dC = {cur_pos: C_cur} if use_conf else None
+            else:  # "persistent": strictly causal history at every generated position!
+                dH = hist_H
+                dHr = hist_Hr if needs_raw else None
+                dC = hist_C if use_conf else None
+            logits, g_step = receiver_step_latent_logits(
+                reader_stack, r_ids, translator=translator,
+                donor_H_by_pos=dH, donor_H_raw_by_pos=dHr, conf_by_pos=dC,
+            )
+
+        nxt = _sample_next_token(logits, temperature=temperature, top_p=top_p, gen=gen)
+        if eos_ids and nxt in eos_ids:
+            break
+        gen_ids.append(nxt)
+        r_ids.append(nxt)
+        buf_bytes += spell_r[nxt]
+        step_gates.append(g_step)
+
+    cont_text = strict_utf8_prefix(buf_bytes[prompt_len_bytes:])
+    return {
+        "mode": mode,
+        "gen_ids": gen_ids,
+        "continuation": cont_text,
+        "n_tokens": len(gen_ids),
+        "donor_calls": q_calls,
+        "mean_gate": round(
+            sum(sum(g.values()) / max(1, len(g)) for g in step_gates) / max(1, len(step_gates)), 4
+        ) if step_gates else 0.0,
+    }
+
