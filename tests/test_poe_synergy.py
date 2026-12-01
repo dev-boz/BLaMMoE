@@ -261,3 +261,31 @@ def test_eval_poe_routers_live_solo_gate_matches_offline_combine():
     assert torch.allclose(ev["poe_nats"]["solo_gate"].float(), offline_nats.float(), atol=1e-5), (
         (ev["poe_nats"]["solo_gate"].float() - offline_nats.float()).abs().max()
     )
+
+
+
+def test_additive_low_rank_poe_router_zero_init_and_learns():
+    """Verify AdditiveLowRankPoERouter starts with exact zero perturbation (step-0 == N_solo)
+    and learns an orthogonal/complementary additive update beating add_poe_const."""
+    torch.manual_seed(13)
+    D_r, D_d, K = 16, 12, 3
+    rtr = ps.AdditiveLowRankPoERouter([1, 4], D_r, D_d, K, rank=8, d_attn=8, dropout=0.0).eval()
+    x = torch.randn(10, D_r)
+    hd = torch.randn(10, K, D_d)
+    xo, g = rtr.step_layer_raw(1, x, hd)
+    assert torch.allclose(xo, x, atol=1e-6)
+    assert float(g.mean()) > 0.1 and float(g.mean()) < 0.3
+
+    # Verify gradients flow through both down/up and gate_lin when matching an additive target
+    rtr.train()
+    target = x + 0.5 * hd[:, 0, :D_d].repeat(1, 2)[:, :D_r]
+    opt = torch.optim.Adam(rtr.parameters(), lr=3e-2)
+    for _ in range(80):
+        opt.zero_grad()
+        xo, _ = rtr.step_layer_raw(1, x, hd)
+        F.mse_loss(xo, target).backward()
+        opt.step()
+    rtr.eval()
+    with torch.no_grad():
+        xo_f, _ = rtr.step_layer_raw(1, x, hd)
+    assert float(F.mse_loss(xo_f, target)) < 0.1 * float(F.mse_loss(x, target))

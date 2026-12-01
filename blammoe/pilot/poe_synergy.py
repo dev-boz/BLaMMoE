@@ -670,3 +670,390 @@ def train_poe_routers(
         r.load_state_dict({pn: pv.to(dev) for pn, pv in best_states[k].items()})
         r.eval()
     return hist
+
+
+class AdditiveLowRankPoERouter(nn.Module):
+    """End-to-end additive low-rank cross-model translator (Round-4 Stage 2b; Claude C2 + Codex).
+
+    Replaces the frozen MSE WP4 ridge convex blend ``x + sum w_k (p_k - x)`` with a purely
+    additive, end-to-end-trained low-rank operator ``x_l' = x_l + g_l(x_l) * U_l(GELU(V_l(u_l)))``
+    reading standardized raw donor routed-only MoE states ``H_raw [M, K, D_donor]`` directly
+    (ZERO MSE projection onto ``x_N``!). ``U_l`` is zero-initialized while ``gate_bias`` starts
+    open-ish (``-1.5 -> sigmoid ≈ 0.18``), guaranteeing exact step-0 parity with ``N_solo`` while
+    giving immediate non-vanishing gradients to ``U_l``."""
+
+    def __init__(
+        self,
+        layers: Sequence[int],
+        d_reader: int,
+        d_donor: int,
+        n_slots: int,
+        *,
+        rank: int = 64,
+        d_attn: int = 32,
+        dropout: float = 0.15,
+        gate_bias_init: float = -1.5,
+    ):
+        super().__init__()
+        self.layers = sorted(set(layers))
+        self._layer_set = set(self.layers)
+        self.d_reader = d_reader
+        self.d_donor = d_donor
+        self.n_slots = n_slots
+        self.rank = rank
+
+        self.ln_x = nn.ModuleDict({str(l): nn.LayerNorm(d_reader) for l in self.layers})
+        self.slot_bias = nn.ParameterDict({str(l): nn.Parameter(torch.zeros(n_slots)) for l in self.layers})
+        self.slot_q = nn.ModuleDict({str(l): nn.Linear(d_reader, d_attn, bias=False) for l in self.layers})
+        self.slot_k = nn.ModuleDict({str(l): nn.Linear(d_donor, d_attn, bias=False) for l in self.layers})
+        self.gate_lin = nn.ModuleDict({str(l): nn.Linear(d_reader, 1, bias=True) for l in self.layers})
+        self.down = nn.ModuleDict({str(l): nn.Linear(d_donor, rank, bias=True) for l in self.layers})
+        self.up = nn.ModuleDict({str(l): nn.Linear(rank, d_reader, bias=False) for l in self.layers})
+        self.drop = nn.Dropout(dropout)
+        for l in self.layers:
+            sl = str(l)
+            nn.init.zeros_(self.gate_lin[sl].weight)
+            nn.init.constant_(self.gate_lin[sl].bias, gate_bias_init)
+            nn.init.zeros_(self.up[sl].weight)  # exact zero delta at step 0!
+
+    def step_layer_raw(
+        self, layer: int, x: torch.Tensor, h_donor: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Apply additive low-rank donor update at ``layer``.
+
+        ``x``: ``[M, D_reader]``, ``h_donor``: ``[M, K, D_donor]``.
+        Returns ``(x_out, gate_open [M, 1])``."""
+        sl = str(layer)
+        xn = self.ln_x[sl](x.float())
+        hd = h_donor.float()
+        q = self.drop(self.slot_q[sl](xn))  # [M, d_attn]
+        k = self.slot_k[sl](hd)             # [M, K, d_attn]
+        att_logits = self.slot_bias[sl][None, :] + (q.unsqueeze(1) * k).sum(dim=-1) / math.sqrt(q.shape[-1])
+        a = F.softmax(att_logits, dim=-1)   # [M, K]
+        u = (a.unsqueeze(-1) * hd).sum(dim=1)  # [M, D_donor]
+        delta = self.up[sl](self.drop(F.gelu(self.down[sl](self.drop(u)))))  # [M, D_reader]
+        g = torch.sigmoid(self.gate_lin[sl](xn))  # [M, 1]
+        x_out = x + (g * delta).to(x.dtype)
+        return x_out, g
+
+
+def _propagate_additive_batch(
+    stack,
+    routers: Sequence[AdditiveLowRankPoERouter],
+    base_h: torch.Tensor,
+    past: dict[int, dict],
+    win_idx: torch.Tensor,
+    pos_idx: torch.Tensor,
+    h_donors: Sequence[torch.Tensor],  # each [M, K, D_donor] on dev
+    layers: Sequence[int],
+    *,
+    return_gates: bool = False,
+    use_checkpoint: bool = False,
+) -> tuple[torch.Tensor, dict[int, list[torch.Tensor]] | None]:
+    from blammoe.pilot import midprobe
+
+    C = len(routers)
+    min_l = layers[0]
+    layer_set = set(layers)
+    g_acc = {l: [] for l in layers} if return_gates else None
+
+    def _apply(ell: int, h_cm: torch.Tensor) -> torch.Tensor:
+        outs = []
+        for ci, rtr in enumerate(routers):
+            ho, g = rtr.step_layer_raw(ell, h_cm[ci], h_donors[ci])
+            outs.append(ho)
+            if return_gates:
+                g_acc[ell].append(g.detach().cpu())
+        return torch.stack(outs, dim=0)
+
+    h = base_h.detach().unsqueeze(0).expand(C, -1, -1)
+    h = _apply(min_l, h)
+    for li in range(min_l + 1, stack.n_blocks):
+        if use_checkpoint and torch.is_grad_enabled():
+            def _blk(h_in, _li=li):
+                return midprobe._step_block_1tok(stack, _li, h_in, past.get(_li), win_idx, pos_idx)
+            h = torch.utils.checkpoint.checkpoint(_blk, h, use_reentrant=False)
+        else:
+            h = midprobe._step_block_1tok(stack, li, h, past.get(li), win_idx, pos_idx)
+        if li in layer_set:
+            h = _apply(li, h)
+    return h, g_acc
+
+
+@torch.no_grad()
+def eval_additive_poe_routers(
+    stack,
+    routers: dict[str, AdditiveLowRankPoERouter],
+    rows: Sequence[list[int]],
+    pos: Sequence[Sequence[int]],
+    layers: Sequence[int],
+    donor_tensors: dict[str, torch.Tensor],  # {k: [N, K, D_donor]} on CPU
+    bproj_r: ByteBucketProjector,
+    pack: dict[str, torch.Tensor],  # log_p_q, alpha, beta, w_lin, b_tgt
+    pad: int,
+    *,
+    batch_windows: int = 16,
+    cond_batch: int = 4,
+    return_logp: bool = False,
+) -> dict:
+    from blammoe.pilot import midprobe
+
+    dev = next(stack.lm.parameters()).device
+    layers = sorted(set(layers))
+    min_l = layers[0]
+    cond_names = list(routers.keys())
+    for r in routers.values():
+        r.eval()
+
+    poe_out: dict[str, list[torch.Tensor]] = {"solo_gate": []} | {k: [] for k in cond_names}
+    solo_out: dict[str, list[torch.Tensor]] = {"n_solo": []} | {k: [] for k in cond_names}
+    logp_out: dict[str, list[torch.Tensor]] | None = ({k: [] for k in cond_names} if return_logp else None)
+    g_out: dict[str, dict[int, list[torch.Tensor]]] = {k: {l: [] for l in layers} for k in cond_names}
+
+    nonempty = [(r, ps_w) for r, ps_w in zip(rows, pos, strict=True) if ps_w]
+    offset = 0
+    for s in range(0, len(nonempty), batch_windows):
+        chunk = nonempty[s:s + batch_windows]
+        rows_b = [c[0] for c in chunk]
+        pos_b = [c[1] for c in chunk]
+        M = sum(len(p) for p in pos_b)
+        sl = slice(offset, offset + M)
+
+        lq_b = pack["log_p_q"][sl].to(dev, torch.float32)
+        al_b = pack["alpha"][sl].to(dev, torch.float32)
+        be_b = pack["beta"][sl].to(dev, torch.float32)
+        wl_b = pack["w_lin"][sl].to(dev, torch.float32)
+        yb = pack["b_tgt"][sl].to(dev, torch.long)
+
+        x_clean, past, _, win_idx, pos_idx = midprobe._clean_pass_with_past(
+            stack, rows_b, pos_b, [min_l], min_l + 1, pad
+        )
+        base_h = x_clean[min_l]
+        hb = base_h.unsqueeze(0)
+        for li in range(min_l + 1, stack.n_blocks):
+            hb = midprobe._step_block_1tok(stack, li, hb, past.get(li), win_idx, pos_idx)
+        ln_base = bproj_r.logits_to_byte_logprobs(stack.head(hb[0]))
+        solo_out["n_solo"].append(F.nll_loss(ln_base.double(), yb, reduction="none").cpu())
+        poe_out["solo_gate"].append(
+            F.nll_loss(combine_byte_poe(ln_base, lq_b, al_b, be_b, wl_b).double(), yb, reduction="none").cpu()
+        )
+        del hb, ln_base
+
+        for cs in range(0, len(cond_names), cond_batch):
+            c_names = cond_names[cs:cs + cond_batch]
+            r_list = [routers[k] for k in c_names]
+            d_list = [donor_tensors[k][sl].to(dev, base_h.dtype) for k in c_names]
+            h_cm, g_acc = _propagate_additive_batch(
+                stack, r_list, base_h, past, win_idx, pos_idx, d_list, layers, return_gates=True,
+            )
+            for ci, k in enumerate(c_names):
+                ln_k = bproj_r.logits_to_byte_logprobs(stack.head(h_cm[ci]))
+                solo_out[k].append(F.nll_loss(ln_k.double(), yb, reduction="none").cpu())
+                poe_out[k].append(
+                    F.nll_loss(combine_byte_poe(ln_k, lq_b, al_b, be_b, wl_b).double(), yb, reduction="none").cpu()
+                )
+                if logp_out is not None:
+                    logp_out[k].append(ln_k.to(torch.float16).cpu())
+                for l in layers:
+                    g_out[k][l].append(g_acc[l][ci])
+            del h_cm, d_list, g_acc
+        del past, x_clean, base_h
+        offset += M
+
+    res = {
+        "poe_nats": {k: torch.cat(v) for k, v in poe_out.items()},
+        "solo_byte_nats": {k: torch.cat(v) for k, v in solo_out.items()},
+        "gates": {k: {l: torch.cat(g_out[k][l]) for l in layers} for k in cond_names},
+    }
+    if logp_out is not None:
+        res["log_p_n"] = {k: torch.cat(v, dim=0) for k, v in logp_out.items()}
+    return res
+
+
+def train_additive_poe_routers(
+    stack,
+    routers: dict[str, AdditiveLowRankPoERouter],
+    tr_rows: Sequence[list[int]],
+    tr_pos: Sequence[Sequence[int]],
+    tr_donors: dict[str, torch.Tensor],
+    tr_pack: dict[str, torch.Tensor],
+    va_rows: Sequence[list[int]],
+    va_pos: Sequence[Sequence[int]],
+    va_donors: dict[str, torch.Tensor],
+    va_pack: dict[str, torch.Tensor],
+    layers: Sequence[int],
+    bproj_r: ByteBucketProjector,
+    pad: int,
+    *,
+    steps: int = 400,
+    batch_windows: int = 16,
+    val_batch_windows: int = 16,
+    lr: float = 1e-3,
+    weight_decay: float = 0.05,
+    warmup: int = 30,
+    val_every: int = 50,
+    seed: int = 0,
+    p_wrong: dict[str, float] | None = None,
+    tr_domains: Sequence[str] | None = None,
+    va_domains: Sequence[str] | None = None,
+) -> dict:
+    from blammoe.pilot import midprobe, midrouter
+
+    dev = next(stack.lm.parameters()).device
+    layers = sorted(set(layers))
+    min_l = layers[0]
+    names = list(routers.keys())
+    pw_map = {k: float((p_wrong or {}).get(k, 0.0)) for k in names}
+    opts = {}
+    for k, r in routers.items():
+        r.to(dev)
+        dec, ndec = [], []
+        for n, p in r.named_parameters():
+            if p.requires_grad:
+                (dec if p.ndim >= 2 else ndec).append(p)
+        opts[k] = torch.optim.AdamW(
+            [{"params": dec, "weight_decay": weight_decay}, {"params": ndec, "weight_decay": 0.0}], lr=lr
+        )
+
+    win_slices, win_doms = [], []
+    off = 0
+    for wi, (r, ps_w) in enumerate(zip(tr_rows, tr_pos, strict=True)):
+        if ps_w:
+            win_slices.append((r, ps_w, off, off + len(ps_w)))
+            if tr_domains is not None:
+                win_doms.append(tr_domains[wi])
+            off += len(ps_w)
+    n_wins = len(win_slices)
+    va_valid = va_pack["valid_pos"].bool()
+
+    def _val_score(nats_vec: torch.Tensor) -> float:
+        nv = nats_vec[va_valid]
+        if va_domains is None:
+            return float(nv.mean())
+        vd = [va_domains[i] for i in range(len(va_domains)) if va_valid[i]]
+        ds = sorted(set(vd))
+        return sum(float(nv[[i for i, x in enumerate(vd) if x == d]].mean()) for d in ds) / max(1, len(ds))
+
+    ev0 = eval_additive_poe_routers(
+        stack, routers, va_rows, va_pos, layers, va_donors, bproj_r, va_pack, pad,
+        batch_windows=val_batch_windows, cond_batch=len(names),
+    )
+    val_base = _val_score(ev0["poe_nats"]["solo_gate"])
+    hist = {
+        "val_solo_gate_bpb": round(val_base / LN2, 5), "steps": [0],
+        "val_poe_bpb": {k: [round(_val_score(ev0["poe_nats"][k]) / LN2, 5)] for k in names},
+        "best_step": {k: 0 for k in names},
+        "best_val_nats": {k: _val_score(ev0["poe_nats"][k]) for k in names},
+    }
+    best_states = {k: {pn: pv.detach().cpu().clone() for pn, pv in r.state_dict().items()} for k, r in routers.items()}
+    print(f"  step   0 | val(full={int(va_valid.sum())}) SoloGate={val_base / LN2:.5f} | " +
+          " | ".join(f"{k}={(_val_score(ev0['poe_nats'][k]) - val_base) / LN2:+.5f}" for k in names), flush=True)
+
+    gen = torch.Generator().manual_seed(seed)
+    def _batch_iter():
+        if not win_doms:
+            while True:
+                perm = torch.randperm(n_wins, generator=gen).tolist()
+                for s in range(0, n_wins, batch_windows):
+                    yield ([win_slices[i] for i in perm[s:s + batch_windows]], None)
+        else:
+            dom_list = sorted(set(win_doms))
+            by_dom = {d: [i for i, wd in enumerate(win_doms) if wd == d] for d in dom_list}
+            perms = {d: [] for d in dom_list}
+            pos_d = {d: 0 for d in dom_list}
+            def _next_from(d: str) -> int:
+                if pos_d[d] >= len(perms[d]):
+                    order = torch.randperm(len(by_dom[d]), generator=gen).tolist()
+                    perms[d] = [by_dom[d][j] for j in order]
+                    pos_d[d] = 0
+                idx_w = perms[d][pos_d[d]]
+                pos_d[d] += 1
+                return idx_w
+            cur = 0
+            while True:
+                chunk, c_doms = [], []
+                for _ in range(batch_windows):
+                    d = dom_list[cur % len(dom_list)]
+                    cur += 1
+                    chunk.append(win_slices[_next_from(d)])
+                    c_doms.append(d)
+                yield (chunk, c_doms)
+
+    b_iter = _batch_iter()
+    for step in range(1, steps + 1):
+        chunk, c_doms = next(b_iter)
+        rows_b = [c[0] for c in chunk]
+        pos_b = [c[1] for c in chunk]
+        samp_idx = torch.tensor([i for c in chunk for i in range(c[2], c[3])], dtype=torch.long)
+        valid_b = tr_pack["valid_pos"][samp_idx].to(dev, torch.bool)
+        if not valid_b.any():
+            continue
+
+        x_clean, past, _, win_idx, pos_idx = midprobe._clean_pass_with_past(
+            stack, rows_b, pos_b, [min_l], min_l + 1, pad
+        )
+        base_h = x_clean[min_l]
+        M = len(samp_idx)
+        wrong_idx = midrouter.cross_domain_wrong_indices([len(p) for p in pos_b], c_doms, gen).to(dev)
+        d_list = []
+        for k in names:
+            hd = tr_donors[k][samp_idx].to(dev, base_h.dtype)
+            pw = pw_map[k]
+            if pw > 0.0 and M >= 2:
+                mw = (torch.rand(M, generator=gen) < pw).to(dev)
+                if mw.any():
+                    hd = torch.where(mw[:, None, None], hd[wrong_idx], hd)
+            d_list.append(hd)
+
+        s0 = step - 1
+        cur_lr = (lr * (s0 + 1) / max(1, warmup)) if s0 < warmup else (
+            lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * (s0 - warmup) / max(1, steps - warmup))))
+        )
+        for k in names:
+            routers[k].train()
+            opts[k].zero_grad(set_to_none=True)
+            for pg in opts[k].param_groups:
+                pg["lr"] = cur_lr
+
+        h_cm, _ = _propagate_additive_batch(
+            stack, [routers[k] for k in names], base_h, past, win_idx, pos_idx, d_list, layers,
+            return_gates=False, use_checkpoint=True,
+        )
+        lq_b = tr_pack["log_p_q"][samp_idx].to(dev, torch.float32)[valid_b]
+        al_b = tr_pack["alpha"][samp_idx].to(dev, torch.float32)[valid_b]
+        be_b = tr_pack["beta"][samp_idx].to(dev, torch.float32)[valid_b]
+        wl_b = tr_pack["w_lin"][samp_idx].to(dev, torch.float32)[valid_b]
+        yb = tr_pack["b_tgt"][samp_idx].to(dev, torch.long)[valid_b]
+
+        total_loss = 0.0
+        for ci in range(len(names)):
+            ln_ci = bproj_r.logits_to_byte_logprobs(stack.head(h_cm[ci][valid_b]))
+            total_loss = total_loss + F.nll_loss(combine_byte_poe(ln_ci, lq_b, al_b, be_b, wl_b), yb)
+        total_loss.backward()
+        for k in names:
+            torch.nn.utils.clip_grad_norm_(routers[k].parameters(), 1.0)
+            opts[k].step()
+        del h_cm, d_list, past, x_clean, base_h, total_loss
+
+        if step % val_every == 0 or step == steps:
+            ev = eval_additive_poe_routers(
+                stack, routers, va_rows, va_pos, layers, va_donors, bproj_r, va_pack, pad,
+                batch_windows=val_batch_windows, cond_batch=len(names),
+            )
+            hist["steps"].append(step)
+            parts = []
+            for k in names:
+                m = _val_score(ev["poe_nats"][k])
+                hist["val_poe_bpb"][k].append(round(m / LN2, 5))
+                if m < hist["best_val_nats"][k]:
+                    hist["best_val_nats"][k] = m
+                    hist["best_step"][k] = step
+                    best_states[k] = {pn: pv.detach().cpu().clone() for pn, pv in routers[k].state_dict().items()}
+                gm = sum(float(ev["gates"][k][l].mean()) for l in layers) / len(layers)
+                parts.append(f"{k}={(m - val_base) / LN2:+.5f}(g={gm:.2f})")
+            print(f"  step {step:3d} | " + " | ".join(parts), flush=True)
+
+    for k, r in routers.items():
+        r.load_state_dict({pn: pv.to(dev) for pn, pv in best_states[k].items()})
+        r.eval()
+    return hist

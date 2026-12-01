@@ -58,60 +58,59 @@ and several agreeing counts for more than one strong reviewer.
 
 ## START HERE (next session, from 2026-11-30)
 
-**Prompt for the next session (2026-12-01, post-Round-2 + `sealed_v2` + Two-Way Byte-PoE):**
-> Resume BLaMMoE: read docs/HANDOFF.md entries for 2026-11-30 / 2026-12-01 (incl. Round-2 independent CPU
-> audit `review_20261201_{claude,codex}.md`). Short version: **All Round-2 audit bugs are fixed, true
-> bidirectional 5-domain (`en, code, maths, de, zh`) routed-only MoE sharing between frozen `Qwen3-30B-A3B`
-> and `Nemotron-3-Nano-30B-A3B` (zero domain labels at inference) is now confirmed across all 24/24 seeds
-> (4 variants × 3 seeds × 2 directions) on brand-new content-deduplicated shared `sealed_v2`, exact single-
-> stream Two-Way Byte-PoE beats Solo Byte-PoE across 5 domains, and our Vertical Cross-Layer Latent
-> Controller ("Latent Model v1") yielded a crisp, control-verified mechanistic verdict:**
-> - **Confirmatory `sealed_v2` Bidirectional 5-Domain Routed-Only MoE Sharing (`multidomain_v2_{nq,qn}`,
->   shared within-v2 200-char content-deduped split, `750/750` sealed sources disjoint from v1 [12/750 share a
->   200-char span with a v1 source], `600/750` untouched by any prior probe [`zh=0/150`], all seeds & per-position
->   `sealed_nats.pt` saved, fit-only `dommean`; note `no_harm_ci_hi_0p005=False` for every variant in both directions):**
->   - **`Q → N` (23 Nemotron MoE layers reading Qwen's 100% routed MoE, 3 seeds; 11/12 routers picked `best_step=400`):**
->     ALL 4/4 variants (`12/12` runs on the same split) improve pooled `sealed_v2` CE (`vgru_vertical` primary
->     **`-0.0231 [-0.0325,-0.0142]`**, 15/15 domain×seed cells negative, worst `-0.0025` [CI hi `+0.0117`], `zh -0.0487*`,
->     `maths -0.0263*`, `code -0.0224*`, `de -0.0159`, `en -0.0025` [ns]; `std_eval` `maths -0.0438*`, `zh -0.0389*`,
->     `de -0.0210*`, untouched `code_tf2026 -0.0211*`, while `prose_2026` worsens `+0.0061..+0.0096` ns across all 4 variants;
->     `indep_noconf -0.0224*`; `vgru_reset -0.0223*`; `indep_conf_fixed -0.0193*`). **3-seed partner shift (`multidomain_shift.json`):**
->     **`12/12` (4 variants × 3 seeds) pass pooled `DEF_SHIFT = True` AND pooled `adopt_on_partner_wrong` CI > 0**
->     (`vgru_reset +3.29%`, `vgru_vertical +2.94%`, `indep_noconf +2.44%`, `indep_conf_fixed +2.44%`).
->   - **Reverse `N → Q` (24 Qwen MoE layers reading Nemotron's routed-only MoE excluding shared expert, 3 seeds):**
->     ALL 4/4 variants (`12/12` runs) improve pooled `sealed_v2` CE — **`indep_conf_fixed`** reaches **`-0.0094
->     [-0.0141,-0.0047]`** (`15/15` domain×seed cells negative, worst `-0.0024` [CI hi `+0.0054`]: `en -0.0145*`,
->     `de -0.0120`, `zh -0.0111*`, `maths -0.0069`, `code -0.0024`; `std_eval` `prose_2026 -0.0090*`, `de -0.0121*`,
->     untouched `code_tf2026 -0.0078*`, while `maths +0.0016..+0.0053` and `zh +0.0007..+0.0077` worsen ns across all
->     4 variants); `vgru_reset -0.0088*`; `vgru_vertical -0.0086*`; `indep_noconf -0.0077*`. **3-seed partner shift:**
->     `5/12` variant×seed runs pass pooled `DEF_SHIFT = True` (`vgru_reset 2/3`, `indep_conf_fixed 2/3`, `vgru_vertical 1/3`,
->     `indep_noconf 0/3`), and `2/12` pass pooled `adopt_on_partner_wrong` CI > 0 (both `vgru_reset`: `+2.08%`,
->     `+1.86%`; `12/12` strictly positive `byte_net_m`).
->   - **Vertical Cross-Layer Latent Controller ("Latent Model v1", `blammoe/pilot/latent_controller.py`):**
->     Honest **CE null** for carrying a 24-dim recurrent GRU depth state `z_l` in BOTH directions (`vgru_vertical −
->     vgru_reset = -0.0008 [-0.0042,+0.0022]` `Q→N` / `+0.0002 [-0.0044,+0.0051]` `N→Q`; `vgru_vertical −
->     vgru_tokshuf = -0.0002` / `+0.0005`). On wrong-donor safety (`sealed_nats.pt` paired CIs): `vgru_vertical`
->     strictly beats `indep_noconf` in `Q→N` (`-0.0107 [-0.0187,-0.0039]`), while `vgru_vertical − vgru_reset`
->     crosses zero in both directions (`-0.0066 [-0.0188,+0.0035]` `Q→N`, `-0.0049 [-0.0178,+0.0029]` `N→Q`; suggestive only).
-> - **Beam-Approximated Two-Way Byte-PoE (`blammoe/pilot/twoway_poe.py`, `scripts/pilot_twoway_poe.py`, 45 GB VRAM):**
->   256-way byte marginalization (`max_beams=4`, `rel_beam_log_thresh=9.0`, 0 beam deaths; exact `<1e-12` on toy vocab).
->   On `n=40` `std_eval` docs (8/domain × 36 bytes, frozen v1 `moe_cum_noconf_safe` routers): all `10/10` single-model
->   arms improve (`N -0.0284*`, `Q -0.0111*`), `FusedPoE − SoloPoE (α=0.5) = -0.0086 [-0.0161,-0.0022]` bpb, and
->   `FusedLinMix − SoloLinMix = -0.0092 [-0.0169,-0.0027]` bpb (negative in `5/5` domains; LOO-calibrated per-domain `α`
->   PoE `-0.0083 [-0.0172,+0.0011]` crosses 0; ~92% of PoE gain from `Q→N`). Live single-stream UTF-8 generation diverged
->   cleanly (`5/10` prompts), and Carwash Riddle sampled rollouts shifted from `0/8` clear "drive" (`SoloPoE`) to `4/8`
->   (`FusedPoE`). *(Round-3 caveats: small 1.4k-byte v1 `std_eval` sample, beam approximation error not yet bounded, no
->   learned per-position Solo-PoE gate or late-fusion control yet, and no wrong/mean-partner PoE controls yet.)*
-> - **3-Seed Residual Decomposition (`probe_nq_zh2` & `probe_nq_maths2`, closing Round-2 C1):** `cum_moe` beats
->   `cum_attn` across 3 seeds on BOTH domains (`zh2`: `-0.0302 [-0.0382,-0.0225]` virgin / `-0.0324 [-0.0410,-0.0233]` eval;
->   `maths2`: `-0.0369 [-0.0507,-0.0242]` virgin / `-0.0237 [-0.0347,-0.0140]` eval), while `embed` is null across 3 seeds on both.
+**Prompt for the next session (2026-12-01 night, post-Round-4 Audit + Stage 1b/2/2b + Leap B + Toy Split-Composition Super-Additivity):**
+> Resume BLaMMoE: read docs/HANDOFF.md entries for 2026-11-30 / 2026-12-01 (incl. Round-2/3/4 independent CPU
+> audits `review_20261201_{r3,r4}_{claude,codex}.md`). Short version: **We now have (1) airtight 24-seed
+> bidirectional 5-domain routed-only MoE transfer between frozen `Qwen3-30B-A3B` and `Nemotron-3-Nano-30B-A3B` on
+> shared `sealed_v2`, (2) decisive 30B Stage 1b/2/2b & Leap B control verdicts mapping the exact limits of LM
+> perplexity ensembles and within-top-8 reweighting, AND (3) our first 5/5-seed proof of genuine super-additivity
+> beyond ALL output ensembles (`SoloPoE`, `LateFusion_MLP`) on a zero-loophole Toy Split Compositional Two-Hop
+> benchmark via 100% routed-only MoE translation:**
+> - **Confirmatory 30B `sealed_v2` Bidirectional 5-Domain Routed-Only MoE Sharing (`multidomain_v2_{nq,qn}`):**
+>   - `Q → N` (23 Nemotron MoE layers): `vgru_vertical` **`-0.0231 [-0.0325,-0.0142]`** b/t (`12/12` strict wins,
+>     **`12/12` pass 3-seed pooled `DEF_SHIFT` & `adopt_on_partner_wrong` CI > 0** `+2.44%..+3.29%`).
+>   - `N → Q` (24 Qwen MoE layers, routed-only excluding shared expert): `indep_conf_fixed` **`-0.0094 [-0.0141,-0.0047]`**
+>     (`15/15` cells negative, `12/12` strict wins, `5/12` pooled `DEF_SHIFT`, `2/12` `adopt_on_partner_wrong` CI > 0).
+>   - 3-seed residual decomposition (`zh2` & `maths2`): `cum_moe − cum_attn = -0.0302*..-0.0369*` b/t (`embed` null 3/3).
+>   - Vertical GRU latent controller (`vgru_vertical` vs `vgru_reset`): clean CE null (`-0.0008` / `+0.0002`);
+>     beats `indep_noconf` on `Q→N` wrong-donor safety (`-0.0107*`) while `vgru_vertical − vgru_reset` crosses 0.
+> - **30B Leap A (Stage 1b/2/2b Exact First-Byte PoE on `sealed_v2`, `n=4,413`, 3 seeds) — Clean LM-Ensemble Ceiling:**
+>   - Dynamic 8k-param `SoloPoE_gate` (`0.57786` bpb) crushes fixed 50/50 `SoloPoE` (`0.59319`) by `-0.01534*` bpb;
+>     5-fold cross-fitted `LateFusion_cv` (`0.57902`) does not beat `SoloPoE_gate`. Beam-error bound (`max_beams=4`
+>     vs `16` on 10 `sealed_v2` docs): `signed = -0.000044`, `max_abs = 0.000240` bpb.
+>   - Solo-CE fusion shrinks `JS(N, Q)` (`0.05617 -> 0.05269`, `-6.2%`), hurts fixed 50/50 PoE (`+0.00252*`), and is
+>     null vs `SoloPoE_gate` (`-0.00095 [-0.00418,+0.00247]`).
+>   - Stage 2 (frozen MSE ridge PoE training) = null (`poe_real − poe_const = +0.00028 [-0.00185,+0.00245]`).
+>   - **Stage 2b (end-to-end additive low-rank `x + g·U(GELU(V(h_Q)))`, ZERO MSE ridge, full `val=4,420`)**:
+>     `add_poe_real` (`0.57573`) and conservative domain-labeled `add_poe_const` (`0.57599`) de-correlated `N` from `Q`
+>     equally (`JS = 0.05732` vs `0.05728`), giving a clean null **`add_poe_real − add_poe_const = -0.00026 [-0.00372,+0.00287]`**
+>     — settling "channel vs information" on naturalistic 30B LM perplexity.
+> - **30B Leap B (Multi-Domain Per-Expert Selection, `multi_expert_summary.json`, 48 active Qwen slots -> 5 Nemotron hubs):**
+>   - Clean null on within-top-8 per-expert ID reweighting (`C3_id_aware − C0_native = -0.0010 [-0.0064,+0.0042]`,
+>     `C0 − C1_uniform = +0.0013`, `eid_top` Jaccard `0.1617`, all hiding CIs cross zero). Unsupervised `k-means(5)`
+>     on Qwen expert IDs alone reached `65.7%` 5-domain purity (`zh 772/774`, `code 718/743`); routing-pattern-gated
+>     `C4_cluster_ctrl` was strongest (`-0.0073*`, lowest `wr-base +0.0052`).
+> - **BREAKTHROUGH — Toy Split Compositional Two-Hop Super-Additivity (`blammoe/toy/compose.py`, `results/toy_compose_v3`, 5 seeds, chance `3.125%`):**
+>   - Two independently seeded grokked 6L MoEs (`Donor A` `97.1%` 2-hop, `fact_acc 100% -> 17.2%` under MoE ablation,
+>     `cum_moe` bridge probe `36.3%` vs `cum_attn 0.39%`; `Receiver B` `92.4%` 2-hop, `L2` B-only bridge probe `96.7%`).
+>   - On **16 held-out unseen `(b1, b2)` bridge pairs `test_unseen_b`** (where `G_B(b_test, op)` is an i.i.d. random
+>     table frozen ONLY inside Receiver B's upper layers): **`Bus_L2_CumMoE_Linear` (100% routed-only MoE, zero `(b1, b2)`
+>     supervision) hits `8.36% ± 1.29%`, winning `5/5` seeds against EVERY control** (`LateFusion_MLP` `3.36%` `t=+5.69`,
+>     `SoloPoE_gate` `4.61%` `t=+6.14`, `WrongDonor` `3.48%` `t=+11.52`, `CumAttn` `3.55%` `t=+12.02`, `Resid` `5.31%`
+>     `t=+8.78`, `Bus_MSE_Ridge` `4.26%` `t=+6.04`, all 4 `LeapC` arms `3.87%–4.53%`), with zero-shot B-only bridge
+>     probe **`5.94%`** (up to `8.53%`, `b1=33%/b2=40%` with dropout; vs `0.00%` `MSE_Ridge` and `0.63%` `CumAttn`).
+>     *(Caveat: uncalibrated CE is `7.62` bits vs uniform `SoloPoE_gate` `5.00` bits.)* On `test_seen_b` (unseen entities),
+>     `Bus_EndToEnd_Nonlinear` hits `53.69%` vs `LateFusion` `29.38%` and `MSE_Ridge` `5.38%`. Direct backbone-free
+>     `LeapC_LiveExpertInvoke` was cleanly falsified at toy scale (`4.06%`/`5.19%`, tied with random experts).
 > - **Hardware (2× CMP 170HX):** Always verify via `nvidia-smi` and set `CUDA_DEVICE_ORDER=PCI_BUS_ID`:
 >   **GPU 0 (`08:00.0`) = CMP 170HX (65 GB)**, **GPU 1 (`09:00.0`) = CMP 170HX (65 GB)**,
 >   **GPU 2 (`42:00.0`) = desktop RTX 3060 Ti (8 GB — NEVER TOUCH GPU 2!)**. `CUDA_VISIBLE_DEVICES=""` for CPU/pytest.
-> - **Next Options:** (1) Train routers end-to-end under the Two-Way Byte-PoE objective on `sealed_v2` vs a capacity-matched
->   per-position `α/β` Solo-PoE gating head (Round-2 §F stage 2), (2) persistent fused-history multi-token `HFFusedPair`
->   integration (requiring full float64 rule-7 audit), or (3) fine-grained per-expert selection / cross-model expert routing
->   on top of the confirmed 23/24-layer shared controller.
+> - **Next Rung (Climbing the Size Ladder per Round-4 Claude/Codex):**
+>   Scale the verified split-compositional super-additivity recipe to 30B: inject synthetic private entity facts into
+>   a frozen Qwen3-30B LoRA copy (Donor A) and test end-to-end low-rank routed-MoE transfer into frozen Nemotron-30B
+>   (Receiver B) on compositional queries requiring Nemotron-only skills/transforms where `SoloPoE_gate` & `LateFusion`
+>   are provably at chance — OR first push toy `test_unseen_b` from `8.4%` toward `>50%` via larger factorized bridge
+>   coverage (`12×12`) + calibrated CE!
 
 **Older prompt (2026-11-29):**
 > Resume BLaMMoE: read docs/HANDOFF.md "START HERE", especially the 2026-11-29 code/ML review & repair
@@ -1009,6 +1008,18 @@ results in `results/toy_ab_gate/<unit>/fresh_{stale,fresh}_*.{json,log,pt}`.
       - **`indep_conf_fixed`:** macro **`-0.0193 [-0.0293,-0.0083]`** (`zh -0.0312` [seed 0 `-0.0140` vs seeds 1–2 `-0.0394/-0.0402`; paired vs `indep_noconf` `+0.0157 [+0.0003,+0.0496]` on `zh`], `maths -0.0249*`, `code -0.0230*`, `de -0.0181*`, `en +0.0007`).
       - **Vertical latent state contrasts (`Q → N`):** clean CE null (`vgru_vertical − vgru_reset = -0.0008 [-0.0042,+0.0022]`, `vgru_vertical − indep_noconf = -0.0008 [-0.0045,+0.0029]`, `vgru_vertical − vgru_tokshuf = -0.0002 [-0.0016,+0.0013]`). On wrong-donor safety (paired pooled `sealed_nats.pt`): `vgru_vertical` beats `indep_noconf` strictly (`-0.0107 [-0.0187,-0.0039]`, 3/3 seeds), while `vgru_vertical − vgru_reset = -0.0066 [-0.0188,+0.0035]` crosses 0 (not shown vs capacity control).
       - **3-Seed Partner Shift (`multidomain_v2_nq/multidomain_shift.json`):** **`12/12` (all 4 variants × all 3 seeds) pass pooled `DEF_SHIFT = True` AND pooled `adopt_on_partner_wrong` CI > 0** (`vgru_reset +3.29%` mean [up to `+4.64% [+3.00,+6.24]`], `vgru_vertical +2.94%`, `indep_noconf +2.44%`, `indep_conf_fixed +2.44%`; `byte_net_m +0.0033..+0.0042`).
+  - **Stage 2b (30B Additive Low-Rank PoE + 5-Fold CV LateFusion) & Toy Split-Composition Super-Additivity (2026-12-01, post-Round-4):**
+    - **Stage 2b — 30B End-to-End Additive Low-Rank PoE (`poe_synergy.py`, `pilot_poe_stage2b.py`, `poe_stage2b_add_lr.json`, `n=4,413` aligned first-bytes, 3 seeds, full `val=4,420`):**
+      - **5-fold source-disjoint cross-fitted `LateFusion_cv` (Claude C3 fix):** `0.57902` vs `SoloGate 0.57786` (`+0.00116 [-0.00000,+0.00463]`), confirming `SoloPoE_gate` remains the strongest output ensemble even without in-sample ridge inflation.
+      - **Additive low-rank `x + g·U(GELU(V(h_Q)))` (zero MSE ridge bottleneck, 8 Nemotron hubs `[20,24,29,34,38,43,47,51]`, rank 64):** `solo_gate = 0.57787`, `add_poe_real = 0.57573` (`-0.00214 [-0.00601,+0.00106]`, `mean_gate = 0.317`), conservative domain-labeled `add_poe_const = 0.57599` (`-0.00188 [-0.00440,+0.00023]`, `mean_gate = 0.200`). Both arms de-correlated `N` from `Q` equally (`JS(N, Q)`: `0.05617 -> 0.05732` real vs `0.05728` const, `+2.0%`), giving a **clean NULL on `add_poe_real − add_poe_const = -0.00026 [-0.00372,+0.00287]`** (`add_poe_real_wr − solo_gate = -0.00015 [-0.00129,+0.00099]`). Settles Claude C2 ("channel vs information") on 30B naturalistic next-byte LM perplexity: the limit is the output-ensemble information ceiling, not just the MSE ridge.
+    - **Toy Split Compositional Two-Hop Super-Additivity Benchmark (`blammoe/toy/compose.py`, `scripts/toy_split_compose.py`, `results/toy_compose_v3/split_compose_summary.json`, 5 seeds, chance `3.125%`):**
+      - Two independently seeded frozen 6L MoE models (`Donor A` seed 303 grokked `97.07%` held-out-op two-hop, `fact_acc = 100% -> 17.2%` under MoE ablation; `Receiver B` seed 202 grokked `92.38%` held-out-op two-hop, `op_q = 100%`, B-only `L2` `(b1, b2)` bridge probe `96.73%`).
+      - **Donor A linear `(b1, b2)` probe on `UNSEEN_B COMP`:** 100% routed-only `cum_moe(0..2)` **`36.33%`** (`b1=68.6%, b2=57.6%`) vs attention-only `cum_attn(0..2)` **`0.39%`** (dead zero!) vs `resid_l2` `30.47%`.
+      - **Primary zero-loophole `test_unseen_b` (`16` held-out `(b1, b2)` bridge pairs, `512` queries — where `G_B(b_test, op)` is an i.i.d. random table frozen strictly inside Receiver B's upper layers, so every output ensemble is provably at `3.125%` chance):**
+        - **`Bus_L2_CumMoE_Linear` (100% routed-only MoE, zero `(b1, b2)` supervision):** **`8.36% ± 1.29%`** (`6.2%–9.8%`, **wins `5/5` seeds over EVERY single control!**: `+3.75%` vs `SoloPoE_gate` [`4.61%`, `t=+6.14`], `+5.00%` vs `LateFusion_MLP` [`3.36%`, `t=+5.69`], `+4.88%` vs `Bus_L2_CumMoE_WrongDonor` [`3.48%`, `t=+11.52`], `+4.81%` vs `Bus_L2_CumAttn_Linear` [`3.55%`, `t=+12.02`], `+3.05%` vs `Bus_L2_Resid_Linear` [`5.31%`, `t=+8.78`], `+4.10%` vs `Bus_MSE_Ridge_RoutedMoE` [`4.26%`, `t=+6.04`], and `+3.83%..+4.49%` vs all 4 `LeapC` arms [`3.87%–4.53%`, `t=+5.70..+8.58`]).
+        - **Zero-shot Receiver-B-only `(b1, b2)` linear probe** (trained strictly on `ENT_B`, evaluated zero-shot on fused Receiver B during `ENT_A` `test_unseen_b`, chance `1.56%`): `Bus_L2_CumMoE_Linear` **`5.94%`** (and up to **`8.01%–8.53%`** [`b1=33%, b2=40%`] with `dropout=0.2–0.3`), `Bus_EndToEnd_Nonlinear` **`8.56%`**, vs `B_solo` `2.15%`, `WrongDonor` `1.25%`, `CumAttn` `0.63%`, and `Bus_MSE_Ridge` **`0.00%`**. *(Honest caveat: uncalibrated CE on `test_unseen_b` is `7.62` bits vs uniform `SoloPoE_gate` `5.00` bits due to sharper wrong predictions on misses; super-additivity is specifically on accuracy and zero-shot intermediate `(b1, b2)` bridge recovery.)*
+        - **On `test_seen_b` (`40` unseen Donor-A entities on seen bridges):** `Bus_EndToEnd_Nonlinear` reaches **`53.69%`** (and `Bus_L2_CumMoE_Linear` `32.38%`), beating `LateFusion_MLP` (`29.38%`), `Bus_MSE_Ridge` (`5.38%` — proving frozen MSE ridge collapses compositional transfer!), `SoloPoE_gate` (`4.37%`), `WrongDonor` (`4.31%`), and `LeapC` (`5.19%`).
+        - **Clean toy-scale falsification of Leap C (`LeapC_LiveExpertInvoke` without Donor A's backbone):** `4.06%` on `unseen_b` / `5.19%` on `seen_b`, tied with `LeapC_RandomExperts` (`4.53%`/`5.44%`), `LeapC_ShuffledExpertIDs` (`3.95%`/`5.06%`), and `LeapC_MatchedLoRA_B` (`3.87%`/`4.94%`) — confirming per Codex/Claude's stop criterion NOT to scale direct backbone-free expert invocation to 30B yet.
   - **Leap A & Leap B on `sealed_v2` + Round-4 Dual-Model CPU Audit (`review_20261201_r4_{claude,codex}.md`, 2026-12-01):**
     - **Leap A Stage 1b — Capacity-Matched Exact First-Byte PoE (`poe_synergy.py`, `pilot_poe_stage1b.py`, `poe_stage1b_vgru_vertical.json`, `n=4,413` aligned token-boundary first bytes, 3 seeds):**
       - *Scope note (Round-4 C4):* scores exact 256-way **first byte** of each aligned next token (`b_tgt = spell[t][0]`, 98.0% of positions), not full-document multi-byte bpb.
