@@ -177,6 +177,7 @@ class ChatEngineBase(abc.ABC):
         self.mock = mock
         self.history: list[tuple[str, str]] = []
         self._cancel = threading.Event()
+        self._clearing = threading.Event()
         self._lock = threading.Lock()
         self.usage_d = ExpertUsage(self.donor_spec["moe_layers"], self.donor_spec["n_experts"])
         self.usage_r = ExpertUsage(self.receiver_spec["moe_layers"], self.receiver_spec["n_experts"])
@@ -203,17 +204,21 @@ class ChatEngineBase(abc.ABC):
 
     def clear(self, timeout: float = 60.0) -> bool:
         """Forget the conversation and the cumulative expert usage (stops a running generation)."""
-        if self.busy:
-            self.stop()
-        if not self._lock.acquire(timeout=timeout):
-            return False
+        self._clearing.set()
+        self._cancel.set()
         try:
-            self.history.clear()
-            self.usage_d.reset()
-            self.usage_r.reset()
+            if not self._lock.acquire(timeout=timeout):
+                return False
+            try:
+                self.history.clear()
+                self.usage_d.reset()
+                self.usage_r.reset()
+                self._cancel.clear()
+            finally:
+                self._lock.release()
+            return True
         finally:
-            self._lock.release()
-        return True
+            self._clearing.clear()
 
     def info(self) -> dict[str, Any]:
         return {
@@ -248,9 +253,12 @@ class ChatEngineBase(abc.ABC):
         if not message.strip():
             raise ValueError("empty message")
         max_new_tokens = max(1, int(max_new_tokens))
-        if not self._lock.acquire(blocking=False):
-            raise EngineBusy("a generation is already running")
+        if self._clearing.is_set() or not self._lock.acquire(blocking=False):
+            raise EngineBusy("a generation or clear is already running")
         self._cancel.clear()
+        if self._clearing.is_set():
+            self._lock.release()
+            raise EngineBusy("engine is clearing")
         lanes = [("a", "solo"), ("b", compare_b)] if mode == "compare" else [("main", mode)]
         gens: dict[str, Iterator[dict]] = {}
         t_start = time.perf_counter()
@@ -602,7 +610,9 @@ class MockChatEngine(ChatEngineBase):
 ALL_SEEDS_CKPT = "latent_dt_all_seeds_ckpt.pt"
 RIDGES = "ridges_moe_cum.pt"
 ARM_FILES = {
-    "XXS": "latent_dt_scale_low_ckpt.pt", "XS": "latent_dt_scale_low_ckpt.pt", "S": "latent_dt_scale_low_ckpt.pt",
+    "XXS": "latent_dt_scale_low_ckpt.pt", "XXS_reset": "latent_dt_scale_geom3s_ckpt.pt",
+    "M_geom": "latent_dt_scale_geom3s_ckpt.pt", "L_geom": "latent_dt_scale_geom3s_ckpt.pt",
+    "XS": "latent_dt_scale_low_ckpt.pt", "S": "latent_dt_scale_low_ckpt.pt",
     "M": "latent_dt_scale_low_ckpt.pt", "L": "latent_dt_scale_high_ckpt.pt", "XL": "latent_dt_scale_high_ckpt.pt",
     "XL_const": "latent_dt_scale_high_ckpt.pt", "latent_dt_4L": ALL_SEEDS_CKPT, "latent_dt_4L_reset": ALL_SEEDS_CKPT,
     "latent_dt_4L_const": ALL_SEEDS_CKPT,

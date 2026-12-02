@@ -171,9 +171,6 @@ class ChatHandler(BaseHTTPRequestHandler):
         except ValueError as e:
             self._json({"error": str(e)}, HTTPStatus.BAD_REQUEST)
             return
-        if eng.busy:
-            self._json({"error": "busy: a generation is already running"}, HTTPStatus.CONFLICT)
-            return
         msg = req.pop("message")
         gen = eng.stream(msg, **req)
         try:

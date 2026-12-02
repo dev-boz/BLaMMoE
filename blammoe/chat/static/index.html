@@ -764,7 +764,7 @@ function renderInspector() {
   const rec = part && part.layers ? part.layers[String(l)] : null;
   let html = `<h3><span>${side === "d" ? "Qwen3 donor · layer Q" : "Nemotron receiver · layer N"}${l}${S.frozen ? " · 📌 pinned" : ""}</span><span class="x" id="inspX">✕</span></h3>`;
   if (rec) {
-    html += `<div class="meta">routed experts for token ${ev ? JSON.stringify(ev.text) : ""} (normalized weights)</div>`;
+    html += `<div class="meta">routed experts for token ${ev ? escapeHtml(JSON.stringify(ev.text)) : ""} (normalized weights)</div>`;
     html += bars(rec.ids.map((e, j) => [`#${e}`, rec.weights[j]]), side === "d" ? "var(--cyan)" : "var(--magenta)", (v) => v.toFixed(3));
   } else html += `<div class="meta">no routing recorded for this layer yet</div>`;
   if (side === "r" && ev && ev.bridge && ev.bridge.gates_by_layer[String(l)] != null) {

@@ -394,15 +394,15 @@ def test_checkpoint_loader_synthetic_round_trip(tmp_path):
     with pytest.raises(ValueError, match="seed"):
         E.load_translator_bundle(tmp_path, "latent_dt_4L", "7")
     with pytest.raises(ValueError, match="unknown arm"):
-        E.load_translator_bundle(tmp_path, "XXS_reset", "0")
+        E.load_translator_bundle(tmp_path, "NO_SUCH_ARM", "0")
     sd = {k: v for k, v in tr.state_dict().items() if not k.startswith(("W_", "b_"))}
-    torch.save({"ckpts_by_seed": {"0": {"XXS_reset": sd}}}, tmp_path / "latent_dt_scale_new_ckpt.pt")
-    bundle = E.load_translator_bundle(tmp_path, "XXS_reset", "0", ckpt_file="latent_dt_scale_new_ckpt.pt")
-    assert bundle.spec["reset_vertical"] and bundle.label == "XXS_reset"
+    torch.save({"ckpts_by_seed": {"0": {"CUSTOM_reset": sd}}}, tmp_path / "latent_dt_scale_new_ckpt.pt")
+    bundle = E.load_translator_bundle(tmp_path, "CUSTOM_reset", "0", ckpt_file="latent_dt_scale_new_ckpt.pt")
+    assert bundle.spec["reset_vertical"] and bundle.label == "CUSTOM_reset"
 
 
 @pytest.mark.skipif(not (CKPT_DIR / E.ALL_SEEDS_CKPT).exists(), reason="30B checkpoints not on this machine")
-@pytest.mark.parametrize("arm", ["XXS", "XS", "S", "M", "latent_dt_4L", "latent_dt_4L_reset"])
+@pytest.mark.parametrize("arm", ["XXS", "XXS_reset", "M_geom", "L_geom", "XS", "S", "M", "latent_dt_4L", "latent_dt_4L_reset"])
 def test_checkpoint_loader_real_30b_schemas(arm, monkeypatch):
     if not (CKPT_DIR / E.ARM_FILES[arm]).exists():
         pytest.skip(f"{E.ARM_FILES[arm]} not present")
@@ -549,8 +549,11 @@ def test_launcher_args_gpu_guard_and_engines():
     from scripts import nemoqwen_chat as nc
 
     a = nc.parse_args([])
-    assert (a.gpu_q, a.gpu_n, a.arm, a.mock, a.tiny) == (0, 1, "XXS", False, False)
+    assert (a.gpu_q, a.gpu_n, a.arm, a.mock, a.tiny, a.allow_same_gpu) == (0, 1, "XXS", False, False, False)
     nc.check_gpus({0: "NVIDIA CMP 170HX", 1: "NVIDIA CMP 170HX"}, 0, 1)
+    with pytest.raises(SystemExit, match="distinct"):
+        nc.check_gpus({0: "NVIDIA CMP 170HX", 1: "NVIDIA CMP 170HX"}, 0, 0)
+    nc.check_gpus({0: "NVIDIA CMP 170HX"}, 0, 0, allow_same_gpu=True)
     with pytest.raises(SystemExit, match="3060"):
         nc.check_gpus({0: "NVIDIA CMP 170HX", 2: "NVIDIA GeForce RTX 3060 Ti"}, 0, 2)
     with pytest.raises(SystemExit, match="no such"):
@@ -561,3 +564,35 @@ def test_launcher_args_gpu_guard_and_engines():
             nc.build_engine(nc.parse_args([]))
     with pytest.raises(SystemExit):
         nc.parse_args(["--mock", "--tiny"])
+
+
+def test_html_inspector_escapes_model_text_and_clear_blocks_concurrent_stream():
+    html = (ROOT / "blammoe" / "chat" / "static" / "index.html").read_text(encoding="utf-8")
+    assert "escapeHtml(JSON.stringify(ev.text))" in html
+    assert "${ev ? JSON.stringify(ev.text)" not in html
+    eng = E.MockChatEngine()
+    eng._clearing.set()
+    try:
+        with pytest.raises(E.EngineBusy):
+            next(eng.stream("hi"))
+    finally:
+        eng._clearing.clear()
+    # B2 regression: if clear() fires right as stream() calls _cancel.clear(), the post-lock
+    # _clearing check still catches it and raises EngineBusy without wiping clear()'s _cancel.
+    orig_clear = eng._cancel.clear
+
+    def inject_clear_after_cancel_clear():
+        orig_clear()
+        eng._clearing.set()
+        eng._cancel.set()
+
+    eng._cancel.clear = inject_clear_after_cancel_clear
+    try:
+        with pytest.raises(E.EngineBusy):
+            next(eng.stream("hi"))
+        assert eng._cancel.is_set() and not eng.busy
+    finally:
+        eng._cancel.clear = orig_clear
+        eng._clearing.clear()
+        eng._cancel.clear()
+    assert eng.clear()

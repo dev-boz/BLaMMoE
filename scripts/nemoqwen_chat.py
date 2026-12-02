@@ -63,6 +63,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--seed", default="0", help="translator training seed in the checkpoint")
     ap.add_argument("--gpu-q", type=int, default=0, help="CUDA index for Qwen3 (donor)")
     ap.add_argument("--gpu-n", type=int, default=1, help="CUDA index for Nemotron (receiver) + translator")
+    ap.add_argument("--allow-same-gpu", action="store_true", help="allow placing both 30B models on one CMP 170HX")
     ap.add_argument("--no-shadow-donor", action="store_true", help="do not run the donor in solo/mean modes")
     ap.add_argument("--max-prompt-tokens", type=int, default=1536)
     ap.add_argument("--max-tokens-cap", type=int, default=1024)
@@ -71,8 +72,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
-def check_gpus(names: dict[int, str], gpu_q: int, gpu_n: int, required: str = REQUIRED_GPU) -> None:
-    """Refuse to run unless both chosen devices are ``required`` (by name)."""
+def check_gpus(names: dict[int, str], gpu_q: int, gpu_n: int, required: str = REQUIRED_GPU,
+               *, allow_same_gpu: bool = False) -> None:
+    """Refuse to run unless both chosen devices are ``required`` (by name) and distinct (unless
+    ``allow_same_gpu`` is explicitly set)."""
+    if not allow_same_gpu and gpu_q == gpu_n:
+        raise SystemExit(f"--gpu-q and --gpu-n are both {gpu_q}; pass distinct CMP 170HX devices "
+                         f"(or --allow-same-gpu to co-locate both 4-bit models on one card)")
     for role, i in (("--gpu-q", gpu_q), ("--gpu-n", gpu_n)):
         name = names.get(i)
         if name is None:
@@ -95,7 +101,8 @@ def build_live_engine(args: argparse.Namespace) -> DualModelChatEngine:
         raise SystemExit("live mode needs the two CMP 170HX GPUs; use --mock or --tiny on CPU")
     ids = sorted({args.gpu_q, args.gpu_n})
     n_vis = torch.cuda.device_count()
-    check_gpus({i: torch.cuda.get_device_name(i) for i in ids if i < n_vis}, args.gpu_q, args.gpu_n)
+    check_gpus({i: torch.cuda.get_device_name(i) for i in ids if i < n_vis}, args.gpu_q, args.gpu_n,
+               allow_same_gpu=args.allow_same_gpu)
     dev_q, dev_n = torch.device(f"cuda:{args.gpu_q}"), torch.device(f"cuda:{args.gpu_n}")
     t0 = time.time()
     bundle = load_translator_bundle(args.ckpt_dir, args.arm, args.seed, ckpt_file=args.ckpt_file)
