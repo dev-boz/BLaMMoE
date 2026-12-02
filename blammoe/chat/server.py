@@ -2,12 +2,17 @@
 
 Endpoints (JSON unless noted):
 - ``GET /``                  the single-page UI (``blammoe/chat/static/index.html``)
-- ``GET /api/info``          engine description: both models' MoE layers / experts / top-k, bridge
+- ``GET /api/info``          engine description: both models' MoE layers / experts / top-k
+                             (``qwen`` left, ``nemotron`` right), the loaded ``bridges`` (``nq``,
+                             ``qn``), ``directions`` and ``default_direction``; the legacy ``donor`` /
+                             ``receiver`` / ``bridge`` describe the default 1-way direction
 - ``GET /api/usage``         cumulative per-(layer, expert) routing counts of the conversation
 - ``GET /api/history``       the conversation turns kept by the engine
 - ``POST /api/chat/stream``  ``{"message", "mode", "temperature", "top_p", "max_new_tokens", "seed",
-                             "compare_b"}`` -> ``text/event-stream``: one ``data: {json}`` frame per
-                             event (``start``, ``token``..., ``done`` or ``error``)
+                             "compare_b", "direction", "bi_policy"}`` -> ``text/event-stream``: one
+                             ``data: {json}`` frame per event (``start``, ``token``..., ``done`` or
+                             ``error``); ``direction`` is ``nq`` / ``qn`` / ``bi`` (default: the
+                             engine's), ``bi_policy`` ``confidence`` / ``alternate``
 - ``POST /api/stop``         end the running generation after its current token
 - ``POST /api/clear``        forget the conversation and the cumulative usage
 
@@ -23,7 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from blammoe.chat.engine import ALL_MODES, ChatEngineBase, EngineBusy
+from blammoe.chat.engine import ALL_DIRECTIONS, ALL_MODES, BI_POLICIES, ChatEngineBase, EngineBusy
 
 STATIC = Path(__file__).with_name("static")
 MAX_BODY = 1 << 20
@@ -38,7 +43,9 @@ def _clamp(x: Any, lo: float, hi: float, default: float) -> float:
 
 
 def parse_chat_request(body: dict[str, Any], max_tokens_cap: int = 1024) -> dict[str, Any]:
-    """Validated generation settings from a request body (raises ``ValueError`` on bad input)."""
+    """Validated generation settings from a request body (raises ``ValueError`` on bad input).
+    ``direction`` / ``bi_policy`` appear only when the body sets them (the engine supplies its
+    defaults; whether a direction is loaded is checked by ``ChatEngineBase.stream``)."""
     msg = body.get("message")
     if not isinstance(msg, str) or not msg.strip():
         raise ValueError("'message' must be a non-empty string")
@@ -48,7 +55,7 @@ def parse_chat_request(body: dict[str, Any], max_tokens_cap: int = 1024) -> dict
     compare_b = body.get("compare_b", "merged")
     if compare_b not in ("merged", "persistent"):
         raise ValueError("'compare_b' must be 'merged' or 'persistent'")
-    return {
+    out = {
         "message": msg,
         "mode": mode,
         "temperature": _clamp(body.get("temperature"), 0.0, 2.0, 0.7),
@@ -57,6 +64,15 @@ def parse_chat_request(body: dict[str, Any], max_tokens_cap: int = 1024) -> dict
         "seed": int(_clamp(body.get("seed"), 0, 2**31 - 1, 0)),
         "compare_b": compare_b,
     }
+    if body.get("direction") is not None:
+        if body["direction"] not in ALL_DIRECTIONS:
+            raise ValueError(f"'direction' must be one of {list(ALL_DIRECTIONS)}")
+        out["direction"] = body["direction"]
+    if body.get("bi_policy") is not None:
+        if body["bi_policy"] not in BI_POLICIES:
+            raise ValueError(f"'bi_policy' must be one of {list(BI_POLICIES)}")
+        out["bi_policy"] = body["bi_policy"]
+    return out
 
 
 class ChatServer:

@@ -1,25 +1,33 @@
 """Live NemoQwen / Qwenotron chat with a real-time dual-model expert visualizer.
 
-Serves the web UI (``blammoe/chat``) for one of three engines:
+Serves the web UI (``blammoe/chat``) for one of three engines, in ``--direction`` ``nq``
+(NemoQwen: Nemotron speaks, reading Qwen3), ``qn`` (Qwenotron: Qwen3 speaks, reading Nemotron) or
+``bi`` (both bridges loaded; the UI can switch between ``nq``, ``qn`` and simultaneous ``bi``):
 
 - ``--mock``: deterministic synthetic engine with full-size telemetry (48 x 128 Qwen, 23 x 128
-  Nemotron, 9 donor slots). No models, CPU, starts instantly; for UI work.
-- ``--tiny``: the real ``DualModelChatEngine`` on tiny random HF MoEs + an untrained
-  ``LatentDecisionTransformer`` (CPU, float64); the whole telemetry path on real stacks.
-- default (live): frozen 4-bit ``Qwen3-30B-A3B-Base`` (donor) on ``--gpu-q`` and
-  ``Nemotron-3-Nano-30B-A3B-Base`` (receiver) on ``--gpu-n``, bridged by a trained 30B
-  ``LatentDecisionTransformer`` arm (default ``XXS``, the 28.8k-param geometric tier) loaded from
-  ``--ckpt-dir`` with its folded WP4 ridges. Both devices must be CMP 170HX (checked by name; the
-  desktop RTX 3060 Ti is refused).
+  Nemotron, 9 donor slots per direction). No models, CPU, starts instantly; for UI work.
+- ``--tiny``: the real ``DualModelChatEngine`` on tiny random HF MoEs + untrained bridges (CPU,
+  float64); the whole telemetry path on real stacks.
+- default (live): frozen 4-bit ``Qwen3-30B-A3B-Base`` on ``--gpu-q`` and
+  ``Nemotron-3-Nano-30B-A3B-Base`` on ``--gpu-n``. The ``nq`` bridge is ``--arm`` (default ``XXS``,
+  the 28.8k-param geometric tier) from ``--ckpt-dir``, the ``qn`` bridge ``--arm-qn`` (default
+  ``M_geom``) from ``--ckpt-dir-qn``, each with its folded WP4 ridges on its receiver's GPU. An arm
+  is a ``LatentDecisionTransformer`` tier or a multidomain router (``vgru_vertical``,
+  ``vgru_reset``, ``indep_conf_fixed``, ``indep_noconf``); routers need the domain-balanced ridge
+  cache they were trained with (``--ridges`` / ``--ridges-qn`` if it is not the directory's
+  ``ridges_moe_cum.pt``). Both devices must be CMP 170HX (checked by name; the desktop RTX 3060 Ti
+  is refused).
 
 Usage:
-    # CPU mock (no GPU)
-    CUDA_VISIBLE_DEVICES="" PYTHONPATH=.:scripts .venv/bin/python scripts/nemoqwen_chat.py --mock
-    # live, both CMP 170HX
+    # CPU mock (no GPU), all three directions
+    CUDA_VISIBLE_DEVICES="" PYTHONPATH=.:scripts .venv/bin/python scripts/nemoqwen_chat.py --mock --direction bi
+    # live, both CMP 170HX, both bridges
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \\
       HF_HOME=/media/boz/Data/blammoe/hf_cache PYTHONPATH=.:scripts .venv/bin/python -u \\
-      scripts/nemoqwen_chat.py --config configs/pilot_qn.yaml --arm XXS --gpu-q 0 --gpu-n 1
-Then open http://127.0.0.1:8765 (add ``?demo=Hello&mode=compare`` to auto-send a first message).
+      scripts/nemoqwen_chat.py --config configs/pilot_qn.yaml --direction bi --arm XXS --arm-qn M_geom \\
+      --gpu-q 0 --gpu-n 1
+Then open http://127.0.0.1:8765 (add ``?demo=Hello&mode=compare&direction=bi&policy=alternate`` to
+auto-send a first message).
 """
 from __future__ import annotations
 
@@ -33,19 +41,22 @@ from pathlib import Path
 import torch
 
 from blammoe.chat.engine import (
+    ALL_DIRECTIONS,
     ARM_FILES,
+    ROUTER_ARMS,
+    BridgeSide,
     ChatEngineBase,
     DualModelChatEngine,
     MockChatEngine,
     build_tiny_engine,
-    build_translator,
     eos_ids_for,
-    load_ridges,
-    load_translator_bundle,
+    load_bridge_side,
 )
 from blammoe.chat.server import ChatServer
 
 DEFAULT_CKPT_DIR = "/media/boz/Data/blammoe/results/pilot_qn/multidomain_v2_nq"
+DEFAULT_CKPT_DIR_QN = "/media/boz/Data/blammoe/results/pilot_qn/multidomain_v2_qn"
+ARM_CHOICES = ", ".join(sorted(ARM_FILES) + list(ROUTER_ARMS))
 REQUIRED_GPU = "CMP 170HX"
 
 
@@ -57,13 +68,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--config", default="configs/pilot_qn.yaml")
-    ap.add_argument("--ckpt-dir", default=DEFAULT_CKPT_DIR)
-    ap.add_argument("--arm", default="XXS", help=f"translator arm; known: {', '.join(sorted(ARM_FILES))}")
+    ap.add_argument("--direction", choices=ALL_DIRECTIONS, default="nq",
+                    help="nq: Nemotron reads Qwen3 (Q->N); qn: Qwen3 reads Nemotron (N->Q); bi: load both bridges")
+    ap.add_argument("--ckpt-dir", default=DEFAULT_CKPT_DIR, help="nq (Q->N) checkpoint directory")
+    ap.add_argument("--arm", default="XXS", help=f"nq bridge arm; known: {ARM_CHOICES}")
     ap.add_argument("--ckpt-file", default=None, help="checkpoint file in --ckpt-dir holding --arm (default: by arm)")
-    ap.add_argument("--seed", default="0", help="translator training seed in the checkpoint")
-    ap.add_argument("--gpu-q", type=int, default=0, help="CUDA index for Qwen3 (donor)")
-    ap.add_argument("--gpu-n", type=int, default=1, help="CUDA index for Nemotron (receiver) + translator")
+    ap.add_argument("--seed", default="0", help="nq bridge training seed in the checkpoint")
+    ap.add_argument("--ridges", default=None, help="nq ridge file (default: --ckpt-dir/ridges_moe_cum.pt)")
+    ap.add_argument("--ckpt-dir-qn", default=DEFAULT_CKPT_DIR_QN, help="qn (N->Q) checkpoint directory")
+    ap.add_argument("--arm-qn", default="M_geom",
+                    help=f"qn bridge arm (router arms need the balanced ridges they were trained with); known: {ARM_CHOICES}")
+    ap.add_argument("--ckpt-file-qn", default=None, help="checkpoint file in --ckpt-dir-qn holding --arm-qn")
+    ap.add_argument("--seed-qn", default="0", help="qn bridge training seed in the checkpoint")
+    ap.add_argument("--ridges-qn", default=None, help="qn ridge file (default: --ckpt-dir-qn/ridges_moe_cum.pt)")
+    ap.add_argument("--gpu-q", type=int, default=0, help="CUDA index for Qwen3 (+ the qn bridge)")
+    ap.add_argument("--gpu-n", type=int, default=1, help="CUDA index for Nemotron (+ the nq bridge)")
     ap.add_argument("--allow-same-gpu", action="store_true", help="allow placing both 30B models on one CMP 170HX")
+    ap.add_argument("--sequential", action="store_true",
+                    help="bi: run the two models' passes one after the other instead of in two threads")
     ap.add_argument("--no-shadow-donor", action="store_true", help="do not run the donor in solo/mean modes")
     ap.add_argument("--max-prompt-tokens", type=int, default=1536)
     ap.add_argument("--max-tokens-cap", type=int, default=1024)
@@ -88,6 +110,19 @@ def check_gpus(names: dict[int, str], gpu_q: int, gpu_n: int, required: str = RE
                              f"and CUDA_VISIBLE_DEVICES to the two {required} cards)")
 
 
+def check_bridge_fits(B: BridgeSide, receiver, donor) -> None:
+    """Refuse a bridge whose layers / widths do not match the loaded receiver and donor."""
+    layers = B.layers
+    d_in = next(iter(B.W_eff.values())).shape[1] if B.W_eff else getattr(B.module, "d_donor", None)
+    d_out = getattr(B.module, "d_reader", None) or (next(iter(B.W_eff.values())).shape[2] if B.W_eff else None)
+    if sorted(receiver.moe) != layers or (d_out is not None and receiver.d_model != d_out):
+        raise SystemExit(f"{B.direction} receiver MoE layers {sorted(receiver.moe)} / d={receiver.d_model} do not "
+                         f"match the checkpoint {layers} / d={d_out}")
+    if not set(B.donor_layers) <= set(donor.moe) or (d_in is not None and donor.d_model != d_in):
+        raise SystemExit(f"{B.direction} donor layers {B.donor_layers} / d={d_in} do not fit the donor "
+                         f"({len(donor.moe)} MoE layers, d={donor.d_model})")
+
+
 def build_live_engine(args: argparse.Namespace) -> DualModelChatEngine:
     from transformers import AutoTokenizer
 
@@ -103,39 +138,43 @@ def build_live_engine(args: argparse.Namespace) -> DualModelChatEngine:
     n_vis = torch.cuda.device_count()
     check_gpus({i: torch.cuda.get_device_name(i) for i in ids if i < n_vis}, args.gpu_q, args.gpu_n,
                allow_same_gpu=args.allow_same_gpu)
-    dev_q, dev_n = torch.device(f"cuda:{args.gpu_q}"), torch.device(f"cuda:{args.gpu_n}")
+    dev = {"q": torch.device(f"cuda:{args.gpu_q}"), "n": torch.device(f"cuda:{args.gpu_n}")}
+    want = ["nq", "qn"] if args.direction == "bi" else [args.direction]
     t0 = time.time()
-    bundle = load_translator_bundle(args.ckpt_dir, args.arm, args.seed, ckpt_file=args.ckpt_file)
-    print(f"[chat] arm={bundle.label} seed={bundle.seed} spec={bundle.spec} | Qwen={dev_q} Nemotron={dev_n}", flush=True)
+    bridges: dict[str, BridgeSide] = {}
+    for d in want:  # receiver d[0] carries the bridge
+        ckpt_dir, arm, seed, cfile, ridges = ((args.ckpt_dir, args.arm, args.seed, args.ckpt_file, args.ridges)
+                                              if d == "nq" else
+                                              (args.ckpt_dir_qn, args.arm_qn, args.seed_qn, args.ckpt_file_qn,
+                                               args.ridges_qn))
+        bridges[d] = load_bridge_side(d, ckpt_dir, arm, seed, ckpt_file=cfile, ridges_file=ridges, device=dev[d[0]])
+        B = bridges[d]
+        print(f"[chat] {d}: arm={B.arm} ({B.kind}, {sum(p.numel() for p in B.module.parameters()):,} params) "
+              f"seed={seed} from {ckpt_dir} -> {dev[d[0]]}", flush=True)
     cfg = PilotConfig.from_yaml(args.config)
-    tok_q = AutoTokenizer.from_pretrained(hf_id_of(cfg.models["q"]))
-    tok_n = AutoTokenizer.from_pretrained(hf_id_of(cfg.models["n"]))
-    n_head_n = json.loads((Path(cfg.models["n"]) / "config.json").read_text())["vocab_size"]
-    spell_n = vb.vocab_bytes(tok_n, n_head_n)
-    stack_q = HFStack(load_quantized(cfg.models["q"], dev_q).eval())
-    stack_n = HFStack(load_quantized(cfg.models["n"], dev_n).eval())
-    if sorted(stack_n.moe) != bundle.reader_layers or stack_n.d_model != bundle.d_reader:
-        raise SystemExit(f"receiver MoE layers {sorted(stack_n.moe)} / d={stack_n.d_model} do not match the "
-                         f"checkpoint {bundle.reader_layers} / d={bundle.d_reader}")
-    if not set(bundle.donor_layers) <= set(stack_q.moe) or stack_q.d_model != bundle.d_donor:
-        raise SystemExit(f"donor layers {bundle.donor_layers} / d={bundle.d_donor} do not fit Qwen "
-                         f"({len(stack_q.moe)} MoE layers, d={stack_q.d_model})")
-    W, b = load_ridges(args.ckpt_dir, bundle.reader_layers)
-    tr, missing = build_translator(bundle, W, b, device=dev_n)
-    del W, b
-    eos = eos_ids_for(tok_n)
-    print(f"[chat] translator {sum(p.numel() for p in tr.parameters()):,} params, ridge buffers {len(missing)} | "
-          f"eos ids {sorted(eos)} | loaded in {time.time() - t0:.0f}s", flush=True)
-    return DualModelChatEngine(stack_n, stack_q, tok_n, tok_q, spell_n, tr, bundle.donor_layers, bundle.stats,
-                               arm=bundle.label, eos_ids=eos, shadow_donor=not args.no_shadow_donor,
-                               max_prompt_tokens=args.max_prompt_tokens)
+    toks = {k: AutoTokenizer.from_pretrained(hf_id_of(cfg.models[k])) for k in ("q", "n")}
+    spells = {k: vb.vocab_bytes(toks[k], json.loads((Path(cfg.models[k]) / "config.json").read_text())["vocab_size"])
+              for k in ("q", "n")}
+    stacks = {k: HFStack(load_quantized(cfg.models[k], dev[k]).eval()) for k in ("q", "n")}
+    for d, B in bridges.items():
+        check_bridge_fits(B, stacks[d[0]], stacks[d[1]])
+    eos = {k: eos_ids_for(toks[k]) for k in ("q", "n")}
+    eng = DualModelChatEngine.from_bridges(
+        stacks, toks, spells, bridges, default_direction=args.direction, eos=eos,
+        shadow_donor=not args.no_shadow_donor, max_prompt_tokens=args.max_prompt_tokens,
+        parallel=False if args.sequential else None)
+    print(f"[chat] directions {eng.directions} (default {eng.default_direction}) | eos q={sorted(eos['q'])} "
+          f"n={sorted(eos['n'])} | parallel bi passes: {eng.parallel} | loaded in {time.time() - t0:.0f}s", flush=True)
+    return eng
 
 
 def build_engine(args: argparse.Namespace) -> ChatEngineBase:
     if args.mock:
-        return MockChatEngine(delay_s=args.mock_delay, max_prompt_tokens=args.max_prompt_tokens)
+        return MockChatEngine(delay_s=args.mock_delay, max_prompt_tokens=args.max_prompt_tokens,
+                              direction=args.direction)
     if args.tiny:
-        return build_tiny_engine(shadow_donor=not args.no_shadow_donor, max_prompt_tokens=args.max_prompt_tokens)
+        return build_tiny_engine(direction=args.direction, shadow_donor=not args.no_shadow_donor,
+                                 max_prompt_tokens=args.max_prompt_tokens)
     return build_live_engine(args)
 
 
@@ -146,8 +185,9 @@ def main(argv: list[str] | None = None) -> int:
     engine = build_engine(args)
     srv = ChatServer(engine, args.host, args.port, verbose=args.verbose, max_tokens_cap=args.max_tokens_cap)
     info = engine.info()
-    print(f"[chat] {info['donor']['model']} -> {info['receiver']['model']} | bridge {info['bridge']['arm']} | "
-          f"serving {srv.url}", flush=True)
+    arms = {d: (b["arm"] if b else None) for d, b in info["bridges"].items()}
+    print(f"[chat] {info['qwen']['model']} | {info['nemotron']['model']} | directions {info['directions']} "
+          f"(default {info['default_direction']}) | bridges {arms} | serving {srv.url}", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

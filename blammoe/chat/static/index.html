@@ -91,6 +91,13 @@
   .bar { height: 8px; border-radius: 2px; }
   .empty-state { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); color: var(--dim2); text-align: center; pointer-events: none; }
   ::-webkit-scrollbar { width: 9px; } ::-webkit-scrollbar-thumb { background: #1f2a36; border-radius: 9px; }
+  .tok.spk-q { box-shadow: inset 0 -2px 0 rgba(34,211,238,.8); }
+  .tok.spk-n { box-shadow: inset 0 -2px 0 rgba(232,121,249,.8); }
+  .tok.spk-q.swap, .tok.spk-n.swap { border-left: 1px solid rgba(251,191,36,.55); }
+  .pill.spk-q { border-color: rgba(34,211,238,.6); box-shadow: 0 0 10px rgba(34,211,238,.25); }
+  .pill.spk-n { border-color: rgba(232,121,249,.6); box-shadow: 0 0 10px rgba(232,121,249,.25); }
+  .pill.spk-q b { color: var(--cyan); } .pill.spk-n b { color: var(--magenta); }
+  #controls select:disabled { opacity: .55; }
 </style>
 </head>
 <body>
@@ -102,17 +109,31 @@
   <span class="pill">tok/s <b id="tps">–</b></span>
   <span class="pill">mean gate <b id="mgate">–</b></span>
   <span class="pill">tokens <b id="ntok">0</b></span>
+  <span class="pill" id="spkPill" style="display:none">speaker <b id="spk">–</b></span>
   <span class="pill" id="armPill">bridge <b id="arm">–</b></span>
 </header>
 <main>
   <section id="chat">
     <div id="transcript"></div>
     <div id="controls">
+      <label>Direction
+        <select id="direction">
+          <option value="nq">NemoQwen (Q → N)</option>
+          <option value="qn">Qwenotron (N → Q)</option>
+          <option value="bi">Bidirectional (Q ⇄ N)</option>
+        </select>
+      </label>
+      <label id="polWrap" style="display:none">Speaker policy
+        <select id="biPolicy">
+          <option value="confidence">auto confidence</option>
+          <option value="alternate">alternate words</option>
+        </select>
+      </label>
       <label>Mode
         <select id="mode">
           <option value="merged">merged (live donor)</option>
           <option value="persistent">persistent (all positions)</option>
-          <option value="solo">solo (Nemotron alone)</option>
+          <option value="solo" id="soloOpt">solo (Nemotron alone)</option>
           <option value="mean">mean (constant donor)</option>
           <option value="compare">compare (solo vs fused)</option>
         </select>
@@ -151,30 +172,49 @@
         <span><span class="sw" style="background:var(--amber)"></span>top-1</span>
         <span><span class="sw" style="background:var(--magenta)"></span>Nemotron routed</span>
         <span><span class="sw" style="background:var(--emerald)"></span>top-1</span>
-        <span><span class="sw" style="background:var(--violet)"></span>bridge g·a</span>
+        <span id="lgNQ"><span class="sw" style="background:var(--violet)"></span>Q→N bridge g·a</span>
+        <span id="lgQN" style="display:none"><span class="sw" style="background:var(--amber)"></span>N→Q bridge g·a</span>
       </div>
     </div>
-    <div id="strip"><div id="stripD">donor –</div><div id="stripB">bridge –</div><div id="stripR" class="r">receiver –</div></div>
+    <div id="strip"><div id="stripQ">Qwen –</div><div id="stripB">bridge –</div><div id="stripN" class="r">Nemotron –</div></div>
     <div id="canvasWrap">
       <canvas id="cv"></canvas>
       <div id="tip"></div>
       <div id="inspector"></div>
-      <div class="empty-state" id="empty">Send a message — every generated token lights up the experts it used<br>in both models, and the translator arcs show how Qwen feeds Nemotron.</div>
+      <div class="empty-state" id="empty">Send a message — every generated token lights up the experts it used<br>in both models; the bridge arcs show how Qwen feeds Nemotron (→), Nemotron feeds Qwen (←), or both (⇄).</div>
     </div>
   </section>
 </main>
 <script>
 "use strict";
 // ---------------------------------------------------------------------------------------------
-// State
+// State. Spatial invariant: Qwen3 (model "q") is ALWAYS the left matrix, Nemotron (model "n") the
+// right one. Bridges are named receiver-first like the checkpoints: "nq" = Q → N (Nemotron reads
+// Qwen), "qn" = N → Q (Qwen reads Nemotron); direction "bi" runs both at once.
 // ---------------------------------------------------------------------------------------------
 const $ = (id) => document.getElementById(id);
 const S = {
-  info: null, models: {}, bridge: { layers: [], slots: [] }, gateEma: {},
+  info: null, models: {}, bridges: { nq: null, qn: null }, dirs: ["nq"], dir: "nq", legacyDir: "nq",
+  gateEma: { nq: {}, qn: {} }, gScale: { nq: 0.05, qn: 0.05 }, cur: null,
   events: [], live: null, frozen: null, view: "pulse", follow: "b", mode: "merged",
   busy: false, abort: null, hover: null, selected: null, selTok: null,
-  gen: { t0: 0, n: 0, gateSum: 0, gateN: 0 }, gScale: 0.05, lastDonorFresh: 0, layout: null,
+  gen: { t0: 0, n: 0, gateSum: 0, gateN: 0 }, lastFresh: { q: 0, n: 0 }, layout: null,
 };
+const DIR_LABEL = { nq: "NemoQwen", qn: "Qwenotron", bi: "Qwenotron ⇄ NemoQwen" };
+const DIR_ARROW = { nq: "→", qn: "←", bi: "⇄" };
+const MODEL_TAG = { q: "Qwen", n: "Nemotron" };
+
+// HTML is only ever built through h`...`: every interpolation is escaped unless wrapped in raw()
+// (used solely for markup that h itself produced).
+class Raw { constructor(s) { this.s = s; } }
+const raw = (s) => new Raw(String(s));
+function escapeHtml(s) { return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+function h(strs, ...vals) {
+  let out = strs[0];
+  vals.forEach((v, i) => { out += (v instanceof Raw ? v.s : escapeHtml(v == null ? "" : v)) + strs[i + 1]; });
+  return out;
+}
+const fx = (v, d) => (typeof v === "number" && isFinite(v) ? v.toFixed(d) : "–");
 
 function makeModel(side, spec) {
   const layers = spec.moe_layers.slice(), E = spec.n_experts, L = layers.length;
@@ -185,6 +225,8 @@ function makeModel(side, spec) {
            cum: new Float32Array(L * E), cumMax: 0, perExpert: new Float32Array(E), off,
            img: off.getContext("2d").createImageData(Math.max(1, E), Math.max(1, L)), cur: null };
 }
+const bridgeOf = (spec) => (spec ? { layers: spec.layers || [], slots: spec.donor_layers || [], spec } : null);
+const shows = (d) => !!S.bridges[d] && (S.dir === d || S.dir === "bi");
 
 // ---------------------------------------------------------------------------------------------
 // Boot
@@ -192,25 +234,52 @@ function makeModel(side, spec) {
 async function boot() {
   const info = await (await fetch("/api/info")).json();
   S.info = info;
-  S.models.d = makeModel("d", info.donor);
-  S.models.r = makeModel("r", info.receiver);
-  S.bridge = { layers: info.bridge.layers || [], slots: info.bridge.donor_layers || [] };
-  const isQN = (info.donor.kind === "nemotron_h" && info.receiver.kind === "qwen3_moe");
-  $("logo").innerHTML = isQN ? `<span class="q">Qwen</span>o<span class="n">tron</span>` : `<span class="n">Nemo</span><span class="q">Qwen</span>`;
-  $("pairName").textContent = `${info.donor.model}  →  ${info.receiver.model}  (1-way)` + (info.mock ? "   [mock]" : "");
-  $("arm").textContent = `${info.bridge.arm} · ${(info.bridge.n_params || 0).toLocaleString()} params`;
+  const legacyQN = info.donor && info.donor.kind === "nemotron_h";   // a pre-bidirectional server
+  S.legacyDir = legacyQN ? "qn" : "nq";
+  S.models.q = makeModel("q", info.qwen || (legacyQN ? info.receiver : info.donor));
+  S.models.n = makeModel("n", info.nemotron || (legacyQN ? info.donor : info.receiver));
+  const br = info.bridges || { [S.legacyDir]: info.bridge };
+  S.bridges = { nq: bridgeOf(br.nq), qn: bridgeOf(br.qn) };
+  S.dirs = info.directions || [S.legacyDir];
+  for (const o of $("direction").options) { o.disabled = !S.dirs.includes(o.value); o.hidden = o.disabled; }
+  $("direction").disabled = S.dirs.length < 2;
   $("statusDot").className = "dot" + (info.mock ? " mock" : "");
   try {
     const u = await (await fetch("/api/usage")).json();
-    loadUsage(S.models.d, u.donor); loadUsage(S.models.r, u.receiver);
-    const h = await (await fetch("/api/history")).json();
-    for (const t of h.turns) { addUser(t.user); addPlain(t.assistant); }
+    loadUsage(S.models.q, u.qwen || (legacyQN ? u.receiver : u.donor));
+    loadUsage(S.models.n, u.nemotron || (legacyQN ? u.donor : u.receiver));
+    const hst = await (await fetch("/api/history")).json();
+    for (const t of hst.turns) { addUser(t.user); addPlain(t.assistant); }
   } catch (e) { console.warn(e); }
+  const q = new URLSearchParams(location.search);
+  setDirection(S.dirs.includes(q.get("direction")) ? q.get("direction") : (info.default_direction || S.dirs[0]));
+  if (q.get("policy") === "alternate" || q.get("policy") === "confidence") $("biPolicy").value = q.get("policy");
   resize();
   requestAnimationFrame(frame);
-  const q = new URLSearchParams(location.search);
   if (q.get("demo")) { $("input").value = q.get("demo"); if (q.get("mode")) setMode(q.get("mode")); send(); }
 }
+
+function setDirection(d) {
+  S.dir = S.dirs.includes(d) ? d : S.dirs[0];
+  $("direction").value = S.dir;
+  const bi = S.dir === "bi";
+  $("polWrap").style.display = bi ? "" : "none";
+  $("spkPill").style.display = bi ? "" : "none";
+  const logo = { nq: h`<span class="n">Nemo</span><span class="q">Qwen</span>`,
+                 qn: h`<span class="q">Qwen</span>o<span class="n">tron</span>`,
+                 bi: h`<span class="q">Qwen</span>o<span class="n">tron</span> ⇄ <span class="n">Nemo</span><span class="q">Qwen</span>` };
+  $("logo").innerHTML = logo[S.dir];
+  const kind = bi ? "bidirectional" : "1-way";
+  $("pairName").textContent = `${S.models.q.spec.model}  ${DIR_ARROW[S.dir]}  ${S.models.n.spec.model}  (${kind})` + (S.info.mock ? "   [mock]" : "");
+  const armTxt = (d2) => { const b = S.bridges[d2]; return b ? `${b.spec.arm} · ${(b.spec.n_params || 0).toLocaleString()} params` : "–"; };
+  $("arm").textContent = bi ? `Q→N ${S.bridges.nq.spec.arm} · N→Q ${S.bridges.qn.spec.arm}` : armTxt(S.dir);
+  $("soloOpt").textContent = { nq: "solo (Nemotron alone)", qn: "solo (Qwen alone)", bi: "solo (both unfused)" }[S.dir];
+  $("lgNQ").style.display = S.bridges.nq ? "" : "none";
+  $("lgQN").style.display = S.bridges.qn ? "" : "none";
+  $("input").placeholder = `Ask ${DIR_LABEL[S.dir]} something…  (Enter to send, Shift+Enter for a new line)`;
+  document.title = `${DIR_LABEL[S.dir]} · live expert bridge`;
+}
+$("direction").onchange = () => setDirection($("direction").value);
 
 function loadUsage(m, u) {
   if (!u || !u.counts) return;
@@ -224,54 +293,84 @@ function recomputeCum(m) {
   }
 }
 
+// One shape for every event: q / n payloads (role "donor" or "receiver"), both bridges, speaker.
+function norm(ev) {
+  if (ev._n) return ev._n;
+  const dir = ev.direction || S.legacyDir;
+  let q = ev.qwen, n = ev.nemotron, bnq = ev.bridge_nq, bqn = ev.bridge_qn;
+  if (q === undefined && n === undefined) {   // legacy 1-way event: donor / receiver / bridge only
+    const qn = dir === "qn";
+    q = qn ? ev.receiver : ev.donor; n = qn ? ev.donor : ev.receiver;
+    bnq = qn ? null : ev.bridge; bqn = qn ? ev.bridge : null;
+    if (q && !q.role) q.role = qn ? "receiver" : "donor";
+    if (n && !n.role) n.role = qn ? "donor" : "receiver";
+  }
+  const speaker = ev.speaker || (dir === "qn" ? "q" : "n");
+  ev._n = { dir, q: q || null, n: n || null, bnq: bnq || null, bqn: bqn || null, speaker, info: ev.speaker_info || null };
+  return ev._n;
+}
+const activeDir = (N) => (N.speaker === "q" ? "qn" : "nq");
+
 // ---------------------------------------------------------------------------------------------
 // Chat
 // ---------------------------------------------------------------------------------------------
 function addUser(text) {
   const d = document.createElement("div"); d.className = "msg user";
-  d.innerHTML = `<div class="who">You</div><div class="bubble"></div>`;
+  d.innerHTML = h`<div class="who">You</div><div class="bubble"></div>`;
   d.querySelector(".bubble").textContent = text;
   $("transcript").appendChild(d); scrollChat();
 }
 function addPlain(text) {
   const d = document.createElement("div"); d.className = "msg bot";
-  d.innerHTML = `<div class="who">NemoQwen <span class="tag">(earlier turn)</span></div><div class="bubble"></div>`;
+  d.innerHTML = h`<div class="who">${DIR_LABEL[S.dir]} <span class="tag">(earlier turn)</span></div><div class="bubble"></div>`;
   d.querySelector(".bubble").textContent = text;
   $("transcript").appendChild(d);
 }
-function addBot(lanes) {
+function addBot(lanes, dir) {
   const d = document.createElement("div"); d.className = "msg bot";
   const names = Object.keys(lanes);
   const tag = names.length > 1 ? "compare" : lanes[names[0]];
-  d.innerHTML = `<div class="who">NemoQwen <span class="tag">${tag}</span></div>`;
+  d.innerHTML = h`<div class="who">${DIR_LABEL[dir] || DIR_LABEL[S.dir]} <span class="tag">${tag}</span></div>`;
   const holder = {};
   const wrap = document.createElement("div");
   if (names.length > 1) {
     wrap.className = "lanes";
     for (const n of names) {
       const col = document.createElement("div");
-      col.innerHTML = `<div class="lane-h">${n === "a" ? "A" : "B"} · ${lanes[n]}</div><div class="bubble"></div>`;
+      col.innerHTML = h`<div class="lane-h">${n === "a" ? "A" : "B"} · ${lanes[n]}</div><div class="bubble"></div>`;
       wrap.appendChild(col); holder[n] = col.querySelector(".bubble");
     }
   } else {
-    wrap.innerHTML = `<div class="bubble"></div>`; holder[names[0]] = wrap.querySelector(".bubble");
+    wrap.innerHTML = h`<div class="bubble"></div>`; holder[names[0]] = wrap.querySelector(".bubble");
   }
   d.appendChild(wrap);
   const meta = document.createElement("div"); meta.className = "meta"; d.appendChild(meta);
   for (const n of names) { const c = document.createElement("span"); c.className = "caret"; holder[n].appendChild(c); }
   $("transcript").appendChild(d); scrollChat();
-  return { holder, meta };
+  return { holder, meta, last: {} };
 }
 function scrollChat() { const t = $("transcript"); t.scrollTop = t.scrollHeight; }
 
 function addToken(bot, ev, idx) {
   const b = bot.holder[ev.lane]; if (!b) return;
+  const N = norm(ev);
   const sp = document.createElement("span");
   sp.className = "tok" + (ev.text === "" ? " empty" : "");
+  if (N.dir === "bi") {
+    sp.classList.add("spk-" + N.speaker);
+    if (bot.last[ev.lane] && bot.last[ev.lane] !== N.speaker) sp.classList.add("swap");
+    bot.last[ev.lane] = N.speaker;
+  }
   sp.textContent = ev.text; sp.dataset.i = idx;
   const g = ev.bridge ? ev.bridge.mean_gate : 0;
-  if (g > 0) sp.style.background = `rgba(167,139,250,${Math.min(0.42, 0.05 + 0.37 * g / Math.max(S.gScale, 1e-6))})`;
-  sp.title = `step ${ev.step} · id ${ev.token_id} · ${ev.ms.toFixed(0)} ms` + (ev.bridge ? ` · gate ${ev.bridge.mean_gate.toFixed(3)}` : "");
+  const sc = S.gScale[activeDir(N)] || 0.05;
+  if (g > 0) sp.style.background = `rgba(${N.speaker === "q" && N.dir !== "nq" ? "251,191,36" : "167,139,250"},${Math.min(0.42, 0.05 + 0.37 * g / Math.max(sc, 1e-6))})`;
+  let title = `step ${ev.step} · id ${ev.token_id} · ${fx(ev.ms, 0)} ms` + (ev.bridge ? ` · gate ${fx(ev.bridge.mean_gate, 3)}` : "");
+  if (N.dir === "bi") {
+    title += ` · speaker ${MODEL_TAG[N.speaker]}`;
+    if (N.info) title += ` (H_Q=${fx(N.info.H_q, 2)}b, H_N=${fx(N.info.H_n, 2)}b, ${N.info.reason})`;
+  }
+  sp.title = title;
   const caret = b.querySelector(".caret");
   b.insertBefore(sp, caret);
   const t = $("transcript"); if (t.scrollHeight - t.scrollTop - t.clientHeight < 80) scrollChat();
@@ -286,7 +385,7 @@ function pin(i, sp) {
   if (S.selTok) S.selTok.classList.remove("sel");
   S.selTok = sp; if (sp) sp.classList.add("sel");
   S.frozen = ev; setPulseFromEvent(ev);
-  $("pinnedText").textContent = `step ${ev.step} ${JSON.stringify(ev.text)} · ${ev.mode}`;
+  $("pinnedText").textContent = `step ${ev.step} ${JSON.stringify(ev.text)} · ${ev.mode}` + (ev.speaker && norm(ev).dir === "bi" ? ` · ${MODEL_TAG[ev.speaker]}` : "");
   $("pinned").classList.add("show");
   updateStrip(ev); renderInspector();
 }
@@ -319,13 +418,14 @@ $("clear").onclick = async () => {
   await fetch("/api/clear", { method: "POST", body: "{}" });
   $("transcript").innerHTML = ""; S.events = []; S.live = null; unpin();
   for (const m of Object.values(S.models)) { m.pulse.fill(0); m.cum.fill(0); m.cur = null; recomputeCum(m); }
-  S.bridgeCur = null; S.gateEma = {}; S.gen = { t0: 0, n: 0, gateSum: 0, gateN: 0 };
-  $("ntok").textContent = "0"; $("tps").textContent = "–"; $("mgate").textContent = "–";
+  S.cur = null; S.gateEma = { nq: {}, qn: {} }; S.gScale = { nq: 0.05, qn: 0.05 }; S.gen = { t0: 0, n: 0, gateSum: 0, gateN: 0 };
+  $("ntok").textContent = "0"; $("tps").textContent = "–"; $("mgate").textContent = "–"; $("spk").textContent = "–";
+  $("spkPill").className = "pill";
   $("empty").style.display = ""; updateStrip(null);
 };
 
 function setBusy(b) {
-  S.busy = b; $("send").disabled = b; $("stop").disabled = !b;
+  S.busy = b; $("send").disabled = b; $("stop").disabled = !b; $("direction").disabled = b || S.dirs.length < 2;
   $("statusText").textContent = b ? "generating" : "idle";
   $("statusDot").className = "dot" + (b ? " live" : (S.info && S.info.mock ? " mock" : ""));
 }
@@ -338,6 +438,7 @@ async function send() {
   $("empty").style.display = "none";
   const body = { message: text, mode: S.mode, temperature: +$("temp").value, top_p: +$("topp").value,
                  max_new_tokens: +$("maxTok").value, seed: +$("seed").value, compare_b: $("compareB").value };
+  if (S.info.directions) { body.direction = S.dir; if (S.dir === "bi") body.bi_policy = $("biPolicy").value; }
   S.gen = { t0: performance.now(), n: 0, gateSum: 0, gateN: 0 };
   let bot = null;
   try {
@@ -355,7 +456,7 @@ async function send() {
         for (const line of frameTxt.split("\n")) {
           if (!line.startsWith("data: ")) continue;
           const ev = JSON.parse(line.slice(6));
-          if (ev.type === "start") bot = addBot(ev.lanes);
+          if (ev.type === "start") bot = addBot(ev.lanes, ev.direction || S.dir);
           else if (ev.type === "token") onToken(bot, ev);
           else if (ev.type === "done") onDone(bot, ev);
           else if (ev.type === "error") throw new Error(ev.error);
@@ -373,8 +474,8 @@ async function send() {
 
 function onToken(bot, ev) {
   const idx = S.events.push(ev) - 1;
-  addToken(bot, ev, idx);
   accumulate(ev);
+  addToken(bot, ev, idx);
   S.gen.n++;
   if (ev.bridge) { S.gen.gateSum += ev.bridge.mean_gate; S.gen.gateN++; }
   const dt = (performance.now() - S.gen.t0) / 1000;
@@ -389,9 +490,10 @@ function onToken(bot, ev) {
 }
 function onDone(bot, ev) {
   if (!bot) return;
-  const parts = Object.entries(ev.lanes).map(([n, l]) => `${n === "main" ? "" : n + ": "}${l.n_tokens} tok, ${l.reason}`);
-  bot.meta.textContent = `${parts.join(" · ")} · ${ev.elapsed_s.toFixed(1)} s · ${ev.tok_per_s.toFixed(2)} tok/s` +
-                         (ev.mean_gate != null ? ` · mean gate ${ev.mean_gate.toFixed(4)}` : "");
+  const spk = (n) => { const c = ev.speakers && ev.speakers[n]; return c && Object.keys(c).length > 1 || (c && ev.direction === "bi") ? ` (Q ${c.q || 0} / N ${c.n || 0})` : ""; };
+  const parts = Object.entries(ev.lanes).map(([n, l]) => `${n === "main" ? "" : n + ": "}${l.n_tokens} tok${spk(n)}, ${l.reason}`);
+  bot.meta.textContent = `${parts.join(" · ")} · ${fx(ev.elapsed_s, 1)} s · ${fx(ev.tok_per_s, 2)} tok/s` +
+                         (ev.mean_gate != null ? ` · mean gate ${fx(ev.mean_gate, 4)}` : "");
   for (const [n, l] of Object.entries(ev.lanes)) {   // authoritative final text (stop strings cut)
     const b = bot.holder[n]; if (!b) continue;
     const shown = Array.from(b.querySelectorAll(".tok")).map((s) => s.textContent).join("");
@@ -402,59 +504,75 @@ function onDone(bot, ev) {
 // ---------------------------------------------------------------------------------------------
 // Telemetry -> buffers
 // ---------------------------------------------------------------------------------------------
+// Once per model per token: routing as receiver counts every token, as donor only a fresh prefix
+// (the same rule as the server's cumulative usage).
 function accumulate(ev) {
-  const add = (m, side) => {
-    if (!side || !side.layers) return;
-    for (const [l, rec] of Object.entries(side.layers)) {
+  const N = norm(ev);
+  for (const k of ["q", "n"]) {
+    const p = N[k], m = S.models[k];
+    if (!p || !p.layers || (p.role === "donor" && !p.prefix_changed)) continue;
+    for (const [l, rec] of Object.entries(p.layers)) {
       const r = m.row.get(+l); if (r === undefined) continue;
       for (const e of rec.ids) { const i = r * m.E + e; m.cum[i] += 1; if (m.cum[i] > m.cumMax) m.cumMax = m.cum[i]; m.perExpert[e] += 1; }
     }
-  };
-  add(S.models.r, ev.receiver);
-  if (ev.donor && ev.donor.prefix_changed) add(S.models.d, ev.donor);
+  }
 }
-function stamp(m, side, fresh) {
-  m.cur = side || null;
-  if (!side || !side.layers) return;
-  for (const [l, rec] of Object.entries(side.layers)) {
+const fresh = (p) => !!p && (p.role !== "donor" || !!p.prefix_changed);
+function stamp(m, p, isFresh) {
+  m.cur = p || null;
+  if (!p || !p.layers) return;
+  for (const [l, rec] of Object.entries(p.layers)) {
     const r = m.row.get(+l); if (r === undefined) continue;
     const w0 = rec.weights[0] || 1;
     rec.ids.forEach((e, j) => {
       const i = r * m.E + e;
-      const v = fresh ? 0.55 + 0.45 * rec.weights[j] / w0 : 0.35 + 0.3 * rec.weights[j] / w0;
+      const v = isFresh ? 0.55 + 0.45 * rec.weights[j] / w0 : 0.35 + 0.3 * rec.weights[j] / w0;
       if (v > m.pulse[i]) m.pulse[i] = v;
       m.hue[i] = j === 0 ? 1 : 0;
     });
   }
 }
 function pulseEvent(ev) {
-  stamp(S.models.d, ev.donor, ev.donor && ev.donor.prefix_changed);
-  stamp(S.models.r, ev.receiver, true);
-  if (ev.donor && ev.donor.prefix_changed) S.lastDonorFresh = performance.now();
-  S.bridgeCur = ev.bridge;
-  if (ev.bridge) {
-    const mx = Math.max(...Object.values(ev.bridge.gates_by_layer), 0);
-    S.gScale = Math.max(0.02, Math.max(S.gScale * 0.98, mx * 1.15));
-    for (const [ls, g] of Object.entries(ev.bridge.gates_by_layer)) {
-      S.gateEma[ls] = S.gateEma[ls] == null ? g : (0.85 * S.gateEma[ls] + 0.15 * g);
+  const N = norm(ev);
+  stamp(S.models.q, N.q, fresh(N.q)); stamp(S.models.n, N.n, fresh(N.n));
+  for (const k of ["q", "n"]) if (N[k] && N[k].prefix_changed) S.lastFresh[k] = performance.now();
+  S.cur = N;
+  for (const [d, b] of [["nq", N.bnq], ["qn", N.bqn]]) {
+    if (!b) continue;
+    const mx = Math.max(...Object.values(b.gates_by_layer), 0);
+    S.gScale[d] = Math.max(0.02, Math.max(S.gScale[d] * 0.98, mx * 1.15));
+    for (const [ls, g] of Object.entries(b.gates_by_layer)) {
+      S.gateEma[d][ls] = S.gateEma[d][ls] == null ? g : (0.85 * S.gateEma[d][ls] + 0.15 * g);
     }
+  }
+  if (N.dir === "bi") {
+    $("spk").textContent = MODEL_TAG[N.speaker] + (N.info ? ` (H=${fx(N.info["H_" + N.speaker], 1)}b vs ${N.speaker === "q" ? "N" : "Q"}=${fx(N.info["H_" + (N.speaker === "q" ? "n" : "q")], 1)}b)` : "");
+    $("spkPill").className = "pill spk-" + N.speaker;
   }
 }
 function setPulseFromEvent(ev) {
   for (const m of Object.values(S.models)) { m.pulse.fill(0); }
-  stamp(S.models.d, ev.donor, true); stamp(S.models.r, ev.receiver, true);
-  S.bridgeCur = ev.bridge;
+  const N = norm(ev);
+  stamp(S.models.q, N.q, true); stamp(S.models.n, N.n, true);
+  S.cur = N;
 }
 
 function updateStrip(ev) {
-  if (!ev) { $("stripD").textContent = "donor –"; $("stripB").textContent = "bridge –"; $("stripR").textContent = "receiver –"; return; }
-  const d = ev.donor, r = ev.receiver, b = ev.bridge;
-  const sm = (s) => s && s.summary ? `uniq <b>${s.summary.n_unique}</b> · H<sub>router</sub> <b>${(s.summary.router_entropy_bits || 0).toFixed(2)}</b>b` : "";
-  $("stripD").innerHTML = d ? `Qwen ${sm(d)} · ${d.used ? "<b style='color:var(--cyan)'>feeding</b>" : "shadow"}${d.prefix_changed ? " · <b style='color:var(--emerald)'>fresh</b>" : " · cached"}` : "donor not run";
-  $("stripB").innerHTML = b ? `${b.source} · g̅ <b>${b.mean_gate.toFixed(4)}</b> · <b>${ev.ms.toFixed(0)}</b> ms` : `bridge closed (${ev.mode}) · <b>${ev.ms.toFixed(0)}</b> ms`;
-  $("stripR").innerHTML = `Nemotron ${sm(r)} · token <b>${escapeHtml(JSON.stringify(ev.text))}</b>`;
+  if (!ev) { $("stripQ").textContent = "Qwen –"; $("stripB").textContent = "bridge –"; $("stripN").textContent = "Nemotron –"; return; }
+  const N = norm(ev);
+  const sm = (s) => (s && s.summary ? h`uniq <b>${s.summary.n_unique}</b> · H<sub>router</sub> <b>${fx(s.summary.router_entropy_bits || 0, 2)}</b>b` : "");
+  const role = (p) => {
+    if (!p) return h`not run`;
+    if (p.role === "donor") return h`${raw(p.used ? h`<b style='color:var(--cyan)'>feeding</b>` : "shadow")}${raw(p.prefix_changed ? h` · <b style='color:var(--emerald)'>fresh</b>` : " · cached")}`;
+    return h`receiver · H <b>${fx(p.entropy_bits, 2)}</b>b${raw(p.speaker && N.dir === "bi" ? h` · <b style='color:var(--amber)'>speaking</b>` : "")}`;
+  };
+  const bs = [];
+  if (N.bnq) bs.push(h`Q→N ${N.bnq.source} ḡ <b>${fx(N.bnq.mean_gate, 4)}</b>`);
+  if (N.bqn) bs.push(h`N→Q ${N.bqn.source} ḡ <b>${fx(N.bqn.mean_gate, 4)}</b>`);
+  $("stripQ").innerHTML = h`Qwen ${raw(sm(N.q))} · ${raw(role(N.q))}`;
+  $("stripB").innerHTML = bs.length ? h`${raw(bs.join(" · "))} · <b>${fx(ev.ms, 0)}</b> ms` : h`bridge closed (${ev.mode}) · <b>${fx(ev.ms, 0)}</b> ms`;
+  $("stripN").innerHTML = h`Nemotron ${raw(sm(N.n))} · ${raw(role(N.n))} · token <b>${raw(escapeHtml(JSON.stringify(ev.text)))}</b>`;
 }
-function escapeHtml(s) { return s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
 
 // ---------------------------------------------------------------------------------------------
 // Layout & drawing
@@ -469,24 +587,32 @@ function resize() {
 }
 window.addEventListener("resize", resize);
 
+// Bridge strip, left to right: [Q matrix|badges] Q Σ-spine [Q gate bars, N→Q] xL ... arcs ... xR
+// [N gate bars, Q→N] N Σ-spine [N matrix]. Tracks exist only for loaded bridges, so a Q→N-only
+// server keeps the original 1-way layout exactly.
 function computeLayout(W, H) {
-  const pad = 12, bridgeW = Math.min(360, Math.max(190, W * 0.25));
+  const hasNQ = !!S.bridges.nq, hasQN = !!S.bridges.qn;
+  const pad = 12, bridgeW = hasQN ? Math.min(440, Math.max(240, W * 0.31)) : Math.min(360, Math.max(190, W * 0.25));
   const panelW = Math.max(120, (W - 2 * pad - bridgeW) / 2);
   const top = 40, sparkH = 46, bottom = H - sparkH - 24;
-  const d = { x: pad, w: panelW, gl: 30, gr: 34 };
-  d.mx = d.x + d.gl; d.mw = Math.max(10, d.w - d.gl - d.gr);
+  const q = { x: pad, w: panelW, gl: 30, gr: 34 };
+  q.mx = q.x + q.gl; q.mw = Math.max(10, q.w - q.gl - q.gr);
   const b = { x: pad + panelW, w: bridgeW };
-  const r = { x: pad + panelW + bridgeW, w: panelW, gl: 0, gr: 62 };
-  r.mx = r.x; r.mw = Math.max(10, r.w - r.gr);
-  const gateW = Math.min(64, bridgeW * 0.22);
-  return { W, H, pad, top, bottom, sparkH, d, b, r, gateW,
-           arcL: d.x + d.w + 4, arcR: r.mx - gateW - 10 };
+  const n = { x: pad + panelW + bridgeW, w: panelW, gl: 0, gr: 62 };
+  n.mx = n.x; n.mw = Math.max(10, n.w - n.gr);
+  const gateW = Math.min(64, bridgeW * (hasNQ && hasQN ? 0.17 : 0.22));
+  const qEdge = q.x + q.w, qBus = qEdge + 4;
+  let xL = qBus + 8, qGate0 = null;
+  if (hasQN) { qGate0 = qBus + 7; xL = qGate0 + gateW + 9; }
+  let nBus = null, nGate1 = n.mx - 5, xR = n.mx - gateW - 10;
+  if (hasQN) { nBus = n.mx - 4; nGate1 = nBus - 7; xR = nGate1 - (hasNQ ? gateW : 0) - 10; }
+  return { W, H, pad, top, bottom, sparkH, q, n, b, gateW, qEdge, qBus, nBus, qGate0, nGate1, xL, xR, hasNQ, hasQN };
 }
 function rowY(m, i) { const L = S.layout; return L.top + (i + 0.5) * (L.bottom - L.top) / m.L; }
 
 const COL = {
-  bg: [13, 18, 25], d: [34, 211, 238], dA: [251, 191, 36], r: [232, 121, 249], rA: [52, 211, 153],
-  dTrail: [20, 90, 110], rTrail: [100, 40, 110],
+  bg: [13, 18, 25], q: [34, 211, 238], qA: [251, 191, 36], n: [232, 121, 249], nA: [52, 211, 153],
+  qTrail: [20, 90, 110], nTrail: [100, 40, 110],
 };
 const HEAT = [[8, 11, 16], [36, 20, 70], [110, 30, 120], [205, 60, 90], [250, 140, 50], [252, 230, 120]];
 function heat(t) {
@@ -498,8 +624,7 @@ function heat(t) {
 function paintMatrix(m, dt) {
   const decay = S.frozen ? 1 : Math.exp(-dt / 0.42);
   const px = m.img.data, lc = Math.log1p(Math.max(1, m.cumMax));
-  const main = m.side === "d" ? COL.d : COL.r, acc = m.side === "d" ? COL.dA : COL.rA;
-  const trail = m.side === "d" ? COL.dTrail : COL.rTrail;
+  const main = COL[m.side], acc = COL[m.side + "A"], trail = COL[m.side + "Trail"];
   const selRow = S.selected && S.selected.side === m.side ? S.selected.row : -1;
   const hovRow = S.hover && S.hover.side === m.side ? S.hover.row : -1;
   for (let i = 0; i < m.L; i++) {
@@ -509,11 +634,11 @@ function paintMatrix(m, dt) {
       let rgb;
       if (S.view === "heat") {
         rgb = heat(c > 0 ? 0.08 + 0.92 * Math.log1p(c) / lc : 0);
-        if (p > 0) { const h = m.hue[k] ? acc : main; const f = 0.55 * p; rgb = [rgb[0] + (h[0] - rgb[0]) * f, rgb[1] + (h[1] - rgb[1]) * f, rgb[2] + (h[2] - rgb[2]) * f]; }
+        if (p > 0) { const hc = m.hue[k] ? acc : main; const f = 0.55 * p; rgb = [rgb[0] + (hc[0] - rgb[0]) * f, rgb[1] + (hc[1] - rgb[1]) * f, rgb[2] + (hc[2] - rgb[2]) * f]; }
       } else {
         const t = c > 0 ? 0.12 + 0.5 * Math.log1p(c) / lc : 0;
         rgb = [COL.bg[0] + (trail[0] - COL.bg[0]) * t, COL.bg[1] + (trail[1] - COL.bg[1]) * t, COL.bg[2] + (trail[2] - COL.bg[2]) * t];
-        if (p > 0.004) { const h = m.hue[k] ? acc : main; rgb = [rgb[0] + (h[0] - rgb[0]) * p, rgb[1] + (h[1] - rgb[1]) * p, rgb[2] + (h[2] - rgb[2]) * p]; }
+        if (p > 0.004) { const hc = m.hue[k] ? acc : main; rgb = [rgb[0] + (hc[0] - rgb[0]) * p, rgb[1] + (hc[1] - rgb[1]) * p, rgb[2] + (hc[2] - rgb[2]) * p]; }
       }
       let dim = 1;
       if (S.view === "inspect" && selRow >= 0 && i !== selRow) dim = 0.35;
@@ -525,18 +650,24 @@ function paintMatrix(m, dt) {
   m.off.getContext("2d").putImageData(m.img, 0, 0);
 }
 
+// Role of model k in the shown direction.
+function roleOf(k) {
+  const d = S.cur ? S.cur.dir : S.dir;
+  if (d === "bi") return "donor ⇄ receiver";
+  return (d === "nq") === (k === "q") ? "donor" : "receiver";
+}
+
 function drawMatrix(m, P, title, colorVar, t) {
-  const L = S.layout, h = L.bottom - L.top, rowH = h / m.L, cellW = P.mw / m.E;
+  const L = S.layout, hgt = L.bottom - L.top, rowH = hgt / m.L, cellW = P.mw / m.E;
   ctx.imageSmoothingEnabled = false;
-  ctx.drawImage(m.off, P.mx, L.top, P.mw, h);
-  // row separators
+  ctx.drawImage(m.off, P.mx, L.top, P.mw, hgt);
   if (rowH >= 5) {
     ctx.strokeStyle = "rgba(8,11,16,.85)"; ctx.lineWidth = 1; ctx.beginPath();
     for (let i = 1; i < m.L; i++) { const y = Math.round(L.top + i * rowH) + 0.5; ctx.moveTo(P.mx, y); ctx.lineTo(P.mx + P.mw, y); }
     ctx.stroke();
   }
-  // glow on the current token's experts
-  const cur = m.cur, main = m.side === "d" ? "34,211,238" : "232,121,249", acc = m.side === "d" ? "251,191,36" : "52,211,153";
+  const cur = m.cur, isQ = m.side === "q";
+  const main = isQ ? "34,211,238" : "232,121,249", acc = isQ ? "251,191,36" : "52,211,153";
   if (cur && cur.layers && S.view !== "heat") {
     ctx.globalCompositeOperation = "lighter";
     const breathe = 0.75 + 0.25 * Math.sin(t / 180);
@@ -551,24 +682,33 @@ function drawMatrix(m, P, title, colorVar, t) {
     }
     ctx.globalCompositeOperation = "source-over";
   }
-  // frame + title
-  ctx.strokeStyle = "#1d2733"; ctx.lineWidth = 1; ctx.strokeRect(P.mx - 0.5, L.top - 0.5, P.mw + 1, h + 1);
-  ctx.fillStyle = colorVar; ctx.font = "600 12px Inter, system-ui, sans-serif"; ctx.textBaseline = "alphabetic";
+  // frame + title; in bi the emitting model's frame glows
+  const speaking = S.cur && S.cur.dir === "bi" && S.cur.speaker === m.side;
+  if (speaking) {
+    ctx.save(); ctx.shadowColor = `rgba(${main},0.9)`; ctx.shadowBlur = 14; ctx.strokeStyle = `rgba(${main},0.85)`; ctx.lineWidth = 2;
+    ctx.strokeRect(P.mx - 2, L.top - 2, P.mw + 4, hgt + 4); ctx.restore();
+  }
+  ctx.strokeStyle = "#1d2733"; ctx.lineWidth = 1; ctx.strokeRect(P.mx - 0.5, L.top - 0.5, P.mw + 1, hgt + 1);
+  ctx.fillStyle = colorVar; ctx.font = "600 12px Inter, system-ui, sans-serif"; ctx.textBaseline = "alphabetic"; ctx.textAlign = "left";
   ctx.fillText(title, P.mx, 16);
+  if (speaking) { const w = ctx.measureText(title).width; ctx.fillStyle = "#fbbf24"; ctx.fillText("  ● speaking", P.mx + w, 16); }
   ctx.fillStyle = "#7d8b9b"; ctx.font = "11px ui-monospace, monospace";
-  const role = m.side === "d" ? "donor" : "receiver";
-  ctx.fillText(`${role} · ${m.L} MoE layers × ${m.E} experts · top-${m.k}` + (m.side === "d" && cur && !cur.used ? " · shadow" : ""), P.mx, 31);
-  // labels and top-expert badges
+  const shadow = cur && cur.role === "donor" && !cur.used ? " · shadow" : "";
+  let subT = `${roleOf(m.side)} · ${m.L} MoE layers × ${m.E} experts · top-${m.k}${shadow}`;
+  if (ctx.measureText(subT).width > P.mw + (isQ ? P.gr - 6 : P.gr)) subT = `${roleOf(m.side)} · ${m.L}×${m.E} · top-${m.k}${shadow}`;
+  ctx.fillText(subT, P.mx, 31);
   const step = rowH >= 10 ? 1 : rowH >= 5 ? 2 : 4;
   ctx.font = `${Math.max(7, Math.min(10, rowH - 1))}px ui-monospace, monospace`; ctx.textBaseline = "middle";
-  const pfx = m.side === "d" ? "Q" : "N";
-  const slotSet = new Set(m.side === "d" ? S.bridge.slots : S.bridge.layers);
+  const pfx = isQ ? "Q" : "N";
+  const slotSet = new Set();   // this model's donor taps and receiving layers of the shown bridges
+  if (shows("nq")) (isQ ? S.bridges.nq.slots : S.bridges.nq.layers).forEach((l) => slotSet.add(l));
+  if (shows("qn")) (isQ ? S.bridges.qn.layers : S.bridges.qn.slots).forEach((l) => slotSet.add(l));
   for (let i = 0; i < m.L; i++) {
     const y = L.top + (i + 0.5) * rowH, l = m.layers[i];
     const isSlot = slotSet.has(l);
     if (i % step === 0 || isSlot) {
-      ctx.fillStyle = isSlot ? (m.side === "d" ? "#67e8f9" : "#f0abfc") : "#56636f";
-      if (m.side === "d") { ctx.textAlign = "right"; ctx.fillText(`${pfx}${l}`, P.mx - 5, y); }
+      ctx.fillStyle = isSlot ? (isQ ? "#67e8f9" : "#f0abfc") : "#56636f";
+      if (isQ) { ctx.textAlign = "right"; ctx.fillText(`${pfx}${l}`, P.mx - 5, y); }
       else { ctx.textAlign = "left"; ctx.fillText(`${pfx}${l}`, P.mx + P.mw + 5, y); }
     }
     const rec = cur && cur.layers ? cur.layers[String(l)] : null;
@@ -576,12 +716,10 @@ function drawMatrix(m, P, title, colorVar, t) {
       const w = rec.weights[0];
       ctx.fillStyle = `rgba(${acc},${0.45 + 0.55 * Math.min(1, w * m.k / 2)})`;
       ctx.textAlign = "left";
-      const bx = m.side === "d" ? P.mx + P.mw + 4 : P.mx + P.mw + 30;
-      ctx.fillText(`#${rec.ids[0]}`, bx, y);
+      ctx.fillText(`#${rec.ids[0]}`, isQ ? P.mx + P.mw + 4 : P.mx + P.mw + 30, y);
     }
   }
   ctx.textAlign = "left";
-  // sparkline: cumulative usage per expert (summed over layers), current token's experts highlighted
   const sy0 = L.bottom + 14, sh = L.sparkH - 6;
   let mx = 0; for (let e = 0; e < m.E; e++) if (m.perExpert[e] > mx) mx = m.perExpert[e];
   const now = new Set(); if (cur && cur.layers) for (const rec of Object.values(cur.layers)) rec.ids.forEach((e) => now.add(e));
@@ -595,169 +733,197 @@ function drawMatrix(m, P, title, colorVar, t) {
   ctx.textAlign = "right"; ctx.fillText(`${m.E - 1}`, P.mx + P.mw, L.H - 4); ctx.textAlign = "left";
 }
 
-function bez(x0, y0, x1, y1, t) {
+// Cubic Bezier matching the drawn arcs; `off` lifts (−) or drops (+) both control points so the
+// two directions separate in "bi".
+function bez(x0, y0, x1, y1, t, off = 0) {
   const cx0 = x0 + (x1 - x0) * 0.45, cx1 = x1 - (x1 - x0) * 0.45, u = 1 - t;
   return [u * u * u * x0 + 3 * u * u * t * cx0 + 3 * u * t * t * cx1 + t * t * t * x1,
-          u * u * u * y0 + 3 * u * u * t * y0 + 3 * u * t * t * y1 + t * t * t * y1];
+          u * u * u * y0 + 3 * u * u * t * (y0 + off) + 3 * u * t * t * (y1 + off) + t * t * t * y1];
+}
+function arc(x0, y0, x1, y1, off) {
+  ctx.beginPath(); ctx.moveTo(x0, y0);
+  ctx.bezierCurveTo(x0 + (x1 - x0) * .45, y0 + off, x1 - (x1 - x0) * .45, y1 + off, x1, y1); ctx.stroke();
 }
 
-function drawBridge(t) {
-  const L = S.layout, b = S.bridgeCur, md = S.models.d, mr = S.models.r;
-  const x0 = L.arcL + 8, x1 = L.arcR;
-  const xBus = L.arcL;
-  ctx.fillStyle = "#a78bfa"; ctx.font = "600 12px Inter, system-ui, sans-serif"; ctx.textBaseline = "alphabetic";
-  ctx.fillText("Latent Translator", L.b.x + 14, 16);
-  ctx.fillStyle = "#7d8b9b"; ctx.font = "11px ui-monospace, monospace";
-  const arm = S.info ? S.info.bridge.arm : "";
-  ctx.fillText(b ? `${arm} · ${b.source} · ḡ ${b.mean_gate.toFixed(4)}` : `${arm} · closed`, L.b.x + 14, 31);
-  // donor slot anchors (left), receiver layer anchors (right)
-  const slotY = S.bridge.slots.map((l) => (md.row.has(l) ? rowY(md, md.row.get(l)) : null));
-  const recY = S.bridge.layers.map((l) => (mr.row.has(l) ? rowY(mr, mr.row.get(l)) : null));
-  // faint skeleton
-  ctx.lineWidth = 1; ctx.strokeStyle = "rgba(167,139,250,0.05)";
-  for (const ys of slotY) for (const yr of recY) { if (ys == null || yr == null) continue;
-    ctx.beginPath(); ctx.moveTo(x0, ys); ctx.bezierCurveTo(x0 + (x1 - x0) * .45, ys, x1 - (x1 - x0) * .45, yr, x1, yr); ctx.stroke(); }
+const FLOW = {   // per direction: donor → receiver colours
+  nq: { spine: "34,211,238", pkt: "125,245,255", a0: "34,211,238", mid: "167,139,250", a1: "232,121,249",
+        part: "230,220,255", anchor: ["#22d3ee", "#67e8f9"], gate: "196,181,253", gateBg: "167,139,250", dot: "#e9d5ff", skel: "167,139,250" },
+  qn: { spine: "232,121,249", pkt: "250,190,255", a0: "232,121,249", mid: "251,191,36", a1: "251,191,36",
+        part: "255,214,150", anchor: ["#e879f9", "#f0abfc"], gate: "252,211,77", gateBg: "251,191,36", dot: "#fde68a", skel: "251,191,36" },
+};
+
+// One bridge: donor Σ spine → slot anchors → gated arcs + particles → receiver gate bars.
+function drawFlow(d, b, t) {
+  const br = S.bridges[d]; if (!br) return;
+  const L = S.layout, C = FLOW[d], isNQ = d === "nq";
+  const md = isNQ ? S.models.q : S.models.n, mr = isNQ ? S.models.n : S.models.q;
+  const xD = isNQ ? L.xL : L.xR, xRc = isNQ ? L.xR : L.xL;
+  const bus = isNQ ? L.qBus : L.nBus, edge = isNQ ? L.qEdge - 1 : L.n.mx;
+  const off = S.dir === "bi" || (S.cur && S.cur.dir === "bi") ? (isNQ ? -16 : 16) : 0;
+  const slotY = br.slots.map((l) => (md.row.has(l) ? rowY(md, md.row.get(l)) : null));
+  const recY = br.layers.map((l) => (mr.row.has(l) ? rowY(mr, mr.row.get(l)) : null));
+  if (shows(d)) {   // faint skeleton of the selected direction(s)
+    ctx.lineWidth = 1; ctx.strokeStyle = `rgba(${C.skel},0.05)`;
+    for (const ys of slotY) for (const yr of recY) { if (ys == null || yr == null) continue; arc(xD, ys, xRc, yr, off); }
+  }
   const flows = [];
-  const slotPull = S.bridge.slots.map(() => 0);
+  const slotPull = br.slots.map(() => 0);
   if (b) {
     for (const [ls, g] of Object.entries(b.gates_by_layer)) {
-      const ri = S.bridge.layers.indexOf(+ls); if (ri < 0 || recY[ri] == null) continue;
-      const a = b.slot_weights_by_layer[ls] || S.bridge.slots.map(() => 1 / Math.max(1, S.bridge.slots.length));
+      const ri = br.layers.indexOf(+ls); if (ri < 0 || recY[ri] == null) continue;
+      const a = b.slot_weights_by_layer[ls] || br.slots.map(() => 1 / Math.max(1, br.slots.length));
       a.forEach((w, k) => {
-        if (slotY[k] != null) {
-          const v = g * w;
-          flows.push({ ys: slotY[k], yr: recY[ri], v, g, w, k, ri, rl: +ls });
-          slotPull[k] += v;
-        }
+        if (slotY[k] != null) { const v = g * w; flows.push({ ys: slotY[k], yr: recY[ri], v, g, w, k, ri, rl: +ls }); slotPull[k] += v; }
       });
     }
   }
   const totalPull = slotPull.reduce((s, v) => s + v, 0);
-  // True cumulative moe_cum collector bus (Σ Q0..Q_k): every donor layer j <= d_k feeds into tap k
-  if (b && totalPull > 0 && md.L > 0) {
+  // cumulative moe_cum collector spine (Σ X0..X_tap): every donor layer j <= tap k feeds tap k
+  if (b && totalPull > 0 && md.L > 0 && bus != null) {
     const cumFeed = new Float32Array(md.L);
     let maxRowActive = -1;
     for (let i = 0; i < md.L; i++) {
       const lj = md.layers[i];
       let f = 0;
-      for (let k = 0; k < S.bridge.slots.length; k++) if (S.bridge.slots[k] >= lj) f += slotPull[k];
+      for (let k = 0; k < br.slots.length; k++) if (br.slots[k] >= lj) f += slotPull[k];
       cumFeed[i] = f / totalPull;
       if (cumFeed[i] > 0.05) maxRowActive = i;
     }
     if (maxRowActive >= 0) {
       const yTop = rowY(md, 0), yBot = rowY(md, maxRowActive);
       ctx.globalCompositeOperation = "lighter";
-      // tributary ticks from each contributing donor MoE layer into the cumulative spine
       for (let i = 0; i <= maxRowActive; i++) {
         const feed = cumFeed[i]; if (feed < 0.02) continue;
         const yi = rowY(md, i), rec = md.cur && md.cur.layers ? md.cur.layers[String(md.layers[i])] : null;
         const topW = rec && rec.weights && rec.weights.length ? Math.min(1, rec.weights[0] * md.k * 0.55) : 0.35;
         const glow = feed * (0.35 + 0.65 * topW);
-        ctx.strokeStyle = `rgba(34,211,238,${0.14 + 0.55 * glow})`;
+        ctx.strokeStyle = `rgba(${C.spine},${0.14 + 0.55 * glow})`;
         ctx.lineWidth = 0.8 + 1.4 * glow;
-        ctx.beginPath(); ctx.moveTo(L.d.x + L.d.w - 1, yi); ctx.lineTo(xBus, yi); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(edge, yi); ctx.lineTo(bus, yi); ctx.stroke();
       }
-      // vertical cumulative bus growing thicker as layers accumulate Q0 -> Q_tap
       for (let i = 0; i < maxRowActive; i++) {
         const yA = rowY(md, i), yB = rowY(md, i + 1);
         const depthFrac = (i + 1) / Math.max(1, maxRowActive);
         const feed = cumFeed[i];
-        ctx.strokeStyle = `rgba(34,211,238,${0.12 + 0.55 * depthFrac * feed})`;
+        ctx.strokeStyle = `rgba(${C.spine},${0.12 + 0.55 * depthFrac * feed})`;
         ctx.lineWidth = 0.8 + 2.8 * depthFrac * feed;
-        ctx.beginPath(); ctx.moveTo(xBus, yA); ctx.lineTo(xBus, yB); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(bus, yA); ctx.lineTo(bus, yB); ctx.stroke();
       }
-      // animated cumulative collector packets cascading Q0 -> Q_tap into the bridge
       const nPkt = 9;
       for (let p = 0; p < nPkt; p++) {
         const ph = ((t / 1000) * 0.55 + p / nPkt) % 1;
         const py = yTop + (yBot - yTop) * ph;
-        ctx.fillStyle = `rgba(125,245,255,${0.25 + 0.65 * ph})`;
-        ctx.beginPath(); ctx.arc(xBus, py, 1.0 + 1.4 * ph, 0, 2 * Math.PI); ctx.fill();
+        ctx.fillStyle = `rgba(${C.pkt},${0.25 + 0.65 * ph})`;
+        ctx.beginPath(); ctx.arc(bus, py, 1.0 + 1.4 * ph, 0, 2 * Math.PI); ctx.fill();
       }
-      // short bridge entry connector from spine to each active tap anchor
-      for (let k = 0; k < S.bridge.slots.length; k++) {
+      for (let k = 0; k < br.slots.length; k++) {
         if (slotY[k] == null) continue;
         const share = slotPull[k] / totalPull;
         if (share < 0.005) continue;
-        ctx.strokeStyle = `rgba(34,211,238,${0.25 + 0.75 * Math.sqrt(share)})`;
+        ctx.strokeStyle = `rgba(${C.spine},${0.25 + 0.75 * Math.sqrt(share)})`;
         ctx.lineWidth = 1.0 + 3.2 * share;
-        ctx.beginPath(); ctx.moveTo(xBus, slotY[k]); ctx.lineTo(x0, slotY[k]); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(bus, slotY[k]); ctx.lineTo(xD, slotY[k]); ctx.stroke();
       }
       ctx.globalCompositeOperation = "source-over";
     }
   }
   const vmax = Math.max(1e-9, ...flows.map((f) => f.v));
+  const ema = S.gateEma[d], gS = S.gScale[d];
   flows.sort((p, q) => p.v - q.v);
   ctx.globalCompositeOperation = "lighter";
   for (const f of flows) {
-    const rel = f.v / vmax, abs = Math.min(1, f.g / S.gScale);
+    const rel = f.v / vmax, abs = Math.min(1, f.g / gS);
     if (rel < 0.003) continue;
-    // log-boost very small secondary taps so non-dominant slots remain faintly legible while keeping dominant arcs brightest
     const vis = rel >= 0.03 ? rel : 0.08 * Math.log1p(rel * 30) / Math.log1p(0.9);
-    const ema = S.gateEma[f.rl] || f.g;
-    const surge = Math.max(0, Math.min(1, (f.g - ema) / Math.max(0.005, ema * 0.6)));
-    const grad = ctx.createLinearGradient(x0, 0, x1, 0);
-    grad.addColorStop(0, `rgba(34,211,238,${0.08 + 0.62 * vis * abs})`);
-    grad.addColorStop(0.5, surge > 0.25 ? `rgba(52,211,153,${0.16 + 0.72 * vis * abs})` : `rgba(167,139,250,${0.12 + 0.72 * vis * abs})`);
-    grad.addColorStop(1, `rgba(232,121,249,${0.08 + 0.62 * vis * abs})`);
+    const e = ema[f.rl] || f.g;
+    const surge = Math.max(0, Math.min(1, (f.g - e) / Math.max(0.005, e * 0.6)));
+    const grad = ctx.createLinearGradient(xD, 0, xRc, 0);
+    grad.addColorStop(0, `rgba(${C.a0},${0.08 + 0.62 * vis * abs})`);
+    grad.addColorStop(0.5, surge > 0.25 ? `rgba(52,211,153,${0.16 + 0.72 * vis * abs})` : `rgba(${C.mid},${0.12 + 0.72 * vis * abs})`);
+    grad.addColorStop(1, `rgba(${C.a1},${0.08 + 0.62 * vis * abs})`);
     ctx.strokeStyle = grad; ctx.lineWidth = 0.5 + 6.5 * vis;
-    ctx.beginPath(); ctx.moveTo(x0, f.ys); ctx.bezierCurveTo(x0 + (x1 - x0) * .45, f.ys, x1 - (x1 - x0) * .45, f.yr, x1, f.yr); ctx.stroke();
+    arc(xD, f.ys, xRc, f.yr, off);
   }
-  // particles along the strongest arcs (plus faint tracers on secondary slots)
-  const top = flows.slice(-42);
-  for (const f of top) {
+  for (const f of flows.slice(-42)) {   // particles stream donor → receiver
     const rel = f.v / vmax; if (rel < 0.08) continue;
-    const n = 1 + Math.round(2 * rel);
-    for (let j = 0; j < n; j++) {
-      const ph = ((t / 1000) * (0.35 + 0.5 * rel) + j / n + f.k * 0.13 + f.ri * 0.07) % 1;
-      const [px, py] = bez(x0, f.ys, x1, f.yr, ph);
-      ctx.fillStyle = `rgba(230,220,255,${0.30 + 0.65 * rel})`;
+    const np = 1 + Math.round(2 * rel);
+    for (let j = 0; j < np; j++) {
+      const ph = ((t / 1000) * (0.35 + 0.5 * rel) + j / np + f.k * 0.13 + f.ri * 0.07) % 1;
+      const [px, py] = bez(xD, f.ys, xRc, f.yr, ph, off);
+      ctx.fillStyle = `rgba(${C.part},${0.30 + 0.65 * rel})`;
       ctx.beginPath(); ctx.arc(px, py, 1.1 + 1.6 * rel, 0, 2 * Math.PI); ctx.fill();
     }
   }
   ctx.globalCompositeOperation = "source-over";
-  // anchors + cumulative tap label on dominant donor slot
   let domK = -1, domShare = 0;
-  for (let k = 0; k < S.bridge.slots.length; k++) {
+  for (let k = 0; k < br.slots.length; k++) {
     const ys = slotY[k]; if (ys == null) continue;
     const share = totalPull > 0 ? slotPull[k] / totalPull : 0;
+    if (!b && !shows(d)) continue;
     if (share > domShare) { domShare = share; domK = k; }
-    ctx.fillStyle = share > 0.1 ? "#67e8f9" : "#22d3ee";
-    ctx.beginPath(); ctx.arc(x0, ys, 2.2 + 2.2 * Math.sqrt(share), 0, 2 * Math.PI); ctx.fill();
+    ctx.fillStyle = share > 0.1 ? C.anchor[1] : C.anchor[0];
+    ctx.beginPath(); ctx.arc(xD, ys, 2.2 + 2.2 * Math.sqrt(share), 0, 2 * Math.PI); ctx.fill();
   }
   if (domK >= 0 && slotY[domK] != null && domShare > 0.15) {
-    const dl = S.bridge.slots[domK];
-    ctx.fillStyle = "rgba(103,232,249,0.9)"; ctx.font = "9px ui-monospace, monospace"; ctx.textBaseline = "middle";
-    ctx.fillText(`Σ0–${dl} (${Math.round(domShare * 100)}%)`, x0 + 6, slotY[domK] + 10);
+    ctx.fillStyle = `rgba(${C.pkt},0.9)`; ctx.font = "9px ui-monospace, monospace"; ctx.textBaseline = "middle";
+    ctx.textAlign = isNQ ? "left" : "right";
+    ctx.fillText(`Σ0–${br.slots[domK]} (${Math.round(domShare * 100)}%)`, xD + (isNQ ? 6 : -6), slotY[domK] + (isNQ ? 10 : -10));
+    ctx.textAlign = "left";
   }
-  // gate bars (absolute, auto-scaled), growing left from the receiver matrix, highlighting gate surges
-  const gx1 = L.r.mx - 5, gw = L.gateW;
+  // gate bars (absolute, auto-scaled) beside the receiver matrix, highlighting gate surges
+  const gw = L.gateW, rowH = (L.bottom - L.top) / mr.L;
   ctx.font = "9px ui-monospace, monospace"; ctx.textBaseline = "middle";
-  const rowH = (L.bottom - L.top) / mr.L;
   let peakL = null, peakG = 0;
-  S.bridge.layers.forEach((l, ri) => {
+  br.layers.forEach((l, ri) => {
     const y = recY[ri]; if (y == null) return;
     const g = b && b.gates_by_layer[String(l)] != null ? b.gates_by_layer[String(l)] : 0;
     if (g > peakG) { peakG = g; peakL = l; }
-    const ema = S.gateEma[l] || g;
-    const surge = Math.max(0, Math.min(1, (g - ema) / Math.max(0.005, ema * 0.5)));
-    const len = Math.min(1, g / S.gScale) * gw;
-    ctx.fillStyle = "rgba(167,139,250,0.10)"; ctx.fillRect(gx1 - gw, y - Math.max(1.5, rowH * 0.3), gw, Math.max(3, rowH * 0.6));
-    ctx.fillStyle = surge > 0.25
-      ? `rgba(52,211,153,${0.55 + 0.45 * surge})`
-      : `rgba(196,181,253,${0.5 + 0.5 * Math.min(1, g / S.gScale)})`;
-    ctx.fillRect(gx1 - len, y - Math.max(1.5, rowH * 0.3), len, Math.max(3, rowH * 0.6));
-    ctx.fillStyle = surge > 0.25 ? "#6ee7b7" : "#e9d5ff"; ctx.beginPath(); ctx.arc(x1, y, 2.2 + 0.8 * surge, 0, 2 * Math.PI); ctx.fill();
+    const e = ema[l] || g;
+    const surge = Math.max(0, Math.min(1, (g - e) / Math.max(0.005, e * 0.5)));
+    const len = Math.min(1, g / gS) * gw;
+    const x0 = isNQ ? L.nGate1 - gw : L.qGate0, xFill = isNQ ? L.nGate1 - len : L.qGate0;
+    const bh = Math.max(3, rowH * 0.6), by = y - Math.max(1.5, rowH * 0.3);
+    ctx.fillStyle = `rgba(${C.gateBg},0.10)`; ctx.fillRect(x0, by, gw, bh);
+    ctx.fillStyle = surge > 0.25 ? `rgba(52,211,153,${0.55 + 0.45 * surge})` : `rgba(${C.gate},${0.5 + 0.5 * Math.min(1, g / gS)})`;
+    ctx.fillRect(xFill, by, len, bh);
+    ctx.fillStyle = surge > 0.25 ? "#6ee7b7" : C.dot; ctx.beginPath(); ctx.arc(xRc, y, 2.2 + 0.8 * surge, 0, 2 * Math.PI); ctx.fill();
   });
-  ctx.fillStyle = "#56636f"; ctx.textAlign = "right"; ctx.textBaseline = "middle"; ctx.font = "10px ui-monospace, monospace";
-  ctx.fillText(peakL != null ? `peak N${peakL} ${peakG.toFixed(3)} · max ${S.gScale.toFixed(3)}` : `gate 0–${S.gScale.toFixed(3)}`, gx1, L.bottom + 10);
+  ctx.fillStyle = "#56636f"; ctx.textBaseline = "middle"; ctx.font = "10px ui-monospace, monospace";
+  const lbl = peakL != null ? `peak ${isNQ ? "N" : "Q"}${peakL} ${peakG.toFixed(3)} / ${gS.toFixed(3)}` : `gate 0–${gS.toFixed(3)}`;
+  if (isNQ) { ctx.textAlign = "right"; ctx.fillText(lbl, L.nGate1, L.bottom + 10); }
+  else { ctx.textAlign = "left"; ctx.fillText(lbl, L.qGate0, L.bottom + 10); }
   ctx.textAlign = "left";
-  // donor confidence meter + freshness light
-  const ev = S.frozen || S.live, conf = ev && ev.donor ? ev.donor.conf : null;
-  const cx = L.b.x + 14, cy = L.bottom + 24, cw = L.b.w - 28;
-  const rows = [["entropy", conf ? Math.min(1, conf.entropy_bits / 8) : 0, conf ? conf.entropy_bits.toFixed(2) + " b" : "–", "#f472b6"],
-                ["max p", conf ? conf.max_prob : 0, conf ? conf.max_prob.toFixed(3) : "–", "#22d3ee"],
-                ["margin", conf ? conf.margin : 0, conf ? conf.margin.toFixed(3) : "–", "#34d399"]];
+}
+
+function drawBridge(t) {
+  const L = S.layout, N = S.cur, d = N ? N.dir : S.dir;
+  ctx.textAlign = "left";
+  ctx.fillStyle = d === "qn" ? "#fbbf24" : "#a78bfa"; ctx.font = "600 12px Inter, system-ui, sans-serif"; ctx.textBaseline = "alphabetic";
+  ctx.fillText({ nq: "Latent Bridge  Q → N", qn: "Latent Bridge  Q ← N", bi: "Latent Bridges  Q ⇄ N" }[d], L.b.x + 14, 16);
+  ctx.fillStyle = "#7d8b9b"; ctx.font = "11px ui-monospace, monospace";
+  const gbar = (k) => { const b = N ? N[k === "nq" ? "bnq" : "bqn"] : null; return b ? `ḡ ${b.mean_gate.toFixed(4)}` : "closed"; };
+  const one = (k) => { const b = N ? N[k === "nq" ? "bnq" : "bqn"] : null, br = S.bridges[k];
+    return br ? `${br.spec.arm} · ${b ? `${b.source} · ` : ""}${gbar(k)}` : ""; };
+  ctx.fillText(d === "bi" ? `Q→N ${gbar("nq")} · N→Q ${gbar("qn")}` : one(d), L.b.x + 14, 31);
+  drawFlow("nq", N ? N.bnq : null, t);
+  drawFlow("qn", N ? N.bqn : null, t);
+  // meters: donor confidence (1-way) or both models' next-token entropy + speaker (bi)
+  const cx = L.b.x + 14, cy = L.bottom + (L.hasQN ? 36 : 24), cw = L.b.w - 28;
+  let rows, lbl, freshKey = null;
+  if (d === "bi") {
+    const iq = N && N.q ? N.q.entropy_bits : null, inn = N && N.n ? N.n.entropy_bits : null;
+    rows = [["H Qwen", iq != null ? Math.min(1, iq / 8) : 0, iq != null ? iq.toFixed(2) + " b" : "–", "#22d3ee"],
+            ["H Nemo", inn != null ? Math.min(1, inn / 8) : 0, inn != null ? inn.toFixed(2) + " b" : "–", "#e879f9"],
+            ["speaker", N ? 1 : 0, N ? MODEL_TAG[N.speaker] : "–", N && N.speaker === "q" ? "#22d3ee" : "#e879f9"]];
+    lbl = (cw > 250 ? "next-token entropy · speaker" : "entropy · speaker") + (N && N.info ? ` (${N.info.reason})` : "");
+  } else {
+    freshKey = d === "nq" ? "q" : "n";
+    const p = N ? N[freshKey] : null, conf = p ? p.conf : null;
+    rows = [["entropy", conf ? Math.min(1, conf.entropy_bits / 8) : 0, conf ? conf.entropy_bits.toFixed(2) + " b" : "–", "#f472b6"],
+            ["max p", conf ? conf.max_prob : 0, conf ? conf.max_prob.toFixed(3) : "–", "#22d3ee"],
+            ["margin", conf ? conf.margin : 0, conf ? conf.margin.toFixed(3) : "–", "#34d399"]];
+    lbl = cw > 250 ? `${MODEL_TAG[freshKey]} donor conf · fresh prefix` : "donor conf";
+  }
   ctx.font = "10px ui-monospace, monospace"; ctx.textBaseline = "middle";
   rows.forEach(([name, v, txt, c], j) => {
     const y = cy + j * 12;
@@ -766,23 +932,23 @@ function drawBridge(t) {
     ctx.fillStyle = c; ctx.fillRect(cx + 52, y - 3, (cw - 112) * Math.max(0, Math.min(1, v)), 6);
     ctx.fillStyle = "#d9e2ec"; ctx.fillText(txt, cx + cw - 54, y);
   });
-  const age = (performance.now() - S.lastDonorFresh) / 1000, on = !S.frozen && age < 0.35;
-  const lbl = cw > 250 ? "donor conf · fresh prefix" : "donor conf";
   ctx.fillStyle = "#56636f"; ctx.fillText(lbl, cx, cy - 14);
-  ctx.fillStyle = on ? "#34d399" : "#1f2a36"; ctx.beginPath(); ctx.arc(cx + ctx.measureText(lbl).width + 8, cy - 14, 3.5, 0, 2 * Math.PI); ctx.fill();
+  const age = (performance.now() - Math.max(freshKey ? S.lastFresh[freshKey] : Math.max(S.lastFresh.q, S.lastFresh.n))) / 1000;
+  ctx.fillStyle = !S.frozen && age < 0.35 ? "#34d399" : "#1f2a36";
+  ctx.beginPath(); ctx.arc(cx + ctx.measureText(lbl).width + 8, cy - 14, 3.5, 0, 2 * Math.PI); ctx.fill();
 }
 
 let lastT = performance.now();
 function frame(t) {
   const dt = Math.min(0.1, (t - lastT) / 1000); lastT = t;
   const L = S.layout;
-  if (L && S.models.d) {
+  if (L && S.models.q) {
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
     ctx.clearRect(0, 0, L.W, L.H);
-    paintMatrix(S.models.d, dt); paintMatrix(S.models.r, dt);
-    drawMatrix(S.models.d, L.d, S.models.d.spec.model, "#22d3ee", t);
+    paintMatrix(S.models.q, dt); paintMatrix(S.models.n, dt);
+    drawMatrix(S.models.q, L.q, S.models.q.spec.model, "#22d3ee", t);
     drawBridge(t);
-    drawMatrix(S.models.r, L.r, S.models.r.spec.model, "#e879f9", t);
+    drawMatrix(S.models.n, L.n, S.models.n.spec.model, "#e879f9", t);
   }
   requestAnimationFrame(frame);
 }
@@ -792,9 +958,9 @@ function frame(t) {
 // ---------------------------------------------------------------------------------------------
 function hit(x, y) {
   const L = S.layout; if (!L || y < L.top || y > L.bottom) return null;
-  for (const [side, P] of [["d", L.d], ["r", L.r]]) {
+  for (const [side, P] of [["q", L.q], ["n", L.n]]) {
     const m = S.models[side];
-    if (x >= P.mx - (side === "d" ? P.gl : 0) && x <= P.mx + P.mw + (side === "r" ? P.gr : 0)) {
+    if (x >= P.mx - P.gl && x <= P.mx + P.mw + P.gr) {
       const row = Math.min(m.L - 1, Math.floor((y - L.top) / ((L.bottom - L.top) / m.L)));
       const e = x >= P.mx && x < P.mx + P.mw ? Math.floor((x - P.mx) / (P.mw / m.E)) : -1;
       return { side, row, e };
@@ -802,39 +968,44 @@ function hit(x, y) {
   }
   return null;
 }
+// The bridge feeding model `side` (Q→N feeds n, N→Q feeds q) in normalized event N.
+const incoming = (N, side) => (N ? (side === "n" ? N.bnq : N.bqn) : null);
 cv.addEventListener("mousemove", (ev) => {
   const r = cv.getBoundingClientRect(), x = ev.clientX - r.left, y = ev.clientY - r.top;
-  const h = hit(x, y); S.hover = h;
+  const hv = hit(x, y); S.hover = hv;
   const tip = $("tip");
-  if (!h) { tip.style.display = "none"; cv.style.cursor = "default"; return; }
+  if (!hv) { tip.style.display = "none"; cv.style.cursor = "default"; return; }
   cv.style.cursor = "pointer";
-  const m = S.models[h.side], l = m.layers[h.row];
+  const m = S.models[hv.side], l = m.layers[hv.row];
   const rec = m.cur && m.cur.layers ? m.cur.layers[String(l)] : null;
-  let html = `<b>${h.side === "d" ? "Qwen Q" : "Nemotron N"}${l}</b>`;
-  if (h.e >= 0) {
-    const j = rec ? rec.ids.indexOf(h.e) : -1;
-    html += ` · expert <b>#${h.e}</b><br>now: ${j >= 0 ? `routed, w=${rec.weights[j].toFixed(3)} (rank ${j + 1})` : "not routed"}` +
-            `<br>conversation: ${m.cum[h.row * m.E + h.e]} tokens`;
+  let html = h`<b>${hv.side === "q" ? "Qwen Q" : "Nemotron N"}${l}</b>`;
+  if (hv.e >= 0) {
+    const j = rec ? rec.ids.indexOf(hv.e) : -1;
+    html += h` · expert <b>#${hv.e}</b><br>now: ${j >= 0 ? `routed, w=${fx(rec.weights[j], 3)} (rank ${j + 1})` : "not routed"}<br>conversation: ${m.cum[hv.row * m.E + hv.e]} tokens`;
   }
-  if (rec) html += `<br>top-${m.k}: ${rec.ids.slice(0, 8).join(", ")}`;
-  if (h.side === "r" && S.bridgeCur && S.bridgeCur.gates_by_layer[String(l)] != null) html += `<br>gate g=${S.bridgeCur.gates_by_layer[String(l)].toFixed(4)}`;
-  html += `<br><span style="color:#56636f">click to inspect layer</span>`;
+  if (rec) html += h`<br>top-${m.k}: ${rec.ids.slice(0, 8).join(", ")}`;
+  const b = incoming(S.cur, hv.side);
+  if (b && b.gates_by_layer[String(l)] != null) html += h`<br>${hv.side === "n" ? "Q→N" : "N→Q"} gate g=${fx(b.gates_by_layer[String(l)], 4)}`;
+  html += h`<br><span style="color:#56636f">click to inspect layer</span>`;
   tip.innerHTML = html; tip.style.display = "block";
   const tw = tip.offsetWidth;
   tip.style.left = Math.min(r.width - tw - 8, x + 14) + "px"; tip.style.top = (y + 14) + "px";
 });
 cv.addEventListener("mouseleave", () => { S.hover = null; $("tip").style.display = "none"; });
 cv.addEventListener("click", (ev) => {
-  const r = cv.getBoundingClientRect(); const h = hit(ev.clientX - r.left, ev.clientY - r.top);
-  if (!h) return;
-  S.selected = { side: h.side, row: h.row };
+  const r = cv.getBoundingClientRect(); const hv = hit(ev.clientX - r.left, ev.clientY - r.top);
+  if (!hv) return;
+  S.selected = { side: hv.side, row: hv.row };
   renderInspector();
 });
 for (const b of document.querySelectorAll("#views button")) {
   b.onclick = () => {
     S.view = b.dataset.v;
     for (const o of document.querySelectorAll("#views button")) o.classList.toggle("on", o === b);
-    if (S.view === "inspect" && !S.selected) S.selected = { side: "r", row: Math.floor(S.models.r.L / 2) };
+    if (S.view === "inspect" && !S.selected) {
+      const side = S.cur ? S.cur.speaker : (S.dir === "qn" ? "q" : "n");
+      S.selected = { side, row: Math.floor(S.models[side].L / 2) };
+    }
     renderInspector();
   };
 }
@@ -842,38 +1013,42 @@ function closeInspector() { S.selected = null; renderInspector(); }
 
 function bars(items, color, fmt) {
   const mx = Math.max(1e-9, ...items.map((i) => i[1]));
-  return `<div class="bars">` + items.map(([k, v]) =>
-    `<span>${k}</span><span class="bar" style="width:${(100 * v / mx).toFixed(1)}%;background:${color}"></span><span style="text-align:right">${fmt(v)}</span>`).join("") + `</div>`;
+  return h`<div class="bars">${raw(items.map(([k, v]) =>
+    h`<span>${k}</span><span class="bar" style="width:${(100 * v / mx).toFixed(1)}%;background:${color}"></span><span style="text-align:right">${fmt(v)}</span>`).join(""))}</div>`;
 }
 function renderInspector() {
   const box = $("inspector");
   if (!S.selected) { box.classList.remove("show"); return; }
   const { side, row } = S.selected, m = S.models[side], l = m.layers[row];
-  const ev = S.frozen || S.live;
-  const part = ev ? (side === "d" ? ev.donor : ev.receiver) : null;
+  const ev = S.frozen || S.live, N = ev ? norm(ev) : null;
+  const part = N ? N[side] : null;
   const rec = part && part.layers ? part.layers[String(l)] : null;
-  let html = `<h3><span>${side === "d" ? "Qwen3 donor · layer Q" : "Nemotron receiver · layer N"}${l}${S.frozen ? " · 📌 pinned" : ""}</span><span class="x" id="inspX">✕</span></h3>`;
+  const who = side === "q" ? "Qwen3" : "Nemotron", pfx = side === "q" ? "Q" : "N";
+  let html = h`<h3><span>${who} ${part && part.role ? part.role : roleOf(side)} · layer ${pfx}${l}${S.frozen ? " · 📌 pinned" : ""}</span><span class="x" id="inspX">✕</span></h3>`;
   if (rec) {
-    html += `<div class="meta">routed experts for token ${ev ? escapeHtml(JSON.stringify(ev.text)) : ""} (normalized weights)</div>`;
-    html += bars(rec.ids.map((e, j) => [`#${e}`, rec.weights[j]]), side === "d" ? "var(--cyan)" : "var(--magenta)", (v) => v.toFixed(3));
-  } else html += `<div class="meta">no routing recorded for this layer yet</div>`;
-  if (side === "r" && ev && ev.bridge && ev.bridge.gates_by_layer[String(l)] != null) {
-    const g = ev.bridge.gates_by_layer[String(l)], a = ev.bridge.slot_weights_by_layer[String(l)];
-    html += `<div class="meta" style="margin-top:8px">translator gate g = <b style="color:var(--violet)">${g.toFixed(4)}</b>${a ? " · donor slot attention a<sub>l,k</sub>" : ""}</div>`;
-    if (a) html += bars(a.map((w, k) => [`Q${S.bridge.slots[k]}`, w]), "var(--violet)", (v) => v.toFixed(3));
+    html += h`<div class="meta">routed experts for token ${raw(ev ? escapeHtml(JSON.stringify(ev.text)) : "")} (normalized weights)</div>`;
+    html += bars(rec.ids.map((e, j) => [`#${e}`, rec.weights[j]]), side === "q" ? "var(--cyan)" : "var(--magenta)", (v) => v.toFixed(3));
+  } else html += h`<div class="meta">no routing recorded for this layer yet</div>`;
+  const b = incoming(N, side);
+  if (b && b.gates_by_layer[String(l)] != null) {
+    const g = b.gates_by_layer[String(l)], a = b.slot_weights_by_layer[String(l)];
+    const from = side === "n" ? "Q" : "N", col = side === "n" ? "var(--violet)" : "var(--amber)";
+    const slots = b.slot_layers || (S.bridges[side === "n" ? "nq" : "qn"] || { slots: [] }).slots;
+    html += h`<div class="meta" style="margin-top:8px">${from}→${pfx} gate g = <b style="color:${col}">${fx(g, 4)}</b>${raw(a ? h` · ${from === "Q" ? "Qwen" : "Nemotron"} donor-slot attention a<sub>l,k</sub>` : "")}</div>`;
+    if (a) html += bars(a.map((w, k) => [`${from}${slots[k]}`, w]), col, (v) => v.toFixed(3));
   }
   const cnt = []; for (let e = 0; e < m.E; e++) { const c = m.cum[row * m.E + e]; if (c) cnt.push([e, c]); }
   cnt.sort((p, q) => q[1] - p[1]);
   if (cnt.length) {
-    html += `<div class="meta" style="margin-top:8px">most used in this layer (conversation)</div>`;
-    html += bars(cnt.slice(0, 8).map(([e, c]) => [`#${e}`, c]), side === "d" ? "var(--amber)" : "var(--emerald)", (v) => String(v));
+    html += h`<div class="meta" style="margin-top:8px">most used in this layer (conversation)</div>`;
+    html += bars(cnt.slice(0, 8).map(([e, c]) => [`#${e}`, c]), side === "q" ? "var(--amber)" : "var(--emerald)", (v) => String(v));
   }
   if (part && part.summary) {
     const s = part.summary;
-    html += `<div class="meta" style="margin-top:8px">token: ${s.n_unique} distinct experts over ${m.L} layers · router entropy ${(s.router_entropy_bits || 0).toFixed(2)} b · top-k entropy ${(s.topk_entropy_bits || 0).toFixed(2)} b</div>`;
+    html += h`<div class="meta" style="margin-top:8px">token: ${s.n_unique} distinct experts over ${m.L} layers · router entropy ${fx(s.router_entropy_bits || 0, 2)} b · top-k entropy ${fx(s.topk_entropy_bits || 0, 2)} b${raw(part.entropy_bits != null ? h` · next-token H ${fx(part.entropy_bits, 2)} b` : "")}</div>`;
   }
   box.innerHTML = html; box.classList.add("show");
-  box.style.left = side === "r" ? "12px" : "auto"; box.style.right = side === "r" ? "auto" : "12px";
+  box.style.left = side === "n" ? "12px" : "auto"; box.style.right = side === "n" ? "auto" : "12px";
   $("inspX").onclick = closeInspector;
 }
 

@@ -13,7 +13,10 @@ Two context managers watch a live generation without changing a single number it
   (removed on exit, so the class method is untouched) and records, per receiver layer, the gate
   ``g_l`` and, for ``LatentDecisionTransformer`` / ``VerticallyCausalLatentHybrid``, the donor-slot
   attention ``a_{l,k}`` (``blammoe/pilot/latent_translator.py``), recomputed from forward hooks on
-  the slot heads exactly as ``step_layer`` forms it.
+  the slot heads exactly as ``step_layer`` forms it. For the multidomain routers
+  (``latent_controller.VerticalGRURouter`` and ``midrouter.MultiLayerMidRouter``) it wraps
+  ``step_layer_stateful`` / ``step_layer`` instead and reads both off the returned mixing weights
+  ``w = [1 - g, g * a_1 .. g * a_K]``: ``g = 1 - w[-1, 0]``, ``a = w[-1, 1:] / sum(w[-1, 1:])``.
 
 ``ExpertUsage`` keeps the cumulative per-(layer, expert) routing counts over a conversation.
 """
@@ -172,13 +175,27 @@ class ExpertUsage:
                 "counts": self.counts}
 
 
+def bridge_kind(module: Any) -> str:
+    """``"latent"`` for begin_pass / step_layer translators (``LatentDecisionTransformer`` & co.),
+    ``"router"`` for ``VerticalGRURouter`` / ``MultiLayerMidRouter`` (step_layer on WP4-ridge slot
+    predictions), ``"none"`` for no bridge."""
+    if module is None:
+        return "none"
+    if hasattr(module, "begin_pass"):
+        return "latent"
+    if hasattr(module, "step_layer"):
+        return "router"
+    raise TypeError(f"{type(module).__name__} is neither a latent translator nor a slot router")
+
+
 class BridgeTelemetryCollector:
-    """Context manager recording the translator's per-layer gate and donor-slot attention for the
-    newest position (row ``-1``) of each ``step_layer`` call.
+    """Context manager recording the bridge's per-layer gate and donor-slot attention for the
+    newest position (row ``-1``) of each layer call.
 
     ``gates`` = ``{receiver layer: g_l}``, ``slots`` = ``{receiver layer: [a_{l,k}]}`` (only for
-    translators with a slot softmax). The wrapper calls the original ``step_layer`` and returns
-    its result unchanged."""
+    bridges with a slot softmax: every router, ``LatentDecisionTransformer``,
+    ``VerticallyCausalLatentHybrid``). The wrapper calls the original method and returns its result
+    unchanged."""
 
     def __init__(self, translator: nn.Module):
         self.tr = translator
@@ -187,7 +204,8 @@ class BridgeTelemetryCollector:
         self._handles: list[torch.utils.hooks.RemovableHandle] = []
         self._seen: dict[str, torch.Tensor] = {}
         self._kind = type(translator).__name__
-        self._active = False
+        self._bridge = bridge_kind(translator)
+        self._wrapped: str | None = None
 
     def _capture(self, name: str):
         def hk(_m: nn.Module, _i: tuple, out: torch.Tensor) -> None:
@@ -206,35 +224,66 @@ class BridgeTelemetryCollector:
             return None if sh is None else F.softmax(sh, dim=-1)
         return None
 
+    def _record_router(self, layer: int, w: torch.Tensor) -> None:
+        """``w [M, 1 + K] = [1 - g, g * a]`` -> gate and slot attention of the newest row."""
+        wl = w.detach().reshape(w.shape[0], -1)[-1].double().cpu()
+        self.gates[int(layer)] = float(1.0 - wl[0])
+        ws = wl[1:]
+        tot = float(ws.sum())
+        k = ws.shape[0]
+        self.slots[int(layer)] = [float(v) for v in ws / tot] if tot > 0.0 else [1.0 / k] * k
+
     def __enter__(self) -> "BridgeTelemetryCollector":
-        if self._active:
+        if self._wrapped is not None:
             raise RuntimeError("BridgeTelemetryCollector is already active")
-        orig = type(self.tr).step_layer
+        tr = self.tr
+        if self._bridge == "router" and hasattr(tr, "step_layer_stateful"):
+            orig_s = type(tr).step_layer_stateful  # VerticalGRURouter: step_layer goes through it too
 
-        def wrapped(layer: int, x: torch.Tensor, state: dict, *a, **kw):
-            self._seen.clear()
-            x_out, g = orig(self.tr, layer, x, state, *a, **kw)
-            self.gates[int(layer)] = float(g.reshape(g.shape[0], -1)[-1, 0])
-            sw = self._slot_weights(int(layer))
-            if sw is not None:
-                self.slots[int(layer)] = [float(v) for v in sw[-1]]
-            return x_out, g
+            def wrapped_s(layer: int, x: torch.Tensor, preds: torch.Tensor, *a, **kw):
+                x_out, w, z = orig_s(tr, layer, x, preds, *a, **kw)
+                self._record_router(layer, w)
+                return x_out, w, z
 
-        for name in ("slot_head", "slot_geom"):
-            mod = getattr(self.tr, name, None)
-            if isinstance(mod, nn.Module):
-                self._handles.append(mod.register_forward_hook(self._capture(name)))
-        self.tr.step_layer = wrapped  # instance attribute shadows the class method
-        self._active = True
+            tr.step_layer_stateful = wrapped_s
+            self._wrapped = "step_layer_stateful"
+        elif self._bridge == "router":
+            orig_r = type(tr).step_layer
+
+            def wrapped_r(layer: int, x: torch.Tensor, preds: torch.Tensor, *a, **kw):
+                x_out, w = orig_r(tr, layer, x, preds, *a, **kw)
+                self._record_router(layer, w)
+                return x_out, w
+
+            tr.step_layer = wrapped_r
+            self._wrapped = "step_layer"
+        else:
+            orig = type(tr).step_layer
+
+            def wrapped(layer: int, x: torch.Tensor, state: dict, *a, **kw):
+                self._seen.clear()
+                x_out, g = orig(tr, layer, x, state, *a, **kw)
+                self.gates[int(layer)] = float(g.reshape(g.shape[0], -1)[-1, 0])
+                sw = self._slot_weights(int(layer))
+                if sw is not None:
+                    self.slots[int(layer)] = [float(v) for v in sw[-1]]
+                return x_out, g
+
+            for name in ("slot_head", "slot_geom"):
+                mod = getattr(tr, name, None)
+                if isinstance(mod, nn.Module):
+                    self._handles.append(mod.register_forward_hook(self._capture(name)))
+            tr.step_layer = wrapped  # instance attribute shadows the class method
+            self._wrapped = "step_layer"
         return self
 
     def __exit__(self, *exc) -> None:
         for h in self._handles:
             h.remove()
         self._handles.clear()
-        if "step_layer" in self.tr.__dict__:
-            del self.tr.step_layer
-        self._active = False
+        if self._wrapped is not None and self._wrapped in self.tr.__dict__:
+            delattr(self.tr, self._wrapped)
+        self._wrapped = None
 
     def clear(self) -> None:
         self.gates.clear()
