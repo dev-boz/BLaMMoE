@@ -95,7 +95,7 @@
 </head>
 <body>
 <header>
-  <div class="logo"><span class="q">Qwen</span>o<span class="n">tron</span></div>
+  <div class="logo" id="logo"><span class="n">Nemo</span><span class="q">Qwen</span></div>
   <div class="sub" id="pairName">NemoQwen live · loading…</div>
   <div class="grow"></div>
   <span class="pill" id="statusPill"><span class="dot" id="statusDot"></span><span id="statusText">idle</span></span>
@@ -170,7 +170,7 @@
 // ---------------------------------------------------------------------------------------------
 const $ = (id) => document.getElementById(id);
 const S = {
-  info: null, models: {}, bridge: { layers: [], slots: [] },
+  info: null, models: {}, bridge: { layers: [], slots: [] }, gateEma: {},
   events: [], live: null, frozen: null, view: "pulse", follow: "b", mode: "merged",
   busy: false, abort: null, hover: null, selected: null, selTok: null,
   gen: { t0: 0, n: 0, gateSum: 0, gateN: 0 }, gScale: 0.05, lastDonorFresh: 0, layout: null,
@@ -195,7 +195,9 @@ async function boot() {
   S.models.d = makeModel("d", info.donor);
   S.models.r = makeModel("r", info.receiver);
   S.bridge = { layers: info.bridge.layers || [], slots: info.bridge.donor_layers || [] };
-  $("pairName").textContent = `${info.donor.model}  ⇄  ${info.receiver.model}` + (info.mock ? "   [mock]" : "");
+  const isQN = (info.donor.kind === "nemotron_h" && info.receiver.kind === "qwen3_moe");
+  $("logo").innerHTML = isQN ? `<span class="q">Qwen</span>o<span class="n">tron</span>` : `<span class="n">Nemo</span><span class="q">Qwen</span>`;
+  $("pairName").textContent = `${info.donor.model}  →  ${info.receiver.model}  (1-way)` + (info.mock ? "   [mock]" : "");
   $("arm").textContent = `${info.bridge.arm} · ${(info.bridge.n_params || 0).toLocaleString()} params`;
   $("statusDot").className = "dot" + (info.mock ? " mock" : "");
   try {
@@ -317,7 +319,7 @@ $("clear").onclick = async () => {
   await fetch("/api/clear", { method: "POST", body: "{}" });
   $("transcript").innerHTML = ""; S.events = []; S.live = null; unpin();
   for (const m of Object.values(S.models)) { m.pulse.fill(0); m.cum.fill(0); m.cur = null; recomputeCum(m); }
-  S.bridgeCur = null; S.gen = { t0: 0, n: 0, gateSum: 0, gateN: 0 };
+  S.bridgeCur = null; S.gateEma = {}; S.gen = { t0: 0, n: 0, gateSum: 0, gateN: 0 };
   $("ntok").textContent = "0"; $("tps").textContent = "–"; $("mgate").textContent = "–";
   $("empty").style.display = ""; updateStrip(null);
 };
@@ -433,6 +435,9 @@ function pulseEvent(ev) {
   if (ev.bridge) {
     const mx = Math.max(...Object.values(ev.bridge.gates_by_layer), 0);
     S.gScale = Math.max(0.02, Math.max(S.gScale * 0.98, mx * 1.15));
+    for (const [ls, g] of Object.entries(ev.bridge.gates_by_layer)) {
+      S.gateEma[ls] = S.gateEma[ls] == null ? g : (0.85 * S.gateEma[ls] + 0.15 * g);
+    }
   }
 }
 function setPulseFromEvent(ev) {
@@ -598,7 +603,8 @@ function bez(x0, y0, x1, y1, t) {
 
 function drawBridge(t) {
   const L = S.layout, b = S.bridgeCur, md = S.models.d, mr = S.models.r;
-  const x0 = L.arcL, x1 = L.arcR;
+  const x0 = L.arcL + 8, x1 = L.arcR;
+  const xBus = L.arcL;
   ctx.fillStyle = "#a78bfa"; ctx.font = "600 12px Inter, system-ui, sans-serif"; ctx.textBaseline = "alphabetic";
   ctx.fillText("Latent Translator", L.b.x + 14, 16);
   ctx.fillStyle = "#7d8b9b"; ctx.font = "11px ui-monospace, monospace";
@@ -612,11 +618,72 @@ function drawBridge(t) {
   for (const ys of slotY) for (const yr of recY) { if (ys == null || yr == null) continue;
     ctx.beginPath(); ctx.moveTo(x0, ys); ctx.bezierCurveTo(x0 + (x1 - x0) * .45, ys, x1 - (x1 - x0) * .45, yr, x1, yr); ctx.stroke(); }
   const flows = [];
+  const slotPull = S.bridge.slots.map(() => 0);
   if (b) {
     for (const [ls, g] of Object.entries(b.gates_by_layer)) {
       const ri = S.bridge.layers.indexOf(+ls); if (ri < 0 || recY[ri] == null) continue;
       const a = b.slot_weights_by_layer[ls] || S.bridge.slots.map(() => 1 / Math.max(1, S.bridge.slots.length));
-      a.forEach((w, k) => { if (slotY[k] != null) flows.push({ ys: slotY[k], yr: recY[ri], v: g * w, g, k, ri }); });
+      a.forEach((w, k) => {
+        if (slotY[k] != null) {
+          const v = g * w;
+          flows.push({ ys: slotY[k], yr: recY[ri], v, g, w, k, ri, rl: +ls });
+          slotPull[k] += v;
+        }
+      });
+    }
+  }
+  const totalPull = slotPull.reduce((s, v) => s + v, 0);
+  // True cumulative moe_cum collector bus (Σ Q0..Q_k): every donor layer j <= d_k feeds into tap k
+  if (b && totalPull > 0 && md.L > 0) {
+    const cumFeed = new Float32Array(md.L);
+    let maxRowActive = -1;
+    for (let i = 0; i < md.L; i++) {
+      const lj = md.layers[i];
+      let f = 0;
+      for (let k = 0; k < S.bridge.slots.length; k++) if (S.bridge.slots[k] >= lj) f += slotPull[k];
+      cumFeed[i] = f / totalPull;
+      if (cumFeed[i] > 0.05) maxRowActive = i;
+    }
+    if (maxRowActive >= 0) {
+      const yTop = rowY(md, 0), yBot = rowY(md, maxRowActive);
+      ctx.globalCompositeOperation = "lighter";
+      // tributary ticks from each contributing donor MoE layer into the cumulative spine
+      for (let i = 0; i <= maxRowActive; i++) {
+        const feed = cumFeed[i]; if (feed < 0.02) continue;
+        const yi = rowY(md, i), rec = md.cur && md.cur.layers ? md.cur.layers[String(md.layers[i])] : null;
+        const topW = rec && rec.weights && rec.weights.length ? Math.min(1, rec.weights[0] * md.k * 0.55) : 0.35;
+        const glow = feed * (0.35 + 0.65 * topW);
+        ctx.strokeStyle = `rgba(34,211,238,${0.14 + 0.55 * glow})`;
+        ctx.lineWidth = 0.8 + 1.4 * glow;
+        ctx.beginPath(); ctx.moveTo(L.d.x + L.d.w - 1, yi); ctx.lineTo(xBus, yi); ctx.stroke();
+      }
+      // vertical cumulative bus growing thicker as layers accumulate Q0 -> Q_tap
+      for (let i = 0; i < maxRowActive; i++) {
+        const yA = rowY(md, i), yB = rowY(md, i + 1);
+        const depthFrac = (i + 1) / Math.max(1, maxRowActive);
+        const feed = cumFeed[i];
+        ctx.strokeStyle = `rgba(34,211,238,${0.12 + 0.55 * depthFrac * feed})`;
+        ctx.lineWidth = 0.8 + 2.8 * depthFrac * feed;
+        ctx.beginPath(); ctx.moveTo(xBus, yA); ctx.lineTo(xBus, yB); ctx.stroke();
+      }
+      // animated cumulative collector packets cascading Q0 -> Q_tap into the bridge
+      const nPkt = 9;
+      for (let p = 0; p < nPkt; p++) {
+        const ph = ((t / 1000) * 0.55 + p / nPkt) % 1;
+        const py = yTop + (yBot - yTop) * ph;
+        ctx.fillStyle = `rgba(125,245,255,${0.25 + 0.65 * ph})`;
+        ctx.beginPath(); ctx.arc(xBus, py, 1.0 + 1.4 * ph, 0, 2 * Math.PI); ctx.fill();
+      }
+      // short bridge entry connector from spine to each active tap anchor
+      for (let k = 0; k < S.bridge.slots.length; k++) {
+        if (slotY[k] == null) continue;
+        const share = slotPull[k] / totalPull;
+        if (share < 0.005) continue;
+        ctx.strokeStyle = `rgba(34,211,238,${0.25 + 0.75 * Math.sqrt(share)})`;
+        ctx.lineWidth = 1.0 + 3.2 * share;
+        ctx.beginPath(); ctx.moveTo(xBus, slotY[k]); ctx.lineTo(x0, slotY[k]); ctx.stroke();
+      }
+      ctx.globalCompositeOperation = "source-over";
     }
   }
   const vmax = Math.max(1e-9, ...flows.map((f) => f.v));
@@ -624,44 +691,67 @@ function drawBridge(t) {
   ctx.globalCompositeOperation = "lighter";
   for (const f of flows) {
     const rel = f.v / vmax, abs = Math.min(1, f.g / S.gScale);
-    if (rel < 0.03) continue;
+    if (rel < 0.003) continue;
+    // log-boost very small secondary taps so non-dominant slots remain faintly legible while keeping dominant arcs brightest
+    const vis = rel >= 0.03 ? rel : 0.08 * Math.log1p(rel * 30) / Math.log1p(0.9);
+    const ema = S.gateEma[f.rl] || f.g;
+    const surge = Math.max(0, Math.min(1, (f.g - ema) / Math.max(0.005, ema * 0.6)));
     const grad = ctx.createLinearGradient(x0, 0, x1, 0);
-    grad.addColorStop(0, `rgba(34,211,238,${0.12 + 0.6 * rel * abs})`);
-    grad.addColorStop(0.5, `rgba(167,139,250,${0.15 + 0.7 * rel * abs})`);
-    grad.addColorStop(1, `rgba(232,121,249,${0.12 + 0.6 * rel * abs})`);
-    ctx.strokeStyle = grad; ctx.lineWidth = 0.6 + 6.5 * rel;
+    grad.addColorStop(0, `rgba(34,211,238,${0.08 + 0.62 * vis * abs})`);
+    grad.addColorStop(0.5, surge > 0.25 ? `rgba(52,211,153,${0.16 + 0.72 * vis * abs})` : `rgba(167,139,250,${0.12 + 0.72 * vis * abs})`);
+    grad.addColorStop(1, `rgba(232,121,249,${0.08 + 0.62 * vis * abs})`);
+    ctx.strokeStyle = grad; ctx.lineWidth = 0.5 + 6.5 * vis;
     ctx.beginPath(); ctx.moveTo(x0, f.ys); ctx.bezierCurveTo(x0 + (x1 - x0) * .45, f.ys, x1 - (x1 - x0) * .45, f.yr, x1, f.yr); ctx.stroke();
   }
-  // particles along the strongest arcs
-  const top = flows.slice(-36);
+  // particles along the strongest arcs (plus faint tracers on secondary slots)
+  const top = flows.slice(-42);
   for (const f of top) {
-    const rel = f.v / vmax; if (rel < 0.15) continue;
+    const rel = f.v / vmax; if (rel < 0.08) continue;
     const n = 1 + Math.round(2 * rel);
     for (let j = 0; j < n; j++) {
       const ph = ((t / 1000) * (0.35 + 0.5 * rel) + j / n + f.k * 0.13 + f.ri * 0.07) % 1;
       const [px, py] = bez(x0, f.ys, x1, f.yr, ph);
-      ctx.fillStyle = `rgba(230,220,255,${0.35 + 0.6 * rel})`;
-      ctx.beginPath(); ctx.arc(px, py, 1.2 + 1.6 * rel, 0, 2 * Math.PI); ctx.fill();
+      ctx.fillStyle = `rgba(230,220,255,${0.30 + 0.65 * rel})`;
+      ctx.beginPath(); ctx.arc(px, py, 1.1 + 1.6 * rel, 0, 2 * Math.PI); ctx.fill();
     }
   }
   ctx.globalCompositeOperation = "source-over";
-  // anchors
-  for (const ys of slotY) if (ys != null) { ctx.fillStyle = "#22d3ee"; ctx.beginPath(); ctx.arc(x0, ys, 2.4, 0, 2 * Math.PI); ctx.fill(); }
-  // gate bars (absolute, auto-scaled), growing left from the receiver matrix
+  // anchors + cumulative tap label on dominant donor slot
+  let domK = -1, domShare = 0;
+  for (let k = 0; k < S.bridge.slots.length; k++) {
+    const ys = slotY[k]; if (ys == null) continue;
+    const share = totalPull > 0 ? slotPull[k] / totalPull : 0;
+    if (share > domShare) { domShare = share; domK = k; }
+    ctx.fillStyle = share > 0.1 ? "#67e8f9" : "#22d3ee";
+    ctx.beginPath(); ctx.arc(x0, ys, 2.2 + 2.2 * Math.sqrt(share), 0, 2 * Math.PI); ctx.fill();
+  }
+  if (domK >= 0 && slotY[domK] != null && domShare > 0.15) {
+    const dl = S.bridge.slots[domK];
+    ctx.fillStyle = "rgba(103,232,249,0.9)"; ctx.font = "9px ui-monospace, monospace"; ctx.textBaseline = "middle";
+    ctx.fillText(`Σ0–${dl} (${Math.round(domShare * 100)}%)`, x0 + 6, slotY[domK] + 10);
+  }
+  // gate bars (absolute, auto-scaled), growing left from the receiver matrix, highlighting gate surges
   const gx1 = L.r.mx - 5, gw = L.gateW;
   ctx.font = "9px ui-monospace, monospace"; ctx.textBaseline = "middle";
   const rowH = (L.bottom - L.top) / mr.L;
+  let peakL = null, peakG = 0;
   S.bridge.layers.forEach((l, ri) => {
     const y = recY[ri]; if (y == null) return;
     const g = b && b.gates_by_layer[String(l)] != null ? b.gates_by_layer[String(l)] : 0;
+    if (g > peakG) { peakG = g; peakL = l; }
+    const ema = S.gateEma[l] || g;
+    const surge = Math.max(0, Math.min(1, (g - ema) / Math.max(0.005, ema * 0.5)));
     const len = Math.min(1, g / S.gScale) * gw;
     ctx.fillStyle = "rgba(167,139,250,0.10)"; ctx.fillRect(gx1 - gw, y - Math.max(1.5, rowH * 0.3), gw, Math.max(3, rowH * 0.6));
-    ctx.fillStyle = `rgba(196,181,253,${0.5 + 0.5 * Math.min(1, g / S.gScale)})`;
+    ctx.fillStyle = surge > 0.25
+      ? `rgba(52,211,153,${0.55 + 0.45 * surge})`
+      : `rgba(196,181,253,${0.5 + 0.5 * Math.min(1, g / S.gScale)})`;
     ctx.fillRect(gx1 - len, y - Math.max(1.5, rowH * 0.3), len, Math.max(3, rowH * 0.6));
-    ctx.fillStyle = "#e9d5ff"; ctx.beginPath(); ctx.arc(x1, y, 2.2, 0, 2 * Math.PI); ctx.fill();
+    ctx.fillStyle = surge > 0.25 ? "#6ee7b7" : "#e9d5ff"; ctx.beginPath(); ctx.arc(x1, y, 2.2 + 0.8 * surge, 0, 2 * Math.PI); ctx.fill();
   });
   ctx.fillStyle = "#56636f"; ctx.textAlign = "right"; ctx.textBaseline = "middle"; ctx.font = "10px ui-monospace, monospace";
-  ctx.fillText(`gate 0–${S.gScale.toFixed(3)}`, gx1, L.bottom + 10); ctx.textAlign = "left";
+  ctx.fillText(peakL != null ? `peak N${peakL} ${peakG.toFixed(3)} · max ${S.gScale.toFixed(3)}` : `gate 0–${S.gScale.toFixed(3)}`, gx1, L.bottom + 10);
+  ctx.textAlign = "left";
   // donor confidence meter + freshness light
   const ev = S.frozen || S.live, conf = ev && ev.donor ? ev.donor.conf : null;
   const cx = L.b.x + 14, cy = L.bottom + 24, cw = L.b.w - 28;
