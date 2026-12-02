@@ -111,14 +111,14 @@ def check_gpus(names: dict[int, str], gpu_q: int, gpu_n: int, required: str = RE
 
 
 def check_bridge_fits(B: BridgeSide, receiver, donor) -> None:
-    """Refuse a bridge whose layers / widths do not match the loaded receiver and donor."""
+    """Refuse a bridge whose layers / widths do not fit the loaded receiver and donor."""
     layers = B.layers
     d_in = next(iter(B.W_eff.values())).shape[1] if B.W_eff else getattr(B.module, "d_donor", None)
     d_out = getattr(B.module, "d_reader", None) or (next(iter(B.W_eff.values())).shape[2] if B.W_eff else None)
-    if sorted(receiver.moe) != layers or (d_out is not None and receiver.d_model != d_out):
+    if not layers or not set(layers) <= set(receiver.moe) or (d_out is not None and receiver.d_model != d_out):
         raise SystemExit(f"{B.direction} receiver MoE layers {sorted(receiver.moe)} / d={receiver.d_model} do not "
-                         f"match the checkpoint {layers} / d={d_out}")
-    if not set(B.donor_layers) <= set(donor.moe) or (d_in is not None and donor.d_model != d_in):
+                         f"fit the checkpoint {layers} / d={d_out}")
+    if not B.donor_layers or not set(B.donor_layers) <= set(donor.moe) or (d_in is not None and donor.d_model != d_in):
         raise SystemExit(f"{B.direction} donor layers {B.donor_layers} / d={d_in} do not fit the donor "
                          f"({len(donor.moe)} MoE layers, d={donor.d_model})")
 

@@ -1497,6 +1497,19 @@ def test_launcher_direction_args_and_bridge_fit(tiny_bi, tiny_bi_rt):
         nc.check_bridge_fits(qn, Q, N)
         with pytest.raises(SystemExit):
             nc.check_bridge_fits(nq, Q, N)
+    # Real 30B qn checkpoints inject into Qwen3's 24 odd MoE layers (subset of all 48 MoE layers).
+    from types import SimpleNamespace
+    fake_q30 = SimpleNamespace(moe={i: None for i in range(48)}, d_model=2048)
+    fake_n30 = SimpleNamespace(moe={i: None for i in E.MOCK_READER_LAYERS}, d_model=2688)
+    fake_qn = E.BridgeSide(direction="qn", arm="M_geom",
+                           module=SimpleNamespace(layers=list(range(1, 48, 2)), d_reader=2048, d_donor=2688, begin_pass=None),
+                           donor_layers=[1, 6, 13, 20, 27, 34, 40, 45, 51], stats=None)
+    nc.check_bridge_fits(fake_qn, fake_q30, fake_n30)
+    bad_qn = E.BridgeSide(direction="qn", arm="M_geom",
+                          module=SimpleNamespace(layers=[1, 99], d_reader=2048, d_donor=2688, begin_pass=None),
+                          donor_layers=[1, 6], stats=None)
+    with pytest.raises(SystemExit):
+        nc.check_bridge_fits(bad_qn, fake_q30, fake_n30)
 
 
 def test_html_direction_controls_and_structural_xss(tmp_path):
