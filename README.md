@@ -4,31 +4,66 @@
 
 **Make MoE experts from different models talk to each other.**
 
-Take two mixture-of-experts language models that were trained separately and work fine on their own. Freeze them both. Then train a translator that reads one model's expert activations as it runs and feeds what it reads into the other model, both ways, a token at a time. If it works, each model can draw on the other's experts where its own are weak, and two existing models become a different one without retraining either.
+Take two mixture-of-experts language models that were trained separately by different labs, with different architectures and different tokenizers, and work fine on their own. Freeze them both. Then train a small latent translator that reads one model's routed expert activations as it runs and feeds what it reads into the other model, both ways, a token at a time. If it works, each model can draw on the other's experts where its own are weak, and two existing models become a different one without retraining either.
 
 What I'm after:
 
-- Off-the-shelf models stay as they are, and each still works fine alone.
-- The translator allows, and ideally encourages, free expert-to-expert transfer in the middle of the models, not just one model handing the other its last layer.
-- The aim is a different model, not necessarily a better one.
+- Off-the-shelf models stay frozen as they are, and each still works fine alone.
+- Transfer goes through the **routed** MoE experts inside the models (never a shared expert or output-level text relay), strictly prefix-honest (core toy and pilot cross-model buses are float64-audited so neither model can peek at text it hasn't reached yet, and newer live/persistent/RL paths are covered by CPU causality unit tests).
+- The aim is proving real cross-model expert sharing — and understanding honestly where it works and where it doesn't — rather than chasing benchmark hype.
 
-So far it's all toy MoEs: a code-heavy model and a prose-heavy one, with the same tokenizer or with different ones. Every trained translator has to pass a float64 leak audit, so neither model can peek at text it hasn't reached yet. Where it stands:
+## Where it stands (2026-12-03)
 
-- Two-way transfer works. Each model takes its weak domain from the other, both at once.
-- Left to itself, the translator uses the latest layer it's offered. With the last layer offered, that turns into a swap of last layers, and each model comes to depend on the other. Without the last layer it gets about half the gain with a small fraction of the dependence. That's the best shape so far.
-- Between models with different tokenizers, only a little gets across. Crossing tokenizers is the main gap.
+After finishing the toy MoE programme (summary links below), the project moved up to a real 30B↔30B pair from separate labs, both frozen in true 4-bit quantization: **`Qwen3-30B-A3B-Base`** (48 MoE layers × 128 experts, top-8) and **`Nemotron-3-Nano-30B-A3B-Base`** (52-block Mamba2 + attention + 23 MoE layers × 128 experts, top-6; shared expert explicitly subtracted so only routed experts cross the bridge).
 
-The next step up is a small real-MoE pilot. [`docs/HANDOFF.md`](docs/HANDOFF.md) has the current state and next steps.
+Language-modeling evaluations below use held-out sealed sets with document/source-cluster 95% bootstrap CIs and matched controls (constant donor, domain-mean donor, wrong-document donor); the verifiable math RL run uses paired problem-level bootstrap CIs.
+
+### 1. Bidirectional 5-domain routed-MoE sharing on natural text (`sealed_v2`, 4,500 tokens)
+- **Qwen3 → Nemotron (`Q → N`, 23 receiver MoE layers, 3 seeds):**
+  - Pure-geometric `LatentDecisionTransformer` (`geom_only=True`, no learned raw 2048/2688 projections) eliminates wrong-donor memorization across a 42× size range:
+    - `XXS` (28.8k params): **`-0.02082 [-0.02919, -0.01300]` bits/token** (`3/5` domains CI < 0: `zh -0.0435*`, `maths -0.0228*`, `code -0.0213*`), wrong-donor **`-0.00054`** (no harm), `DEF_SHIFT = 3/3`, partner-wrong adoption **`+3.97%`**.
+    - `L_geom` (1.20M params): **`-0.02102 [-0.03085, -0.01145]` b/t**, wrong-donor **`-0.00189`**, `DEF_SHIFT = 3/3`, partner-wrong adoption **`+4.40%`**.
+    - 50/50 in-backbone convex residual blend (`Dual50`: `XXS` + `L_geom` in one forward pass, evaluated on the exact same `lt.eval_translators` path as `XXS` `-0.01886*` and `L_geom` `-0.01877*`, `base=2.48083`): **`-0.01983 [-0.02865, -0.01097]` b/t** (`3/5` domains CI < 0: `code -0.0217*`, `maths -0.0235*`, `zh -0.0375*`; `wr = +0.00035 [-0.00330, +0.00372]`), edging out both on `3/3` seeds while paired 95% CIs still cross zero (`-0.00097 [-0.00320, +0.00123]` vs `XXS`, `-0.00106 [-0.00299, +0.00085]` vs `L_geom`). Naive additive summing (`DualAdd`) hurts significantly relative to `XXS` (`+0.03127 [+0.01599, +0.05019]`; vs base `+0.01241 [-0.00765, +0.03514]`, crosses zero).
+    - Direct-confidence vertical GRU router (`vgru_vertical`, 37k): **`-0.0231 [-0.0325, -0.0142]` b/t** (`12/12` wins; clean CE tie with `XXS`/`L_geom`, while `XXS`/`L_geom` are strictly safer under wrong-donor perturbation by `-0.0117*` to `-0.0131*`).
+- **Nemotron → Qwen3 (`N → Q`, 24 odd Qwen MoE layers, routed-only):** smaller but real — `indep_conf_fixed` **`-0.00938*`**, `vgru_vertical` **`-0.00862*`**; pure-geometric 1-seed `M_geom` **`-0.00446 [-0.00780, -0.00077]`** (`5/5` domains negative, `DEF=False`; `XXS` `-0.00326` is `DEF=True`).
+- **Honest limit on ordinary LM perplexity:** On naturalistic text, an output-level gated mixture of the two solo models (`SoloPoE_gate`) still beats internal latent fusion (`add_poe_real − add_poe_const = -0.00026 [-0.00372, +0.00287]`, clean null).
+
+### 2. Super-additivity beyond output ensembles: 5-world 30B↔30B split composition
+To test where internal latent translation beats *every* output ensemble (`SoloPoE_gate`, `LateFusion_OracleBridge`), Donor A (`Qwen3-30B`) memorizes private codenames (zero access to table `G_B`) and Receiver B (`Nemotron-30B`) memorizes a private random 26-way table `G_B` strictly in its upper layers `L43..51` (zero access to codenames). Translators align Donor A to Receiver B strictly on `108` bridge pairs (zero `G_B`, zero held-out bridges, zero text at inference), tested across **5 independent worlds (`w=42, 101, 202, 303, 404` — 120 unseen bridges, 1,920 unseen queries; chance `3.85%`, uniform CE `4.700` bits)**:
+- **Output ensembles stay at chance:** `SoloPoE_gate` `5.02%`, `LateFusion_OracleBridge` `3.08%`, `WrongDonor` `3.42%–3.49%`, `PreLoRA_L39` `4.58%`, capacity-matched task-only E2E (`w101..404`) `2.90%`.
+- **Self-contained routed-only Latent Transformer beats deterministic linear ridge on `5/5` worlds:**
+  - `LatentTF_L_RoutedOnly` (5.58M, 6L): **`21.30% ± 3.34%`**, calibrated CE **`3.970`** (`+3.44 pp, t=+7.11; -0.158 cal bits, t=-9.64, 5/5` vs linear `WP4_RoutedExpertsOnly`).
+  - `LatentTF_M_RoutedOnly` (1.76M, 4L): **`21.11% ± 3.74%`**, `cal_CE = 3.980` (`+17.59 pp, t=+9.57, 4/4` vs capacity-matched task-only E2E).
+- **Routed-expert channel decomposition (`5/5` worlds):** Reading ONLY Qwen3's frozen unmodified routed experts (`WP4_RoutedExpertsOnly`: **`17.86% ± 3.65%`**, `cal_CE = 4.128`) recovers **`94.4%`** (mean of world ratios; `94.0%` ratio of pooled means) of `WP4_Combined` (`19.01% ± 4.18%`) and beats reading dense adapter deltas alone (`8.28% ± 1.45%`) by **`+9.58 pp` (`t=+7.00, 5/5`)**. *(Caveats: separate ridge fits; frozen `L41..47` experts read a stream modified by earlier adapters; a trivial text relay scores ~100%, so latent transfer recovers ~21% of the text-relay ceiling.)*
+
+### 3. Why the translator focuses on deep pre-vocab layers (`moe_band` vs `moe_cum`)
+When offered 9 cumulative prefix sums (`moe_cum`), `L_geom` puts `99.1%` of its attention on `Q41` (right before Qwen's final 6 vocab-specialization layers). Replacing `moe_cum` with 9 **strictly disjoint, non-overlapping depth bands (`moe_band`)** shows why (3 seeds each way, `sealed_v2`; paired and $R^2$ tables persisted by `scripts/analyze_overnight_r7.py`):
+- Linear representation alignment ($R^2$, `band_ridge_r2_table.json`) *is* depth-matched (`N1–3 → Q0–1`, `N6–27 → Q2–7`, `N29–47 → Q36–41`).
+- Yet under end-to-end next-token CE, both `XXS` (`92.3%`) and `L_geom` (`92.4%`) **still** route almost all 23 Nemotron layers to the single disjoint deep pre-vocab band **`Q36–41`**, recovering **`~80%`** of full-depth `moe_cum` transfer (`XXS -0.01664 [-0.02410, -0.00918]`, exact paired vs `moe_cum` in `paired_band_vs_cum_3s.json` (`base_max_abs_diff = 0.0`): `+0.00418 [+0.00035, +0.00790]`; `L_geom -0.01641 [-0.02397, -0.00857]`, `DEF=3/3`). On `N → Q`, all 24 Qwen layers similarly focus on Nemotron's two adjacent deep pre-vocab bands (`N28–34` `38.0%` + `N35–40` `55.3%` = `93.3%` combined for `L_geom`; `N35–40` `51.9%` for `XXS`), while splitting `moe_cum` drops `N → Q` pure-geometric gain to a null (`L_geom -0.00184 [-0.00494, +0.00130]`, `XXS -0.00157 [-0.00489, +0.00202]`).
+- **Takeaway:** Early receiver layers already know early lexical features; next-token CE rewards novel pre-vocab semantic information, and `moe_cum` adds the remaining ~20% by carrying `Q0..Q35` inside that winning slot.
+
+### 4. Multi-token persistent-state training & verifiable translator GRPO RL
+- **Multi-token persistent training (`scripts/pilot_multitoken_persist.py`, 3 seeds, `150` sealed windows × `24` consecutive tokens = `3,600` tokens):**
+  - *Alignment caveat:* To batch cleanly across 24 consecutive tokens, spans use closed-end full-window donor alignment (which can lag live chat's prefix re-tokenization), so `SinglePos_*` is evaluated out-of-distribution on both persistence and donor alignment.
+  - Pooled across all 3,600 persistent tokens, `SinglePos_XXS` stays positive (**`-0.01459 [-0.02478, -0.00507]`** b/t, `wr = +0.00213 [-0.00364, +0.00803]`), `Persist_XXS_FT` achieves **`-0.01494 [-0.02412, -0.00638]`** (pooled tie with `SinglePos_XXS`: `-0.00035 [-0.00329, +0.00209]`; beats wrong donor by **`-0.01764*`**, while `vs_dm = -0.00664 [-0.01415, +0.00112]` crosses zero), and training persistently from scratch (`Persist_XXS_Scratch`, 350 steps) reaches **`-0.00813 [-0.01443, -0.00208]`**, strictly beating the matched scratch constant-donor control (`Persist_Const +0.00008 [-0.00412, +0.00403]`) by **`-0.00822 [-0.01266, -0.00361]`** (`wr = +0.00098 [-0.00405, +0.00551]`).
+  - Descriptively by token offset (point estimates; 4-token bucket cluster CIs in `multitoken_persist_offset_ci.json` cross zero and there is no single-position-at-`t` control): `SinglePos_XXS` moves from `t0–3 = -0.0140` to `t20–23 = -0.0043`, `Persist_XXS_FT` from `-0.0156` to `-0.0081` (late difference `-0.00379 [-0.01633, +0.00440]`), and `Persist_XXS_Scratch` shows no net endpoint decay (`t0–3 = -0.0055`, non-monotonic midpoint `t8–15 = -0.0027`, `t20–23 = -0.0062`).
+- **Verifiable multi-token translator GRPO RL (`scripts/pilot_translator_rl.py`, Chinese-worded 2-step arithmetic, 1 seed, `n_train=128 / n_val=48 / n_seal=96`, `steps=64, group_size=6`, exact on-policy `temperature=0.80, top_p=1.0`, paired problem-level bootstrap CIs):**
+  - Despite a `+20.8 pp` solo donor advantage (`Qwen3_solo 78.1%` vs `Nemotron_solo 57.3%`), exact-on-policy GRPO (`31` non-skipped updates for `GRPO_Real`, `35` for `GRPO_Const`) never surpassed step-0 `Init_XXS` on `val` (`best_step=0`, `62.5%` vs `58.3%`), yielding a **clean null** on `sealed_test`: `GRPO_Real = 57.3%` (`+0.00% [-5.21%, +5.21%]` vs solo; `+0.00%` vs `Init_XXS 57.3%`; `+1.04% [-4.17%, +6.25%]` vs `GRPO_Const 56.2%`; `-1.04% [-5.21%, +3.12%]` vs `GRPO_Real_wr 58.3%`). A natural hypothesis for future work is that flipping exact discrete arithmetic answers requires larger RL budgets or unfreezing/replacing the frozen general-purpose WP4 ridge projections (here `XXS` injects `g · (p_mix − x)` at `g ≈ 0.025`).
+
+### 5. Live Dual-GPU Bidirectional Chat & Real-Time Expert Visualizer
+`scripts/nemoqwen_chat.py` and `blammoe/chat/` serve a live browser UI running both frozen 30B models simultaneously across two 65 GB GPUs in **`nq` (NemoQwen)**, **`qn` (Qwenotron)**, or simultaneous **`bi` (Q ⇄ N)** mode (with `confidence` or `alternate` speaker policies, per-speaker token coloring, live 48×128 + 23×128 top-k routed expert heatmaps, and `moe_cum` / disjoint `moe_band` flow-arc visualization).
+
+Full technical logs, caveats, and independent dual-model audits are in [`docs/HANDOFF.md`](docs/HANDOFF.md).
 
 ## Where it started
 
 The first idea was the one at the top: let the native experts inside off-the-shelf MoEs talk to each other through a shared latent bus, so two models' experts become one big addressable pool (say 128 from one and 64 from another, 192 in all), with a learned Latent Attention Model doing the bridging. The original idea doc, with the prior art and the risks as I saw them then, is [`docs/idea-and-prior-art.md`](docs/idea-and-prior-art.md).
 
-After review I narrowed it. The Phase 1 spec asked a sharper question, the Micro-Alignment Problem: can fine-grained MoE experts from independently trained checkpoints be aligned into a shared cross-model latent space without catastrophic interference? It scoped Phase 1 to non-destructive transmission of a single expert's own output between two models, with router training, task gains and more than two models left for later. The toy programme showed that much can be done (an expert's output carried across without breaking either model), and then went back to the broader goal above.
+After review I narrowed it. The Phase 1 spec asked a sharper question, the Micro-Alignment Problem: can fine-grained MoE experts from independently trained checkpoints be aligned into a shared cross-model latent space without catastrophic interference? The toy programme showed that much can be done (an expert's output carried across without breaking either model), and then scaled to the frozen 30B↔30B pair above.
 
 - Full experimental spec: [`blammoe-spec-and-bibliography-v4.md`](blammoe-spec-and-bibliography-v4.md)
 - Bibliography verification: [`verification_report.md`](verification_report.md)
-- **Work breakdown (start here to build): [`docs/workplan.md`](docs/workplan.md)**
+- Work breakdown: [`docs/workplan.md`](docs/workplan.md)
 - Design & data flow: [`docs/architecture.md`](docs/architecture.md)
 - Spec-jargon → code map: [`docs/glossary.md`](docs/glossary.md)
 - Concrete model choices: [`docs/model-selection.md`](docs/model-selection.md)
@@ -44,95 +79,72 @@ BLaMMoE comes at that from the other side:
 
 | | Weight-space programming | BLaMMoE |
 |---|---|---|
-| What gets read | Weights, as text | Expert activations, live, a token at a time |
-| Who reads | A frontier LLM, prompted | A small translator, trained |
+| What gets read | Weights, as text | Routed expert activations, live, a token at a time |
+| Who reads | A frontier LLM, prompted | A small latent translator, trained |
 | The models | One, edited | Two, frozen, run together |
 | How a skill moves | Graft it in (future work) | Each model draws on the other's experts as they run |
 
-They also found that "editing weights could remove an obstacle that hid an ability, but it could not add an ability the model lacked". That's the gap BLaMMoE aims at. In the toy runs a code-heavy model gets prose it doesn't have from a prose-heavy partner, and neither model changes. Across different architectures and tokenizers it's still weak (see "Where it stands" above), so that's the part to watch. I think the two approaches could fit together: a model that reads weights could choose which experts to connect, and a working bridge could show which circuits are worth grafting.
-
-Earlier prior art (Mixture of Thoughts, Symphony-MoE, GraphMoE, vec2vec and others) is in [`docs/idea-and-prior-art.md`](docs/idea-and-prior-art.md).
+They also found that "editing weights could remove an obstacle that hid an ability, but it could not add an ability the model lacked". That's the gap BLaMMoE aims at — demonstrated directly in our 5-world 30B↔30B split-composition experiment where neither frozen model can solve the two-hop query alone or via any output ensemble, yet a routed-only latent translator transfers private knowledge across different architectures and tokenizers. Earlier prior art (Mixture of Thoughts, Symphony-MoE, GraphMoE, vec2vec and others) is in [`docs/idea-and-prior-art.md`](docs/idea-and-prior-art.md).
 
 ## Repo layout
 
 ```
-blammoe/            importable package (only tested modules exist — no empty stubs)
-  config.py         experiment config + YAML loader            [built]
-  models/registry.py concrete checkpoint specs (VERIFY tags)   [built]
-  hooks.py          expert-FFN capture primitive (WP1)         [built]
-  align/            Procrustes / lstsq / ridge fitters (WP4)   [built]
-  metrics/          CKA + mutual k-NN + residual battery (WP5) [built]
-  data/pooling.py   char-span pooling for tokenizer mismatch   [built]
-  adapters/         Tx/Rx tanh-gated cross-attention (WP6)     [built]
-  toy/              toy MoE pair + transmission POC (WP-T)     [built]
-configs/            one YAML per rung
-docs/               work plan + design docs (agent hand-off)
+blammoe/            importable package (only tested modules exist)
+  config.py         experiment config + YAML loader
+  models/           HF 4-bit loader, grouped Triton unpack, HFStack / HFFusedPair, MoE recorder
+  align/            Procrustes / lstsq / ridge fitters (WP4)
+  metrics/          CKA + mutual k-NN + residual battery (WP5)
+  data/pooling.py   char-span pooling for tokenizer mismatch
+  adapters/         Tx/Rx tanh-gated cross-attention (WP6)
+  pilot/            30B pilot: Rule-7 causal views, WP4 midprobe, routers, LatentDecisionTransformer,
+                    live persistent generation, exact cross-tokenizer PoE
+  chat/             live bidirectional NemoQwen / Qwenotron engine, stdlib HTTP+SSE server, web UI
+  toy/              toy MoE pair, leak audits, and split-composition two-hop benchmark
+configs/            experiment YAMLs (incl. configs/pilot_qn.yaml)
+docs/               handoff log, design docs, and toy write-ups
 papers/             source papers as markdown, local only (see below)
-scripts/            one-off utilities (e.g. download_papers.py)
-tests/              pytest — every built module has a test here
-data/  results/     git-ignored; activations & experiment outputs
+scripts/            30B training, evaluation, split-composition, persistent/RL, and live chat scripts
+tests/              CPU pytest suite (no GPU needed)
+data/  results/     git-ignored; activations, checkpoints, & experiment outputs
 ```
 
 ## Quickstart
 
-The code is device-agnostic: everything runs on CPU, and on CUDA when there is a GPU. The toy runs in the write-ups each take minutes per translator on one data-centre-class GPU. The float64 leak audits run on CPU.
+All unit tests, leak audits, and the mock/tiny live-chat UI run on CPU. The 30B runs use two 65 GB GPUs (or one 65 GB GPU with `--allow-same-gpu` for 4-bit inference).
 
 ```bash
-# CPU-only (tests, the CPU diagnostics, the audits)
-uv venv --python 3.14 .venv
-uv pip install --python .venv --index-url https://download.pytorch.org/whl/cpu torch
-uv pip install --python .venv pytest pyyaml numpy
-CUDA_VISIBLE_DEVICES="" PYTHONPATH=. .venv/bin/python -m pytest -q
+# CPU-only tests (mock/tiny chat UI, Rule-7 causality, toy & pilot unit tests)
+CUDA_VISIBLE_DEVICES="" PYTHONPATH=.:scripts .venv/bin/python -m pytest -q
 
-# Full stack (CUDA torch, transformers, datasets)
-uv venv && uv pip install -e ".[dev]"
+# Live chat UI on CPU (no models needed — synthetic full-size 48x128 + 23x128 telemetry)
+CUDA_VISIBLE_DEVICES="" PYTHONPATH=.:scripts .venv/bin/python scripts/nemoqwen_chat.py --mock --direction bi
+
+# Live 30B bidirectional chat (Qwen3-30B on GPU 0 + Nemotron-30B on GPU 1, moe_cum bridges)
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+  HF_HOME=/media/boz/Data/blammoe/hf_cache PYTHONPATH=.:scripts .venv/bin/python -u \
+  scripts/nemoqwen_chat.py --config configs/pilot_qn.yaml --direction bi --arm L_geom --arm-qn M_geom \
+  --gpu-q 0 --gpu-n 1 --port 8765
+
+# Live 30B bidirectional chat with disjoint depth-band (moe_band) bridges
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+  HF_HOME=/media/boz/Data/blammoe/hf_cache PYTHONPATH=.:scripts .venv/bin/python -u \
+  scripts/nemoqwen_chat.py --config configs/pilot_qn.yaml --direction bi \
+  --arm L_geom --ckpt-file latent_dt_scale_band3s_ckpt.pt \
+  --arm-qn L_geom --ckpt-file-qn latent_dt_scale_band3s_qn_ckpt.pt \
+  --gpu-q 0 --gpu-n 1 --port 8765
 ```
 
-Each results doc ends with a Reproduce section with the exact commands. The toy runs need the source papers in `papers/` (see below).
+## Status & History
 
-## Status
+**Start with [`docs/HANDOFF.md`](docs/HANDOFF.md)** for the full verified 30B results, independent Codex/Opus audit history, and reproduction commands.
 
-**Start with [`docs/HANDOFF.md`](docs/HANDOFF.md)**: current state, how to reproduce,
-next steps.
-
-Built and tested (`pytest` green, 119 tests): config loader, model registry,
-expert-capture hook, alignment fitters (WP4), metric battery + Rung-1 gate (WP5),
-char-span pooling (WP2), Tx/Rx gated cross-attention adapters (WP6), device selection,
-bootstrap statistics, a hardware probe, and a toy end-to-end programme:
-
-- One-way expert transmission between two different toy MoEs:
-  [`docs/toy-poc-results.md`](docs/toy-poc-results.md).
-- Two-way lockstep fusion with translator-chosen experts, a tokenizer-leak audit and
-  leak-proof results: [`docs/toy-fusion-results.md`](docs/toy-fusion-results.md).
-- **Current numbers:** the seed sweep (3 cross-family + 3 same-design pairs, CIs, causal
-  expert attribution): [`docs/toy-sweep-results.md`](docs/toy-sweep-results.md).
-- Complementary models (code-heavy A, prose-heavy B, translator trained on ordinary text only,
-  same-domain control partners): [`docs/toy-complement-results.md`](docs/toy-complement-results.md).
-- The allow/force dial, part 1 (a growing share of forced recall on the complementary models):
-  [`docs/toy-dial-results.md`](docs/toy-dial-results.md).
-- The dial, part 2 (the partner-win reward, and the force dial with fair answer weighting):
-  [`docs/toy-dial2-results.md`](docs/toy-dial2-results.md).
-- "Different, not better" and why A never gets prose (CPU diagnostics on the trained translators):
-  [`docs/toy-different-results.md`](docs/toy-different-results.md).
-- A with a prose-heavy char partner (same architecture as A): the expert-bus gap is not the tokenizer:
-  [`docs/toy-char-pair-results.md`](docs/toy-char-pair-results.md).
-- Outside review (Codex gpt-6-astra) of the char-pair result, and the attraction / wrong-partner split of "toward":
-  [`docs/review-2026-10-31.md`](docs/review-2026-10-31.md).
-- Controls for the char pair (new translator seed, swapped slots, a partner from another init): the one-way pattern holds:
-  [`docs/toy-char-ctrl-results.md`](docs/toy-char-ctrl-results.md).
-- Which channel carries prose into A: the MoE-sum signal and the residual stream do (2 seeds of 3), the per-expert bus doesn't:
-  [`docs/toy-char-channel-results.md`](docs/toy-char-channel-results.md).
-- Start A's gates open: prose goes into A through the expert bus after all (the one-way pattern was the zero gate start):
-  [`docs/toy-char-gate-results.md`](docs/toy-char-gate-results.md).
-- After the gate start: A reads A''s last layer as a set; without the last link it gets half the prose with a fifth of the dependence; from BPE B it gets only a little:
-  [`docs/toy-char-gate2-results.md`](docs/toy-char-gate2-results.md).
-- Both sides open: two-way transfer at once; on links 0-2 it keeps half the gain with little partner dependence; A-B unchanged:
-  [`docs/toy-char-gate3-results.md`](docs/toy-char-gate3-results.md).
-- Links 0-2 both open holds at a second translator seed and with other-init partners; with links 0-1 only, A gets no prose; link dropout cuts dependence but doesn't spread A's prose off the latest link:
-  [`docs/toy-char-gate4-results.md`](docs/toy-char-gate4-results.md).
-
-The real-model work packages (WP1 loader, WP2 collection, WP3, WP7-WP11) are specified
-in the work plan and intentionally **not** stubbed.
+Earlier toy-programme write-ups (each with its own Reproduce section):
+- One-way expert transmission between two different toy MoEs: [`docs/toy-poc-results.md`](docs/toy-poc-results.md).
+- Two-way lockstep fusion & leak-proof results: [`docs/toy-fusion-results.md`](docs/toy-fusion-results.md).
+- Seed sweep & causal expert attribution: [`docs/toy-sweep-results.md`](docs/toy-sweep-results.md).
+- Complementary models (code-heavy A, prose-heavy B): [`docs/toy-complement-results.md`](docs/toy-complement-results.md).
+- Allow/force dial & partner-win reward: [`docs/toy-dial-results.md`](docs/toy-dial-results.md), [`docs/toy-dial2-results.md`](docs/toy-dial2-results.md).
+- "Different, not better", char-pair controls, outside review, and open-gate series: [`docs/toy-different-results.md`](docs/toy-different-results.md), [`docs/toy-char-pair-results.md`](docs/toy-char-pair-results.md), [`docs/review-2026-10-31.md`](docs/review-2026-10-31.md), [`docs/toy-char-ctrl-results.md`](docs/toy-char-ctrl-results.md), [`docs/toy-char-channel-results.md`](docs/toy-char-channel-results.md), [`docs/toy-char-gate-results.md`](docs/toy-char-gate-results.md) – [`docs/toy-char-gate4-results.md`](docs/toy-char-gate4-results.md).
 
 ## Source papers
 

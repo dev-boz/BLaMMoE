@@ -1545,3 +1545,31 @@ console.log(JSON.stringify([h`<b>${evil}</b>`, h`${raw(h`<i>${evil}</i>`)}`, esc
     out = json.loads(r.stdout)
     assert r.returncode == 0 and all("<img" not in o and "&lt;img" in o for o in out)
     assert out[0] == "<b>&lt;img src=x onerror=alert(1)&gt;&quot;&#39;&amp;</b>"
+
+
+def test_from_bridges_preserves_moe_band_family():
+    """Regression: DualModelChatEngine.from_bridges must keep family='moe_band' on both primary & reverse bridges."""
+    base = E.build_tiny_engine(direction="bi", seed=7)
+    b_nq0, b_qn0 = base.bridges["nq"], base.bridges["qn"]
+    b_nq = E.BridgeSide("nq", b_nq0.module, b_nq0.donor_layers, b_nq0.stats, arm="L_geom", family="moe_band")
+    b_qn = E.BridgeSide("qn", b_qn0.module, b_qn0.donor_layers, b_qn0.stats, arm="L_geom", family="moe_band")
+    eng = E.DualModelChatEngine.from_bridges(
+        {"n": base.models["n"].stack, "q": base.models["q"].stack},
+        {"n": base.models["n"].tok, "q": base.models["q"].tok},
+        {"n": base.models["n"].spell, "q": base.models["q"].spell},
+        {"nq": b_nq, "qn": b_qn}, default_direction="bi",
+    )
+    assert eng.bridges["nq"].family == "moe_band"
+    assert eng.bridges["qn"].family == "moe_band"
+    info = eng.info()
+    assert info["bridges"]["nq"]["family"] == "moe_band"
+    assert info["bridges"]["qn"]["family"] == "moe_band"
+
+
+def test_load_ridges_rejects_family_mismatch(tmp_path):
+    torch.save({"family": "moe_cum", "W_eff": {1: torch.zeros(2, 4, 4)}, "b_eff": {1: torch.zeros(2, 4)}},
+               tmp_path / "ridges_moe_cum.pt")
+    W, b = E.load_ridges(tmp_path, [1], expected_family="moe_cum")
+    assert 1 in W and 1 in b
+    with pytest.raises(ValueError, match="ridge family"):
+        E.load_ridges(tmp_path, [1], expected_family="moe_band")

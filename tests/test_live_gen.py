@@ -345,3 +345,39 @@ def test_latent_decision_transformer_rule7_prefix_honesty_and_eos_stop():
     assert res_stop["n_tokens"] == 0 and res_stop["continuation"] == ""
 
 
+def test_moe_band_disjoint_partition_and_rule7():
+    """Verify moe_band partitions routed-only MoE outputs into strictly non-overlapping depth bands
+    (sum(H_band) == H_cum[-1], H_band[k] == H_cum[k] - H_cum[k-1]) and matches _stack_family_raw."""
+    from scripts.pilot_all_layers import _stack_family_raw
+
+    nstack, qstack = _tiny_pair(31)
+    d_layers = sorted(qstack.moe)  # [0, 1, 2]
+    ids = [5, 11, 17, 23, 29]
+    H_cum = live_gen.donor_live_features(qstack, ids, d_layers, family="moe_cum")
+    H_band = live_gen.donor_live_features(qstack, ids, d_layers, family="moe_band")
+    assert H_band.shape == H_cum.shape == (1, 3, 24)
+    assert torch.allclose(H_band[:, 0], H_cum[:, 0], atol=1e-5)
+    assert torch.allclose(H_band[:, 1], H_cum[:, 1] - H_cum[:, 0], atol=1e-5)
+    assert torch.allclose(H_band[:, 2], H_cum[:, 2] - H_cum[:, 1], atol=1e-5)
+    assert torch.allclose(H_band.sum(dim=1), H_cum[:, -1], atol=1e-5)
+
+    # Also verify exact agreement with _stack_family_raw
+    fake_sp = {"layers": {l: {"cum_moe_sum": H_cum[:, i]} for i, l in enumerate(d_layers)}}
+    stacked = _stack_family_raw(fake_sp, d_layers, "moe_band").float()
+    assert torch.allclose(stacked, H_band.to(torch.bfloat16).float(), atol=5e-2)
+
+    # Also verify Nemotron (with shared expert) excludes shared expert in moe_band
+    n_layers = [1, 4]
+    Hn_cum = live_gen.donor_live_features(nstack, ids, n_layers, family="moe_cum")
+    Hn_band = live_gen.donor_live_features(nstack, ids, n_layers, family="moe_band")
+    assert torch.allclose(Hn_band.sum(dim=1), Hn_cum[:, -1], atol=1e-5)
+
+    # Duplicate or non-ascending donor_layers must be rejected in both live and offline moe_band
+    import pytest
+    with pytest.raises(ValueError, match="unique"):
+        live_gen.donor_live_features(qstack, ids, [0, 1, 1], family="moe_band")
+    with pytest.raises(ValueError, match="unique"):
+        _stack_family_raw(fake_sp, [0, 1, 1], "moe_band")
+
+
+

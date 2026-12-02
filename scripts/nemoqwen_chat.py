@@ -74,13 +74,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--arm", default="XXS", help=f"nq bridge arm; known: {ARM_CHOICES}")
     ap.add_argument("--ckpt-file", default=None, help="checkpoint file in --ckpt-dir holding --arm (default: by arm)")
     ap.add_argument("--seed", default="0", help="nq bridge training seed in the checkpoint")
-    ap.add_argument("--ridges", default=None, help="nq ridge file (default: --ckpt-dir/ridges_moe_cum.pt)")
+    ap.add_argument("--ridges", default=None, help="nq ridge file (default: --ckpt-dir/ridges_<family>.pt)")
     ap.add_argument("--ckpt-dir-qn", default=DEFAULT_CKPT_DIR_QN, help="qn (N->Q) checkpoint directory")
     ap.add_argument("--arm-qn", default="M_geom",
                     help=f"qn bridge arm (router arms need the balanced ridges they were trained with); known: {ARM_CHOICES}")
     ap.add_argument("--ckpt-file-qn", default=None, help="checkpoint file in --ckpt-dir-qn holding --arm-qn")
     ap.add_argument("--seed-qn", default="0", help="qn bridge training seed in the checkpoint")
-    ap.add_argument("--ridges-qn", default=None, help="qn ridge file (default: --ckpt-dir-qn/ridges_moe_cum.pt)")
+    ap.add_argument("--ridges-qn", default=None, help="qn ridge file (default: --ckpt-dir-qn/ridges_<family>.pt)")
     ap.add_argument("--gpu-q", type=int, default=0, help="CUDA index for Qwen3 (+ the qn bridge)")
     ap.add_argument("--gpu-n", type=int, default=1, help="CUDA index for Nemotron (+ the nq bridge)")
     ap.add_argument("--allow-same-gpu", action="store_true", help="allow placing both 30B models on one CMP 170HX")
@@ -149,7 +149,7 @@ def build_live_engine(args: argparse.Namespace) -> DualModelChatEngine:
                                                args.ridges_qn))
         bridges[d] = load_bridge_side(d, ckpt_dir, arm, seed, ckpt_file=cfile, ridges_file=ridges, device=dev[d[0]])
         B = bridges[d]
-        print(f"[chat] {d}: arm={B.arm} ({B.kind}, {sum(p.numel() for p in B.module.parameters()):,} params) "
+        print(f"[chat] {d}: arm={B.arm} ({B.kind}, {B.family}, {sum(p.numel() for p in B.module.parameters()):,} params) "
               f"seed={seed} from {ckpt_dir} -> {dev[d[0]]}", flush=True)
     cfg = PilotConfig.from_yaml(args.config)
     toks = {k: AutoTokenizer.from_pretrained(hf_id_of(cfg.models[k])) for k in ("q", "n")}

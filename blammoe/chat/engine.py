@@ -279,6 +279,7 @@ class BridgeSide:
     arm: str = "latent_dt"
     W_eff: dict[int, torch.Tensor] | None = None
     b_eff: dict[int, torch.Tensor] | None = None
+    family: str = "moe_cum"
     kind: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -310,7 +311,7 @@ class BridgeSide:
         return {"arm": self.arm, "layers": self.layers, "donor_layers": list(self.donor_layers),
                 "n_slots": len(self.donor_layers), "translator": type(m).__name__ if m is not None else None,
                 "n_params": sum(p.numel() for p in m.parameters()) if m is not None else 0,
-                "kind": self.kind, "direction": self.direction}
+                "kind": self.kind, "direction": self.direction, "family": self.family}
 
 
 class ChatEngineBase(abc.ABC):
@@ -650,7 +651,8 @@ class DualModelChatEngine(ChatEngineBase):
                  donor_layers: list[int], stats: DonorStats | None, *, arm: str = "latent_dt",
                  receiver_name: str | None = None, donor_name: str | None = None, eos_ids: set[int] | None = None,
                  shadow_donor: bool = True, direction: str = "nq", W_eff: dict[int, torch.Tensor] | None = None,
-                 b_eff: dict[int, torch.Tensor] | None = None, reverse: BridgeSide | None = None,
+                 b_eff: dict[int, torch.Tensor] | None = None, family: str = "moe_cum",
+                 reverse: BridgeSide | None = None,
                  spell_d: list[bytes] | None = None, eos_ids_d: set[int] | None = None,
                  default_direction: str | None = None, parallel: bool | None = None, **kw: Any):
         if direction not in DIRECTIONS:
@@ -666,7 +668,8 @@ class DualModelChatEngine(ChatEngineBase):
             dk: ModelSide(dk, donor, tok_d, spell_d, eos_d, _model_spec(donor, donor_name or MODEL_NAMES[dk])),
         }
         self.bridges: dict[str, BridgeSide | None] = {
-            direction: BridgeSide(direction, translator, donor_layers, stats, arm=arm, W_eff=W_eff, b_eff=b_eff),
+            direction: BridgeSide(direction, translator, donor_layers, stats, arm=arm, W_eff=W_eff, b_eff=b_eff,
+                                  family=family),
             other: None}
         if reverse is not None:
             if reverse.direction != other:
@@ -759,7 +762,7 @@ class DualModelChatEngine(ChatEngineBase):
         D = self.models[B.direction[1]]
         st = B.stats
         with (ExpertTelemetryCollector(D.stack) if collect else contextlib.nullcontext()) as col:
-            H_raw, c_raw = live_gen.donor_live_features(D.stack, q_ids, B.donor_layers, family="moe_cum",
+            H_raw, c_raw = live_gen.donor_live_features(D.stack, q_ids, B.donor_layers, family=B.family,
                                                         return_conf=True)
         if B.use_conf:
             C = ((c_raw.cpu() - st.conf_mu) / st.conf_sd) if (st.conf_mu is not None and st.conf_sd is not None) \
@@ -1040,7 +1043,7 @@ class DualModelChatEngine(ChatEngineBase):
         rev = bridges.get(other_direction(p))
         eos, names = eos or {}, names or {}
         return cls(stacks[rk], stacks[dk], toks[rk], toks[dk], spells[rk], B.module, B.donor_layers, B.stats,
-                   arm=B.arm, W_eff=B.W_eff, b_eff=B.b_eff, direction=p, reverse=rev,
+                   arm=B.arm, W_eff=B.W_eff, b_eff=B.b_eff, family=B.family, direction=p, reverse=rev,
                    spell_d=spells.get(dk) if rev is not None else None, eos_ids=eos.get(rk), eos_ids_d=eos.get(dk),
                    receiver_name=names.get(rk), donor_name=names.get(dk),
                    default_direction=default_direction or ("bi" if rev is not None else p), **kw)
@@ -1262,6 +1265,7 @@ class TranslatorBundle:
     n_slots: int
     conf_dim: int
     stats: DonorStats
+    family: str = "moe_cum"
     files: list[str] = field(default_factory=list)
 
     @property
@@ -1285,31 +1289,40 @@ def infer_dt_spec(sd: dict[str, torch.Tensor], arm: str) -> dict[str, Any]:
     }
 
 
-def _load_stats_base(d: Path) -> tuple[dict[str, Any], Path]:
-    """Layer lists, sizes and fit-split donor statistics: ``latent_dt_all_seeds_ckpt.pt`` or, for a
-    direction trained without the 4L run, ``donor_stats_moe_cum.pt`` (same keys)."""
-    for name in STATS_FILES:
+def _load_stats_base(d: Path, family: str = "moe_cum") -> tuple[dict[str, Any], Path]:
+    """Layer lists, sizes and fit-split donor statistics: for ``moe_cum`` checks
+    ``latent_dt_all_seeds_ckpt.pt`` or ``donor_stats_moe_cum.pt``; for other families (e.g.
+    ``moe_band``) loads ``donor_stats_<family>.pt``."""
+    candidates = STATS_FILES if family == "moe_cum" else (f"donor_stats_{family}.pt",)
+    for name in candidates:
         if (d / name).exists():
             return torch.load(d / name, map_location="cpu", weights_only=False), d / name
-    raise FileNotFoundError(f"no donor statistics in {d}: need {' or '.join(STATS_FILES)}")
+    raise FileNotFoundError(f"no donor statistics for family {family!r} in {d}: need {' or '.join(candidates)}")
 
 
-def _find_arm_file(d: Path, arm: str, seed: str) -> tuple[str, dict[str, Any]]:
+def _find_arm_file(d: Path, arm: str, seed: str, *, prefer_family: str = "moe_cum") -> tuple[str, dict[str, Any]]:
     """The scale-sweep checkpoint in ``d`` holding ``arm`` for ``seed`` (when ``ARM_FILES`` does not
-    name a file that exists there, e.g. ``latent_dt_scale_geom_qn_ckpt.pt``)."""
+    name a file that exists there, e.g. ``latent_dt_scale_geom_qn_ckpt.pt``). Prefers
+    ``prefer_family`` (default ``moe_cum``) when multiple families contain the same arm name."""
     names = sorted(p.name for p in d.glob("latent_dt_scale_*_ckpt.pt"))
     if (d / ALL_SEEDS_CKPT).exists():
         names.append(ALL_SEEDS_CKPT)
-    other_seed, known = None, set()
+    other_seed, known, fallback = None, set(), None
     for name in names:
         ck = torch.load(d / name, map_location="cpu", weights_only=False)
         by_seed = ck.get("ckpts_by_seed", {})
         if arm in by_seed.get(seed, {}):
-            return name, ck
+            fam = str(ck.get("family") or ck.get("train_args", {}).get("family") or "moe_cum")
+            if fam == prefer_family:
+                return name, ck
+            if fallback is None:
+                fallback = (name, ck)
         for v in by_seed.values():
             known |= set(v)
         if other_seed is None and any(arm in v for v in by_seed.values()):
             other_seed = (name, sorted(by_seed))
+    if fallback is not None:
+        return fallback
     if other_seed is not None:
         raise ValueError(f"seed {seed!r} of arm {arm!r} not in {other_seed[0]} (has {other_seed[1]})")
     raise ValueError(f"unknown arm {arm!r}; {d} holds {sorted(known)} (or pass ckpt_file)")
@@ -1320,15 +1333,16 @@ def load_translator_bundle(ckpt_dir: str | Path, arm: str = "XXS", seed: str | i
     """Read one trained arm (CPU) from ``ckpt_file`` (default: the file ``ARM_FILES`` lists for
     ``arm`` if it exists in ``ckpt_dir``, else the scale-sweep checkpoint there that holds it). Layer
     lists, sizes and fit-split donor statistics come from ``latent_dt_all_seeds_ckpt.pt`` or
-    ``donor_stats_moe_cum.pt`` (the scale sweeps trained on the same multidomain_v2 fit split)."""
+    ``donor_stats_<family>.pt`` (the scale sweeps trained on the same multidomain_v2 fit split)."""
     d = Path(ckpt_dir)
     seed = str(seed)
-    base, base_p = _load_stats_base(d)
     fname = ckpt_file or ARM_FILES.get(arm)
     if ckpt_file is None and (fname is None or not (d / fname).exists()):
         fname, ck = _find_arm_file(d, arm, seed)
     else:
-        ck = base if fname == base_p.name else torch.load(d / fname, map_location="cpu", weights_only=False)
+        ck = torch.load(d / fname, map_location="cpu", weights_only=False)
+    family = str(ck.get("family") or ck.get("train_args", {}).get("family") or "moe_cum")
+    base, base_p = (ck, d / fname) if fname == ALL_SEEDS_CKPT else _load_stats_base(d, family=family)
     by_seed = ck["ckpts_by_seed"]
     if seed not in by_seed:
         raise ValueError(f"seed {seed!r} not in {fname} (has {sorted(by_seed)})")
@@ -1340,16 +1354,23 @@ def load_translator_bundle(ckpt_dir: str | Path, arm: str = "XXS", seed: str | i
     return TranslatorBundle(arm=arm, seed=seed, state_dict=sd, spec=infer_dt_spec(sd, arm),
                             reader_layers=list(base["reader_layers"]), donor_layers=list(base["donor_layers"]),
                             d_reader=int(base["d_reader"]), d_donor=int(base["d_donor"]), n_slots=int(base["n_slots"]),
-                            conf_dim=int(base["conf_dim"]), stats=stats,
+                            conf_dim=int(base["conf_dim"]), stats=stats, family=family,
                             files=sorted({str(base_p), str(d / fname)}))
 
 
 def load_ridges(ckpt_dir: str | Path, layers: list[int], dtype: torch.dtype = torch.bfloat16, *,
-                ridges_file: str | Path | None = None) -> tuple[dict[int, torch.Tensor], dict[int, torch.Tensor]]:
+                ridges_file: str | Path | None = None, expected_family: str | None = None
+                ) -> tuple[dict[int, torch.Tensor], dict[int, torch.Tensor]]:
     """The folded WP4 ridge maps ``W_eff[l] [K, d_donor, d_reader]``, ``b_eff[l] [K, d_reader]`` for
     ``layers``, memory-mapped (the file is ~2.3 GB; only the selected layers are read).
-    ``ridges_file``: another file (absolute, or relative to ``ckpt_dir``) than ``ridges_moe_cum.pt``."""
-    rg = torch.load(Path(ckpt_dir) / (ridges_file or RIDGES), map_location="cpu", weights_only=False, mmap=True)
+    ``ridges_file``: another file (absolute, or relative to ``ckpt_dir``) than ``ridges_moe_cum.pt``.
+    When ``expected_family`` is given, verifies ``rg.get('family', 'moe_cum') == expected_family``."""
+    rg_path = Path(ckpt_dir) / (ridges_file or RIDGES)
+    rg = torch.load(rg_path, map_location="cpu", weights_only=False, mmap=True)
+    if expected_family is not None:
+        rg_fam = str(rg.get("family") or "moe_cum")
+        if rg_fam != expected_family:
+            raise ValueError(f"{rg_path} has ridge family {rg_fam!r}, expected {expected_family!r}")
     W = {l: rg["W_eff"][l].to(dtype) for l in layers}
     b = {l: rg["b_eff"][l].to(dtype) for l in layers}
     return W, b
@@ -1489,11 +1510,13 @@ def load_bridge_side(direction: str, ckpt_dir: str | Path, arm: str, seed: str |
         W, b = load_ridges(ckpt_dir, rb.reader_layers, ridges_file=ridges_file)
         W = {l: t.to(device) for l, t in W.items()}
         b = {l: t.to(device) for l, t in b.items()}
-        return BridgeSide(direction, build_router(rb, device), rb.donor_layers, rb.stats, arm=rb.label, W_eff=W, b_eff=b)
+        return BridgeSide(direction, build_router(rb, device), rb.donor_layers, rb.stats, arm=rb.label,
+                          W_eff=W, b_eff=b, family=rb.family)
     bundle = load_translator_bundle(ckpt_dir, arm, seed, ckpt_file=ckpt_file)
-    W, b = load_ridges(ckpt_dir, bundle.reader_layers, ridges_file=ridges_file)
+    rf = ridges_file or (RIDGES if bundle.family == "moe_cum" else f"ridges_{bundle.family}.pt")
+    W, b = load_ridges(ckpt_dir, bundle.reader_layers, ridges_file=rf, expected_family=bundle.family)
     tr, _ = build_translator(bundle, W, b, device=device)
-    return BridgeSide(direction, tr, bundle.donor_layers, bundle.stats, arm=bundle.label)
+    return BridgeSide(direction, tr, bundle.donor_layers, bundle.stats, arm=bundle.label, family=bundle.family)
 
 
 # --------------------------------------------------------------------------------------------

@@ -70,6 +70,7 @@ PRE_MOE_CAPTURE_LAYERS = [35, 47]
 def _slot_sets(d_layers: list[int]) -> dict[str, list[str]]:
     return {
         "moe_cum": [f"qL{dl}_cum_moe" for dl in d_layers],
+        "moe_band": [f"qL{dl}_band_moe" for dl in d_layers],
         "moe_single": [f"qL{dl}_moe_sum" for dl in d_layers],
         "resid": [f"qL{dl}_resid" for dl in d_layers[:-1]] + ["qFinal_resid_norm"],
     }
@@ -80,6 +81,11 @@ def _stack_family_raw(D_sp: dict, d_layers: list[int], family: str) -> torch.Ten
     L = D_sp["layers"]
     if family == "moe_cum":
         cols = [L[dl]["cum_moe_sum"] for dl in d_layers]
+    elif family == "moe_band":
+        if any(a >= b for a, b in zip(d_layers, d_layers[1:])):
+            raise ValueError(f"moe_band requires strictly ascending unique d_layers, got {d_layers}")
+        cums = [L[dl]["cum_moe_sum"].float() for dl in d_layers]
+        cols = [cums[0]] + [cums[k] - cums[k - 1] for k in range(1, len(cums))]
     elif family == "moe_single":
         cols = [L[dl]["moe_sum"] for dl in d_layers]
     elif family == "resid":

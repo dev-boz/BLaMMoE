@@ -637,7 +637,7 @@ def propagate_translators_batch(
     states = []
     for ci, tr in enumerate(translators):
         hr = None if h_donors_raw is None else h_donors_raw[ci]
-        if isinstance(tr, (VerticallyCausalLatentHybrid, LatentDecisionTransformer)):
+        if isinstance(tr, (VerticallyCausalLatentHybrid, LatentDecisionTransformer)) or getattr(tr, "accepts_raw", False):
             states.append(tr.begin_pass(h_donors[ci], confs[ci], h_donor_raw=hr))
         else:
             states.append(tr.begin_pass(h_donors[ci], confs[ci]))

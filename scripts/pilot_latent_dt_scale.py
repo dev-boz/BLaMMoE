@@ -92,6 +92,7 @@ def main() -> int:
     ap.add_argument("--tag", default="v2")
     ap.add_argument("--reader", default="n", choices=("n", "q"))
     ap.add_argument("--donor", default="q", choices=("q", "n"))
+    ap.add_argument("--family", default="moe_cum", choices=("moe_cum", "moe_band", "moe_single"))
     args = ap.parse_args()
 
     t0 = time.time()
@@ -116,12 +117,12 @@ def main() -> int:
 
     x_fit_rms = {l: MR["all"]["layers"][l]["x"][fit_sl] for l in r_layers}
 
-    ridge_p = out_dir / "ridges_moe_cum.pt"
+    ridge_p = out_dir / f"ridges_{args.family}.pt"
     if ridge_p.exists():
         rg = torch.load(ridge_p, map_location="cpu", weights_only=False)
     else:
-        print(f"[dt_scale:{args.out_tag}] Fitting WP4 moe_cum ridges for {args.donor}->{args.reader} ({len(r_layers)} reader x {len(d_layers)} donor layers)...", flush=True)
-        H_tmp = _stack_family_raw(MD["all"], d_layers, "moe_cum")
+        print(f"[dt_scale:{args.out_tag}] Fitting WP4 {args.family} ridges for {args.donor}->{args.reader} ({len(r_layers)} reader x {len(d_layers)} donor layers)...", flush=True)
+        H_tmp = _stack_family_raw(MD["all"], d_layers, args.family)
         y_fit_r = {l: MR["all"]["layers"][l]["x"][fit_sl] for l in r_layers}
         y_val_r = {l: MR["all"]["layers"][l]["x"][val_sl] for l in r_layers}
         W_by_l = {l: [] for l in r_layers}
@@ -136,6 +137,7 @@ def main() -> int:
                 b_by_l[l].append(bl.to(torch.bfloat16).cpu())
             del hf, hv
         rg = {
+            "family": args.family,
             "W_eff": {l: torch.stack(W_by_l[l], dim=0) for l in r_layers},
             "b_eff": {l: torch.stack(b_by_l[l], dim=0) for l in r_layers},
         }
@@ -157,7 +159,7 @@ def main() -> int:
     seal_wr, seal_cl = probe.pair_partner(seal_wlist, {r["window"]: r["source"] for r in seal_wins}, seed=7)
     seal_wt = torch.tensor(seal_wr, dtype=torch.long)
 
-    H_raw_all = _stack_family_raw(MD["all"], d_layers, "moe_cum")
+    H_raw_all = _stack_family_raw(MD["all"], d_layers, args.family)
     conf_raw_all = MD["all"]["conf"].float()
     resid_norm_seal = MD["all"]["resid_norm"][seal_sl].clone()
     del MD
@@ -254,7 +256,18 @@ def main() -> int:
     train_logs: dict[str, dict] = {}
     gates_by_seed: dict[str, dict] = {}
     shift_by_seed: dict[str, dict] = {}
+    slot_attn_by_seed: dict[str, dict] = {}
     ckpts_by_seed: dict[str, dict] = {}
+
+    # Save compact donor stats for this family so live chat can load checkpoints directly.
+    stats_p = out_dir / f"donor_stats_{args.family}.pt"
+    torch.save({
+        "reader": args.reader, "donor": args.donor, "family": args.family,
+        "reader_layers": r_layers, "donor_layers": d_layers,
+        "d_reader": d_reader, "d_donor": d_donor, "n_slots": K, "conf_dim": 3,
+        "h_mu": h_mu, "h_rms": h_rms, "conf_mu": conf_mu, "conf_sd": conf_sd,
+        "H_const_n1": H_const_n1, "H_const_r1": H_const_r1, "C_const_1": C_const_1,
+    }, stats_p)
 
     for sd in seeds:
         ts = time.time()
@@ -313,9 +326,11 @@ def main() -> int:
             for t in tiers
         }
 
-        # 3-space Partner Shift for non-const tiers
+        # 3-space Partner Shift + exact R x K slot-attention routing matrix for non-const tiers
         real_tiers = [t for t in tiers if not TIER_SPECS[t]["is_const"]]
         accs_sd = {t: shift.ShiftAccumulator(spell_n, spell_q, kb_seal, top_i_d, top_p_d, p_byte_d, table_s) for t in real_tiers}
+        slot_sum_sd = {t: torch.zeros(len(r_layers), K, dtype=torch.float64) for t in real_tiers}
+        slot_n_sd = {t: 0 for t in real_tiers}
         min_l = r_layers[0]
         off = 0
         with torch.no_grad():
@@ -327,17 +342,62 @@ def main() -> int:
                 sl_b = slice(off, off + M); off += M
                 lb = stack_n.head(base_fin).float()
                 for t in real_tiers:
-                    h_cm, _ = lt.propagate_translators_batch(
-                        stack_n, [trs[t], trs[t], trs[t]], bh, past, wi, pi,
-                        [H_seal_n[sl_b].to(dev), H_seal_dmn[sl_b].to(dev), H_seal_wrn[sl_b].to(dev)],
-                        [C_seal_n[sl_b].to(dev), C_seal_dm[sl_b].to(dev), C_seal_wr[sl_b].to(dev)],
-                        r_layers,
-                        h_donors_raw=[H_seal_r[sl_b].to(dev), H_seal_dmr[sl_b].to(dev), H_seal_wrr[sl_b].to(dev)],
-                        return_gates=False, use_checkpoint=False,
-                    )
+                    seen_slot: dict[str, torch.Tensor] = {}
+                    call_cnt: dict[int, int] = {}
+                    tr_t = trs[t]
+                    h_sh = tr_t.slot_head.register_forward_hook(lambda _m, _i, o: seen_slot.__setitem__("sh", o.detach()))
+                    h_sg = tr_t.slot_geom.register_forward_hook(lambda _m, _i, o: seen_slot.__setitem__("sg", o.detach()))
+                    orig_step = tr_t.step_layer
+
+                    def _rec_step(layer: int, x_in: torch.Tensor, st_in: dict, _orig=orig_step, _tr=tr_t, _t=t, _seen=seen_slot, _cc=call_cnt):
+                        _seen.clear()
+                        xo, g = _orig(layer, x_in, st_in)
+                        ci = _cc.get(layer, 0)
+                        _cc[layer] = ci + 1
+                        if ci % 3 == 0 and "sh" in _seen and "sg" in _seen:  # ci == 0 is the real-donor condition!
+                            ri = _tr._layer_idx[layer]
+                            a = torch.softmax(_tr.slot_bias[ri][None, :] + _seen["sg"].squeeze(-1) + _seen["sh"], dim=-1)
+                            slot_sum_sd[_t][ri] += a.sum(dim=0).double().cpu()
+                        return xo, g
+
+                    tr_t.step_layer = _rec_step  # type: ignore[method-assign]
+                    try:
+                        h_cm, _ = lt.propagate_translators_batch(
+                            stack_n, [tr_t, tr_t, tr_t], bh, past, wi, pi,
+                            [H_seal_n[sl_b].to(dev), H_seal_dmn[sl_b].to(dev), H_seal_wrn[sl_b].to(dev)],
+                            [C_seal_n[sl_b].to(dev), C_seal_dm[sl_b].to(dev), C_seal_wr[sl_b].to(dev)],
+                            r_layers,
+                            h_donors_raw=[H_seal_r[sl_b].to(dev), H_seal_dmr[sl_b].to(dev), H_seal_wrr[sl_b].to(dev)],
+                            return_gates=False, use_checkpoint=False,
+                        )
+                    finally:
+                        del tr_t.step_layer
+                        h_sh.remove()
+                        h_sg.remove()
+                    slot_n_sd[t] += M
                     accs_sd[t].update(lb, stack_n.head(h_cm[0]).float(), stack_n.head(h_cm[1]).float(), stack_n.head(h_cm[2]).float())
                     del h_cm
                 del lb, xc, past, base_fin
+
+        sd_slots = {}
+        for t in real_tiers:
+            mat = slot_sum_sd[t] / max(1, slot_n_sd[t])  # [R, K]
+            mean_k = mat.mean(dim=0)
+            layer_ent = [float(-(row.clamp_min(1e-12) * row.clamp_min(1e-12).log()).sum() / LN2) for row in mat]
+            mean_ent = sum(layer_ent) / max(1, len(layer_ent))
+            top_per_l = {str(r_layers[ri]): int(d_layers[int(mat[ri].argmax())]) for ri in range(len(r_layers))}
+            n_distinct_top = len(set(top_per_l.values()))
+            sd_slots[t] = {
+                "donor_layers": d_layers,
+                "reader_layers": r_layers,
+                "mean_by_slot": [round(float(x), 4) for x in mean_k.tolist()],
+                "mean_layer_entropy_bits": round(mean_ent, 4),
+                "eff_slots": round(2.0 ** mean_ent, 3),
+                "n_distinct_top_slots": n_distinct_top,
+                "top_slot_by_reader_layer": top_per_l,
+                "matrix": [[round(float(x), 4) for x in row] for row in mat.tolist()],
+            }
+        slot_attn_by_seed[str(sd)] = sd_slots
 
         sd_shift = {}
         for t in real_tiers:
@@ -360,16 +420,22 @@ def main() -> int:
                 dm = float(ev_s["nats"][f"{t}_dm"].mean() / LN2) - b_base
                 dw = float(ev_s["nats"][f"{t}_wr"].mean() / LN2) - b_base
                 sh = sd_shift[t]
+                sl_info = sd_slots[t]
                 print(
                     f"  {t:10s} ({param_counts[t]:>9,d}) | best_step={tr_res['best_step'][t]:4d} | "
                     f"sealed={dr:+.5f} (dm={dm:+.5f}, wr={dw:+.5f}) | g={ev_s['mean_gate'][f'{t}_real']:.3f} | "
-                    f"DEF={sh['DEF']} pw={sh['pw_adopt_diff']['diff']*100:+.2f}%",
+                    f"DEF={sh['DEF']} pw={sh['pw_adopt_diff']['diff']*100:+.2f}% | "
+                    f"eff_slots={sl_info['eff_slots']:.2f} (top_uniq={sl_info['n_distinct_top_slots']}/{K})",
                     flush=True,
                 )
 
     nats_t = {k: torch.stack(v, dim=0) for k, v in sealed_nats.items()}
     torch.save(nats_t, out_dir / f"latent_dt_scale_{args.out_tag}_nats.pt")
-    torch.save({"tiers": tiers, "param_counts": param_counts, "ckpts_by_seed": ckpts_by_seed, "train_args": vars(args)}, out_dir / f"latent_dt_scale_{args.out_tag}_ckpt.pt")
+    torch.save({
+        "family": args.family, "reader": args.reader, "donor": args.donor,
+        "reader_layers": r_layers, "donor_layers": d_layers,
+        "tiers": tiers, "param_counts": param_counts, "ckpts_by_seed": ckpts_by_seed, "train_args": vars(args),
+    }, out_dir / f"latent_dt_scale_{args.out_tag}_ckpt.pt")
 
     contrasts = {}
     for t in tiers:
@@ -382,11 +448,12 @@ def main() -> int:
             contrasts[f"{t}_wr_vs_base"] = _bootstrap_domain_breakdown(nats_t[f"{t}_wr"], nats_t["base"], seal_srcs, dom_seal)
 
     summary = {
-        "out_tag": args.out_tag, "tiers": tiers, "param_counts": param_counts,
+        "out_tag": args.out_tag, "family": args.family, "tiers": tiers, "param_counts": param_counts,
         "seeds": seeds, "train_args": vars(args), "batch_windows_eff": bw,
         "sealed_bpt_mean": {k: round(float(v.mean().item() / LN2), 5) for k, v in nats_t.items()},
         "contrasts_bpt": contrasts,
         "shift_by_seed": shift_by_seed,
+        "slot_attn_by_seed": slot_attn_by_seed,
         "gates_by_seed": gates_by_seed,
         "train_logs": train_logs,
         "elapsed_s": round(time.time() - t0, 1),

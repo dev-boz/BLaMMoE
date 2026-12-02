@@ -778,53 +778,86 @@ function drawFlow(d, b, t) {
     }
   }
   const totalPull = slotPull.reduce((s, v) => s + v, 0);
-  // cumulative moe_cum collector spine (Σ X0..X_tap): every donor layer j <= tap k feeds tap k
+  const isBand = !!(br.spec && br.spec.family === "moe_band");
+  // Donor collector spine: disjoint depth-band brackets for moe_band, cumulative Σ spine for moe_cum
   if (b && totalPull > 0 && md.L > 0 && bus != null) {
-    const cumFeed = new Float32Array(md.L);
-    let maxRowActive = -1;
-    for (let i = 0; i < md.L; i++) {
-      const lj = md.layers[i];
-      let f = 0;
-      for (let k = 0; k < br.slots.length; k++) if (br.slots[k] >= lj) f += slotPull[k];
-      cumFeed[i] = f / totalPull;
-      if (cumFeed[i] > 0.05) maxRowActive = i;
-    }
-    if (maxRowActive >= 0) {
-      const yTop = rowY(md, 0), yBot = rowY(md, maxRowActive);
+    if (isBand) {
       ctx.globalCompositeOperation = "lighter";
-      for (let i = 0; i <= maxRowActive; i++) {
-        const feed = cumFeed[i]; if (feed < 0.02) continue;
-        const yi = rowY(md, i), rec = md.cur && md.cur.layers ? md.cur.layers[String(md.layers[i])] : null;
-        const topW = rec && rec.weights && rec.weights.length ? Math.min(1, rec.weights[0] * md.k * 0.55) : 0.35;
-        const glow = feed * (0.35 + 0.65 * topW);
-        ctx.strokeStyle = `rgba(${C.spine},${0.14 + 0.55 * glow})`;
-        ctx.lineWidth = 0.8 + 1.4 * glow;
-        ctx.beginPath(); ctx.moveTo(edge, yi); ctx.lineTo(bus, yi); ctx.stroke();
-      }
-      for (let i = 0; i < maxRowActive; i++) {
-        const yA = rowY(md, i), yB = rowY(md, i + 1);
-        const depthFrac = (i + 1) / Math.max(1, maxRowActive);
-        const feed = cumFeed[i];
-        ctx.strokeStyle = `rgba(${C.spine},${0.12 + 0.55 * depthFrac * feed})`;
-        ctx.lineWidth = 0.8 + 2.8 * depthFrac * feed;
-        ctx.beginPath(); ctx.moveTo(bus, yA); ctx.lineTo(bus, yB); ctx.stroke();
-      }
-      const nPkt = 9;
-      for (let p = 0; p < nPkt; p++) {
-        const ph = ((t / 1000) * 0.55 + p / nPkt) % 1;
-        const py = yTop + (yBot - yTop) * ph;
-        ctx.fillStyle = `rgba(${C.pkt},${0.25 + 0.65 * ph})`;
-        ctx.beginPath(); ctx.arc(bus, py, 1.0 + 1.4 * ph, 0, 2 * Math.PI); ctx.fill();
-      }
+      let prevL = -1;
       for (let k = 0; k < br.slots.length; k++) {
-        if (slotY[k] == null) continue;
-        const share = slotPull[k] / totalPull;
-        if (share < 0.005) continue;
-        ctx.strokeStyle = `rgba(${C.spine},${0.25 + 0.75 * Math.sqrt(share)})`;
-        ctx.lineWidth = 1.0 + 3.2 * share;
-        ctx.beginPath(); ctx.moveTo(bus, slotY[k]); ctx.lineTo(xD, slotY[k]); ctx.stroke();
+        const hiL = br.slots[k], share = slotPull[k] / totalPull;
+        if (share >= 0.01 && slotY[k] != null) {
+          const rows = [];
+          for (let i = 0; i < md.L; i++) if (md.layers[i] > prevL && md.layers[i] <= hiL) rows.push(i);
+          if (rows.length) {
+            const yA = rowY(md, rows[0]), yB = rowY(md, rows[rows.length - 1]);
+            const sVis = Math.sqrt(share);
+            for (const i of rows) {
+              const yi = rowY(md, i);
+              ctx.strokeStyle = `rgba(${C.spine},${0.16 + 0.6 * sVis})`;
+              ctx.lineWidth = 0.8 + 1.4 * sVis;
+              ctx.beginPath(); ctx.moveTo(edge, yi); ctx.lineTo(bus, yi); ctx.stroke();
+            }
+            ctx.strokeStyle = `rgba(${C.spine},${0.22 + 0.72 * sVis})`;
+            ctx.lineWidth = 1.2 + 2.8 * sVis;
+            ctx.beginPath(); ctx.moveTo(bus, yA); ctx.lineTo(bus, yB); ctx.stroke();
+            ctx.beginPath(); ctx.moveTo(bus, slotY[k]); ctx.lineTo(xD, slotY[k]); ctx.stroke();
+            const ph = ((t / 1000) * 0.6 + k * 0.17) % 1;
+            const py = yA + (yB - yA) * ph;
+            ctx.fillStyle = `rgba(${C.pkt},${0.3 + 0.65 * sVis})`;
+            ctx.beginPath(); ctx.arc(bus, py, 1.0 + 1.3 * sVis, 0, 2 * Math.PI); ctx.fill();
+          }
+        }
+        prevL = hiL;
       }
       ctx.globalCompositeOperation = "source-over";
+    } else {
+      const cumFeed = new Float32Array(md.L);
+      let maxRowActive = -1;
+      for (let i = 0; i < md.L; i++) {
+        const lj = md.layers[i];
+        let f = 0;
+        for (let k = 0; k < br.slots.length; k++) if (br.slots[k] >= lj) f += slotPull[k];
+        cumFeed[i] = f / totalPull;
+        if (cumFeed[i] > 0.05) maxRowActive = i;
+      }
+      if (maxRowActive >= 0) {
+        const yTop = rowY(md, 0), yBot = rowY(md, maxRowActive);
+        ctx.globalCompositeOperation = "lighter";
+        for (let i = 0; i <= maxRowActive; i++) {
+          const feed = cumFeed[i]; if (feed < 0.02) continue;
+          const yi = rowY(md, i), rec = md.cur && md.cur.layers ? md.cur.layers[String(md.layers[i])] : null;
+          const topW = rec && rec.weights && rec.weights.length ? Math.min(1, rec.weights[0] * md.k * 0.55) : 0.35;
+          const glow = feed * (0.35 + 0.65 * topW);
+          ctx.strokeStyle = `rgba(${C.spine},${0.14 + 0.55 * glow})`;
+          ctx.lineWidth = 0.8 + 1.4 * glow;
+          ctx.beginPath(); ctx.moveTo(edge, yi); ctx.lineTo(bus, yi); ctx.stroke();
+        }
+        for (let i = 0; i < maxRowActive; i++) {
+          const yA = rowY(md, i), yB = rowY(md, i + 1);
+          const depthFrac = (i + 1) / Math.max(1, maxRowActive);
+          const feed = cumFeed[i];
+          ctx.strokeStyle = `rgba(${C.spine},${0.12 + 0.55 * depthFrac * feed})`;
+          ctx.lineWidth = 0.8 + 2.8 * depthFrac * feed;
+          ctx.beginPath(); ctx.moveTo(bus, yA); ctx.lineTo(bus, yB); ctx.stroke();
+        }
+        const nPkt = 9;
+        for (let p = 0; p < nPkt; p++) {
+          const ph = ((t / 1000) * 0.55 + p / nPkt) % 1;
+          const py = yTop + (yBot - yTop) * ph;
+          ctx.fillStyle = `rgba(${C.pkt},${0.25 + 0.65 * ph})`;
+          ctx.beginPath(); ctx.arc(bus, py, 1.0 + 1.4 * ph, 0, 2 * Math.PI); ctx.fill();
+        }
+        for (let k = 0; k < br.slots.length; k++) {
+          if (slotY[k] == null) continue;
+          const share = slotPull[k] / totalPull;
+          if (share < 0.005) continue;
+          ctx.strokeStyle = `rgba(${C.spine},${0.25 + 0.75 * Math.sqrt(share)})`;
+          ctx.lineWidth = 1.0 + 3.2 * share;
+          ctx.beginPath(); ctx.moveTo(bus, slotY[k]); ctx.lineTo(xD, slotY[k]); ctx.stroke();
+        }
+        ctx.globalCompositeOperation = "source-over";
+      }
     }
   }
   const vmax = Math.max(1e-9, ...flows.map((f) => f.v));
@@ -864,7 +897,20 @@ function drawFlow(d, b, t) {
     ctx.fillStyle = share > 0.1 ? C.anchor[1] : C.anchor[0];
     ctx.beginPath(); ctx.arc(xD, ys, 2.2 + 2.2 * Math.sqrt(share), 0, 2 * Math.PI); ctx.fill();
   }
-  if (domK >= 0 && slotY[domK] != null && domShare > 0.15) {
+  if (isBand && totalPull > 0) {
+    ctx.fillStyle = `rgba(${C.pkt},0.9)`; ctx.font = "9px ui-monospace, monospace"; ctx.textBaseline = "middle";
+    ctx.textAlign = isNQ ? "left" : "right";
+    let prevL = -1;
+    for (let k = 0; k < br.slots.length; k++) {
+      const hiL = br.slots[k], share = slotPull[k] / totalPull;
+      if (slotY[k] != null && share >= 0.08) {
+        const loL = k === 0 ? 0 : prevL + 1;
+        ctx.fillText(`B${loL}–${hiL} (${Math.round(share * 100)}%)`, xD + (isNQ ? 6 : -6), slotY[k]);
+      }
+      prevL = hiL;
+    }
+    ctx.textAlign = "left";
+  } else if (domK >= 0 && slotY[domK] != null && domShare > 0.15) {
     ctx.fillStyle = `rgba(${C.pkt},0.9)`; ctx.font = "9px ui-monospace, monospace"; ctx.textBaseline = "middle";
     ctx.textAlign = isNQ ? "left" : "right";
     ctx.fillText(`Σ0–${br.slots[domK]} (${Math.round(domShare * 100)}%)`, xD + (isNQ ? 6 : -6), slotY[domK] + (isNQ ? 10 : -10));

@@ -76,13 +76,17 @@ def donor_live_features(
     return_logits: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, ...]:
     """Run ``donor_stack`` causally on ``q_ids`` (``batch=1``) and return the last-token donor
-    feature stack ``[1, K, d_donor]`` for ``family`` (``moe_cum``, ``moe_single``, or ``resid``).
+    feature stack ``[1, K, d_donor]`` for ``family`` (``moe_cum``, ``moe_band``, ``moe_single``,
+    or ``resid``). ``moe_band`` partitions all routed MoE layers into strictly non-overlapping
+    depth bands between consecutive ``donor_layers`` (``sum(moe_band) == moe_cum[-1]``).
     When ``return_conf=True``, also returns causal 3-dim partner confidence
     ``[1, 3]`` = ``[entropy_bits, max_prob, top1_minus_top2_prob]``.
     When ``return_logits=True``, also returns the clean solo next-token logits ``[V]`` from the
     exact same forward pass (zero extra backbone compute)."""
     dev = next(donor_stack.lm.parameters()).device
     d_layers = list(donor_layers)
+    if family == "moe_band" and any(a >= b for a, b in zip(d_layers, d_layers[1:])):
+        raise ValueError(f"moe_band requires strictly ascending unique donor_layers, got {d_layers}")
     layer_set = set(d_layers)
     with torch.cuda.device(dev) if dev.type == "cuda" else contextlib.nullcontext():
         x = torch.tensor([q_ids], dtype=torch.long, device=dev)
@@ -90,7 +94,7 @@ def donor_live_features(
 
         last_moe: dict[int, torch.Tensor] = {}
         hooks = []
-        if family in ("moe_cum", "moe_single"):
+        if family in ("moe_cum", "moe_band", "moe_single"):
             for li, moe in donor_stack.moe.items():
                 def _mk(layer_i, moe_mod):
                     def _hk(_m, inp, out):
@@ -105,14 +109,20 @@ def donor_live_features(
         try:
             h, ctx = donor_stack.start(x, valid)
             cum = torch.zeros(donor_stack.d_model, dtype=torch.float32, device=dev)
+            band = torch.zeros(donor_stack.d_model, dtype=torch.float32, device=dev)
             for li in range(donor_stack.n_blocks):
                 h = donor_stack.block(li, h, ctx)
                 if li in last_moe:
                     routed_l = last_moe.pop(li)
-                    cum = cum + routed_l.float()
+                    rf = routed_l.float()
+                    cum = cum + rf
+                    band = band + rf
                 if li in layer_set:
                     if family == "moe_cum":
                         captured[li] = cum.clone()
+                    elif family == "moe_band":
+                        captured[li] = band.clone()
+                        band = torch.zeros_like(band)
                     elif family == "moe_single":
                         captured[li] = routed_l.float()
                     elif family == "resid":
