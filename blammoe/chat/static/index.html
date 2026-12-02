@@ -1,0 +1,793 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Qwenotron · NemoQwen live expert bridge</title>
+<style>
+  :root {
+    --bg: #080b10; --panel: #0e131a; --panel2: #121922; --line: #1d2733; --line2: #273342;
+    --text: #d9e2ec; --dim: #7d8b9b; --dim2: #56636f;
+    --cyan: #22d3ee; --amber: #fbbf24; --magenta: #e879f9; --emerald: #34d399; --violet: #a78bfa; --red: #f87171;
+    --mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+    --sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 13px/1.45 var(--sans); }
+  body { display: grid; grid-template-rows: auto 1fr; overflow: hidden; }
+  button, select, input, textarea { font: inherit; color: inherit; }
+
+  header { display: flex; align-items: center; gap: 14px; padding: 9px 16px; border-bottom: 1px solid var(--line);
+           background: linear-gradient(90deg, rgba(34,211,238,.07), rgba(167,139,250,.05) 50%, rgba(232,121,249,.07)); }
+  .logo { font-weight: 700; letter-spacing: .2px; font-size: 15px; }
+  .logo .q { color: var(--cyan); } .logo .n { color: var(--magenta); }
+  .sub { color: var(--dim); font-size: 12px; }
+  .grow { flex: 1; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px;
+          border: 1px solid var(--line2); background: var(--panel2); font-size: 12px; color: var(--dim); white-space: nowrap; }
+  .pill b { color: var(--text); font-weight: 600; font-family: var(--mono); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim2); }
+  .dot.live { background: var(--emerald); box-shadow: 0 0 8px var(--emerald); animation: blink 1s infinite; }
+  .dot.mock { background: var(--amber); }
+  @keyframes blink { 50% { opacity: .35; } }
+
+  main { display: grid; grid-template-columns: minmax(340px, 30%) minmax(0, 1fr); min-height: 0; overflow: hidden; }
+  #chat { display: grid; grid-template-rows: minmax(0, 1fr) auto auto; border-right: 1px solid var(--line); min-height: 0; min-width: 0; overflow: hidden; background: var(--panel); }
+  #transcript { overflow-y: auto; padding: 14px 14px 6px; }
+  .msg { margin: 0 0 12px; }
+  .who { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim2); margin-bottom: 3px; display: flex; gap: 8px; align-items: center; }
+  .who .tag { text-transform: none; letter-spacing: 0; font-family: var(--mono); color: var(--dim); }
+  .bubble { padding: 9px 11px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel2);
+            white-space: pre-wrap; word-wrap: break-word; }
+  .msg.user .bubble { background: #13202b; border-color: #1f3444; }
+  .lanes { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .lane-h { font-size: 11px; color: var(--dim); font-family: var(--mono); margin-bottom: 3px; }
+  .tok { cursor: pointer; border-radius: 3px; transition: background .15s; }
+  .tok:hover { background: rgba(251,191,36,.28) !important; outline: 1px solid rgba(251,191,36,.6); }
+  .tok.sel { background: rgba(251,191,36,.38) !important; outline: 1px solid var(--amber); }
+  .tok.empty::before { content: "·"; color: var(--dim2); font-size: 10px; }
+  .meta { color: var(--dim2); font-size: 11px; margin-top: 4px; font-family: var(--mono); }
+  .caret { display: inline-block; width: 7px; height: 14px; background: var(--cyan); vertical-align: -2px; animation: blink .8s infinite; }
+
+  #controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 10px; padding: 9px 14px; border-top: 1px solid var(--line); }
+  #controls label { min-width: 0; display: flex; flex-direction: column; gap: 2px; font-size: 11px; color: var(--dim); }
+  #controls .row { display: flex; gap: 6px; align-items: center; }
+  #controls input[type=range] { flex: 1; accent-color: var(--cyan); min-width: 0; }
+  #controls output { font-family: var(--mono); color: var(--text); font-size: 11px; width: 34px; text-align: right; }
+  select, input[type=number] { background: var(--panel2); border: 1px solid var(--line2); border-radius: 6px; padding: 4px 6px; min-width: 0; }
+  #composer { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding: 0 14px 12px; }
+  textarea { resize: none; height: 58px; background: #0b1016; border: 1px solid var(--line2); border-radius: 8px; padding: 8px 10px; outline: none; }
+  textarea:focus { border-color: #2d6f80; }
+  .btns { display: grid; gap: 6px; }
+  .btn { border: 1px solid var(--line2); background: var(--panel2); border-radius: 8px; padding: 6px 14px; cursor: pointer; }
+  .btn:hover { border-color: #3a4a5d; }
+  .btn.primary { background: linear-gradient(135deg, #0e7490, #7e22ce); border-color: transparent; font-weight: 600; }
+  .btn.stop { background: #3b1219; border-color: #7f1d2d; color: #fecaca; }
+  .btn:disabled { opacity: .4; cursor: default; }
+
+  #stage { display: grid; grid-template-rows: auto auto minmax(0, 1fr); min-height: 0; min-width: 0; position: relative; overflow: hidden; }
+  #toolbar { display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  .seg { display: inline-flex; border: 1px solid var(--line2); border-radius: 8px; overflow: hidden; }
+  .seg button { border: 0; background: transparent; padding: 5px 11px; cursor: pointer; color: var(--dim); }
+  .seg button.on { background: #1a2532; color: var(--text); }
+  #pinned { display: none; background: rgba(251,191,36,.12); border-color: rgba(251,191,36,.5); color: #fde68a; cursor: pointer; }
+  #pinned.show { display: inline-flex; }
+  .legend { display: flex; gap: 12px; color: var(--dim); font-size: 11px; }
+  .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: -1px; margin-right: 4px; }
+  #strip { display: grid; grid-template-columns: 1fr auto 1fr; gap: 10px; padding: 6px 14px; border-bottom: 1px solid var(--line);
+           font-family: var(--mono); font-size: 11px; color: var(--dim); }
+  #strip .r { text-align: right; } #strip b { color: var(--text); font-weight: 500; }
+  #canvasWrap { position: relative; min-height: 0; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #tip { position: absolute; pointer-events: none; display: none; background: rgba(9,13,19,.95); border: 1px solid var(--line2);
+         border-radius: 7px; padding: 6px 8px; font: 11px/1.4 var(--mono); color: var(--text); z-index: 5; white-space: nowrap; }
+  #inspector { position: absolute; right: 12px; bottom: 12px; width: 330px; max-height: 70%; overflow: auto; display: none;
+               background: rgba(12,17,24,.96); border: 1px solid var(--line2); border-radius: 10px; padding: 10px 12px; z-index: 4;
+               box-shadow: 0 10px 40px rgba(0,0,0,.5); font-size: 12px; }
+  #inspector.show { display: block; }
+  #inspector h3 { margin: 0 0 6px; font-size: 12px; font-weight: 600; display: flex; justify-content: space-between; }
+  #inspector .x { cursor: pointer; color: var(--dim); }
+  .bars { display: grid; grid-template-columns: 52px 1fr 52px; gap: 3px 8px; align-items: center; font-family: var(--mono); font-size: 11px; }
+  .bar { height: 8px; border-radius: 2px; }
+  .empty-state { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); color: var(--dim2); text-align: center; pointer-events: none; }
+  ::-webkit-scrollbar { width: 9px; } ::-webkit-scrollbar-thumb { background: #1f2a36; border-radius: 9px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo"><span class="q">Qwen</span>o<span class="n">tron</span></div>
+  <div class="sub" id="pairName">NemoQwen live · loading…</div>
+  <div class="grow"></div>
+  <span class="pill" id="statusPill"><span class="dot" id="statusDot"></span><span id="statusText">idle</span></span>
+  <span class="pill">tok/s <b id="tps">–</b></span>
+  <span class="pill">mean gate <b id="mgate">–</b></span>
+  <span class="pill">tokens <b id="ntok">0</b></span>
+  <span class="pill" id="armPill">bridge <b id="arm">–</b></span>
+</header>
+<main>
+  <section id="chat">
+    <div id="transcript"></div>
+    <div id="controls">
+      <label>Mode
+        <select id="mode">
+          <option value="merged">merged (live donor)</option>
+          <option value="persistent">persistent (all positions)</option>
+          <option value="solo">solo (Nemotron alone)</option>
+          <option value="mean">mean (constant donor)</option>
+          <option value="compare">compare (solo vs fused)</option>
+        </select>
+      </label>
+      <label>Temperature<span class="row"><input type="range" id="temp" min="0" max="1.5" step="0.05" value="0.7"><output id="tempO">0.70</output></span></label>
+      <label>Top-p<span class="row"><input type="range" id="topp" min="0.05" max="1" step="0.05" value="0.9"><output id="toppO">0.90</output></span></label>
+      <label id="cmpWrap" style="display:none">Compare fused lane
+        <select id="compareB"><option value="merged">merged</option><option value="persistent">persistent</option></select>
+      </label>
+      <label>Max tokens<input type="number" id="maxTok" min="1" max="1024" value="96"></label>
+      <label>Seed<input type="number" id="seed" min="0" value="0"></label>
+    </div>
+    <div id="composer">
+      <textarea id="input" placeholder="Ask NemoQwen something…  (Enter to send, Shift+Enter for a new line)"></textarea>
+      <div class="btns">
+        <button class="btn primary" id="send">Send</button>
+        <button class="btn stop" id="stop" disabled>Stop</button>
+        <button class="btn" id="clear">Clear</button>
+      </div>
+    </div>
+  </section>
+  <section id="stage">
+    <div id="toolbar">
+      <div class="seg" id="views">
+        <button data-v="pulse" class="on">Current Token Pulse</button>
+        <button data-v="heat">Cumulative Heatmap</button>
+        <button data-v="inspect">Layer Inspector</button>
+      </div>
+      <span class="pill" id="pinned" title="Click to return to live">📌 <span id="pinnedText"></span> · <b>Return to Live</b></span>
+      <select id="follow" style="display:none" title="Which compare lane drives the visualizer">
+        <option value="b">follow fused lane</option><option value="a">follow solo lane</option>
+      </select>
+      <div class="grow"></div>
+      <div class="legend">
+        <span><span class="sw" style="background:var(--cyan)"></span>Qwen routed</span>
+        <span><span class="sw" style="background:var(--amber)"></span>top-1</span>
+        <span><span class="sw" style="background:var(--magenta)"></span>Nemotron routed</span>
+        <span><span class="sw" style="background:var(--emerald)"></span>top-1</span>
+        <span><span class="sw" style="background:var(--violet)"></span>bridge g·a</span>
+      </div>
+    </div>
+    <div id="strip"><div id="stripD">donor –</div><div id="stripB">bridge –</div><div id="stripR" class="r">receiver –</div></div>
+    <div id="canvasWrap">
+      <canvas id="cv"></canvas>
+      <div id="tip"></div>
+      <div id="inspector"></div>
+      <div class="empty-state" id="empty">Send a message — every generated token lights up the experts it used<br>in both models, and the translator arcs show how Qwen feeds Nemotron.</div>
+    </div>
+  </section>
+</main>
+<script>
+"use strict";
+// ---------------------------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------------------------
+const $ = (id) => document.getElementById(id);
+const S = {
+  info: null, models: {}, bridge: { layers: [], slots: [] },
+  events: [], live: null, frozen: null, view: "pulse", follow: "b", mode: "merged",
+  busy: false, abort: null, hover: null, selected: null, selTok: null,
+  gen: { t0: 0, n: 0, gateSum: 0, gateN: 0 }, gScale: 0.05, lastDonorFresh: 0, layout: null,
+};
+
+function makeModel(side, spec) {
+  const layers = spec.moe_layers.slice(), E = spec.n_experts, L = layers.length;
+  const row = new Map(layers.map((l, i) => [l, i]));
+  const off = document.createElement("canvas");
+  off.width = Math.max(1, E); off.height = Math.max(1, L);
+  return { side, spec, layers, row, E, L, k: spec.top_k, pulse: new Float32Array(L * E), hue: new Uint8Array(L * E),
+           cum: new Float32Array(L * E), cumMax: 0, perExpert: new Float32Array(E), off,
+           img: off.getContext("2d").createImageData(Math.max(1, E), Math.max(1, L)), cur: null };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------------------------
+async function boot() {
+  const info = await (await fetch("/api/info")).json();
+  S.info = info;
+  S.models.d = makeModel("d", info.donor);
+  S.models.r = makeModel("r", info.receiver);
+  S.bridge = { layers: info.bridge.layers || [], slots: info.bridge.donor_layers || [] };
+  $("pairName").textContent = `${info.donor.model}  ⇄  ${info.receiver.model}` + (info.mock ? "   [mock]" : "");
+  $("arm").textContent = `${info.bridge.arm} · ${(info.bridge.n_params || 0).toLocaleString()} params`;
+  $("statusDot").className = "dot" + (info.mock ? " mock" : "");
+  try {
+    const u = await (await fetch("/api/usage")).json();
+    loadUsage(S.models.d, u.donor); loadUsage(S.models.r, u.receiver);
+    const h = await (await fetch("/api/history")).json();
+    for (const t of h.turns) { addUser(t.user); addPlain(t.assistant); }
+  } catch (e) { console.warn(e); }
+  resize();
+  requestAnimationFrame(frame);
+  const q = new URLSearchParams(location.search);
+  if (q.get("demo")) { $("input").value = q.get("demo"); if (q.get("mode")) setMode(q.get("mode")); send(); }
+}
+
+function loadUsage(m, u) {
+  if (!u || !u.counts) return;
+  u.counts.forEach((row, i) => row.forEach((c, e) => { m.cum[i * m.E + e] = c; }));
+  recomputeCum(m);
+}
+function recomputeCum(m) {
+  m.cumMax = 0; m.perExpert.fill(0);
+  for (let i = 0; i < m.L; i++) for (let e = 0; e < m.E; e++) {
+    const c = m.cum[i * m.E + e]; if (c > m.cumMax) m.cumMax = c; m.perExpert[e] += c;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Chat
+// ---------------------------------------------------------------------------------------------
+function addUser(text) {
+  const d = document.createElement("div"); d.className = "msg user";
+  d.innerHTML = `<div class="who">You</div><div class="bubble"></div>`;
+  d.querySelector(".bubble").textContent = text;
+  $("transcript").appendChild(d); scrollChat();
+}
+function addPlain(text) {
+  const d = document.createElement("div"); d.className = "msg bot";
+  d.innerHTML = `<div class="who">NemoQwen <span class="tag">(earlier turn)</span></div><div class="bubble"></div>`;
+  d.querySelector(".bubble").textContent = text;
+  $("transcript").appendChild(d);
+}
+function addBot(lanes) {
+  const d = document.createElement("div"); d.className = "msg bot";
+  const names = Object.keys(lanes);
+  const tag = names.length > 1 ? "compare" : lanes[names[0]];
+  d.innerHTML = `<div class="who">NemoQwen <span class="tag">${tag}</span></div>`;
+  const holder = {};
+  const wrap = document.createElement("div");
+  if (names.length > 1) {
+    wrap.className = "lanes";
+    for (const n of names) {
+      const col = document.createElement("div");
+      col.innerHTML = `<div class="lane-h">${n === "a" ? "A" : "B"} · ${lanes[n]}</div><div class="bubble"></div>`;
+      wrap.appendChild(col); holder[n] = col.querySelector(".bubble");
+    }
+  } else {
+    wrap.innerHTML = `<div class="bubble"></div>`; holder[names[0]] = wrap.querySelector(".bubble");
+  }
+  d.appendChild(wrap);
+  const meta = document.createElement("div"); meta.className = "meta"; d.appendChild(meta);
+  for (const n of names) { const c = document.createElement("span"); c.className = "caret"; holder[n].appendChild(c); }
+  $("transcript").appendChild(d); scrollChat();
+  return { holder, meta };
+}
+function scrollChat() { const t = $("transcript"); t.scrollTop = t.scrollHeight; }
+
+function addToken(bot, ev, idx) {
+  const b = bot.holder[ev.lane]; if (!b) return;
+  const sp = document.createElement("span");
+  sp.className = "tok" + (ev.text === "" ? " empty" : "");
+  sp.textContent = ev.text; sp.dataset.i = idx;
+  const g = ev.bridge ? ev.bridge.mean_gate : 0;
+  if (g > 0) sp.style.background = `rgba(167,139,250,${Math.min(0.42, 0.05 + 0.37 * g / Math.max(S.gScale, 1e-6))})`;
+  sp.title = `step ${ev.step} · id ${ev.token_id} · ${ev.ms.toFixed(0)} ms` + (ev.bridge ? ` · gate ${ev.bridge.mean_gate.toFixed(3)}` : "");
+  const caret = b.querySelector(".caret");
+  b.insertBefore(sp, caret);
+  const t = $("transcript"); if (t.scrollHeight - t.scrollTop - t.clientHeight < 80) scrollChat();
+}
+
+$("transcript").addEventListener("click", (e) => {
+  const sp = e.target.closest(".tok"); if (!sp) return;
+  pin(+sp.dataset.i, sp);
+});
+function pin(i, sp) {
+  const ev = S.events[i]; if (!ev) return;
+  if (S.selTok) S.selTok.classList.remove("sel");
+  S.selTok = sp; if (sp) sp.classList.add("sel");
+  S.frozen = ev; setPulseFromEvent(ev);
+  $("pinnedText").textContent = `step ${ev.step} ${JSON.stringify(ev.text)} · ${ev.mode}`;
+  $("pinned").classList.add("show");
+  updateStrip(ev); renderInspector();
+}
+function unpin() {
+  S.frozen = null; if (S.selTok) S.selTok.classList.remove("sel"); S.selTok = null;
+  $("pinned").classList.remove("show");
+  if (S.live) { setPulseFromEvent(S.live); updateStrip(S.live); }
+  renderInspector();
+}
+$("pinned").onclick = unpin;
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") { unpin(); closeInspector(); } });
+
+function setMode(m) { $("mode").value = m; onMode(); }
+function onMode() {
+  S.mode = $("mode").value;
+  const cmp = S.mode === "compare";
+  $("cmpWrap").style.display = cmp ? "" : "none";
+  $("follow").style.display = cmp ? "" : "none";
+}
+$("mode").onchange = onMode;
+$("follow").onchange = () => { S.follow = $("follow").value; };
+for (const [id, o] of [["temp", "tempO"], ["topp", "toppO"]]) {
+  const f = () => { $(o).textContent = (+$(id).value).toFixed(2); }; $(id).oninput = f; f();
+}
+$("input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } });
+$("send").onclick = send;
+$("stop").onclick = () => fetch("/api/stop", { method: "POST", body: "{}" });
+$("clear").onclick = async () => {
+  if (S.busy) await fetch("/api/stop", { method: "POST", body: "{}" });
+  await fetch("/api/clear", { method: "POST", body: "{}" });
+  $("transcript").innerHTML = ""; S.events = []; S.live = null; unpin();
+  for (const m of Object.values(S.models)) { m.pulse.fill(0); m.cum.fill(0); m.cur = null; recomputeCum(m); }
+  S.bridgeCur = null; S.gen = { t0: 0, n: 0, gateSum: 0, gateN: 0 };
+  $("ntok").textContent = "0"; $("tps").textContent = "–"; $("mgate").textContent = "–";
+  $("empty").style.display = ""; updateStrip(null);
+};
+
+function setBusy(b) {
+  S.busy = b; $("send").disabled = b; $("stop").disabled = !b;
+  $("statusText").textContent = b ? "generating" : "idle";
+  $("statusDot").className = "dot" + (b ? " live" : (S.info && S.info.mock ? " mock" : ""));
+}
+
+async function send() {
+  const text = $("input").value.trim();
+  if (!text || S.busy) return;
+  $("input").value = "";
+  addUser(text); setBusy(true); unpin();
+  $("empty").style.display = "none";
+  const body = { message: text, mode: S.mode, temperature: +$("temp").value, top_p: +$("topp").value,
+                 max_new_tokens: +$("maxTok").value, seed: +$("seed").value, compare_b: $("compareB").value };
+  S.gen = { t0: performance.now(), n: 0, gateSum: 0, gateN: 0 };
+  let bot = null;
+  try {
+    const resp = await fetch("/api/chat/stream", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (!resp.ok) { const j = await resp.json().catch(() => ({})); throw new Error(j.error || resp.statusText); }
+    const reader = resp.body.getReader(); const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let k;
+      while ((k = buf.indexOf("\n\n")) >= 0) {
+        const frameTxt = buf.slice(0, k); buf = buf.slice(k + 2);
+        for (const line of frameTxt.split("\n")) {
+          if (!line.startsWith("data: ")) continue;
+          const ev = JSON.parse(line.slice(6));
+          if (ev.type === "start") bot = addBot(ev.lanes);
+          else if (ev.type === "token") onToken(bot, ev);
+          else if (ev.type === "done") onDone(bot, ev);
+          else if (ev.type === "error") throw new Error(ev.error);
+        }
+      }
+    }
+  } catch (err) {
+    const d = document.createElement("div"); d.className = "meta"; d.style.color = "var(--red)";
+    d.textContent = "error: " + err.message; $("transcript").appendChild(d); scrollChat();
+  } finally {
+    if (bot) for (const b of Object.values(bot.holder)) { const c = b.querySelector(".caret"); if (c) c.remove(); }
+    setBusy(false);
+  }
+}
+
+function onToken(bot, ev) {
+  const idx = S.events.push(ev) - 1;
+  addToken(bot, ev, idx);
+  accumulate(ev);
+  S.gen.n++;
+  if (ev.bridge) { S.gen.gateSum += ev.bridge.mean_gate; S.gen.gateN++; }
+  const dt = (performance.now() - S.gen.t0) / 1000;
+  $("tps").textContent = (S.gen.n / Math.max(dt, 1e-3)).toFixed(2);
+  $("ntok").textContent = S.events.length;
+  $("mgate").textContent = S.gen.gateN ? (S.gen.gateSum / S.gen.gateN).toFixed(4) : "closed";
+  const followed = ev.lane === "main" || ev.lane === S.follow;
+  if (followed) {
+    S.live = ev;
+    if (!S.frozen) { pulseEvent(ev); updateStrip(ev); renderInspector(); }
+  }
+}
+function onDone(bot, ev) {
+  if (!bot) return;
+  const parts = Object.entries(ev.lanes).map(([n, l]) => `${n === "main" ? "" : n + ": "}${l.n_tokens} tok, ${l.reason}`);
+  bot.meta.textContent = `${parts.join(" · ")} · ${ev.elapsed_s.toFixed(1)} s · ${ev.tok_per_s.toFixed(2)} tok/s` +
+                         (ev.mean_gate != null ? ` · mean gate ${ev.mean_gate.toFixed(4)}` : "");
+  for (const [n, l] of Object.entries(ev.lanes)) {   // authoritative final text (stop strings cut)
+    const b = bot.holder[n]; if (!b) continue;
+    const shown = Array.from(b.querySelectorAll(".tok")).map((s) => s.textContent).join("");
+    if (shown !== l.text && !b.querySelector(".tok")) b.textContent = l.text;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Telemetry -> buffers
+// ---------------------------------------------------------------------------------------------
+function accumulate(ev) {
+  const add = (m, side) => {
+    if (!side || !side.layers) return;
+    for (const [l, rec] of Object.entries(side.layers)) {
+      const r = m.row.get(+l); if (r === undefined) continue;
+      for (const e of rec.ids) { const i = r * m.E + e; m.cum[i] += 1; if (m.cum[i] > m.cumMax) m.cumMax = m.cum[i]; m.perExpert[e] += 1; }
+    }
+  };
+  add(S.models.r, ev.receiver);
+  if (ev.donor && ev.donor.prefix_changed) add(S.models.d, ev.donor);
+}
+function stamp(m, side, fresh) {
+  m.cur = side || null;
+  if (!side || !side.layers) return;
+  for (const [l, rec] of Object.entries(side.layers)) {
+    const r = m.row.get(+l); if (r === undefined) continue;
+    const w0 = rec.weights[0] || 1;
+    rec.ids.forEach((e, j) => {
+      const i = r * m.E + e;
+      const v = fresh ? 0.55 + 0.45 * rec.weights[j] / w0 : 0.35 + 0.3 * rec.weights[j] / w0;
+      if (v > m.pulse[i]) m.pulse[i] = v;
+      m.hue[i] = j === 0 ? 1 : 0;
+    });
+  }
+}
+function pulseEvent(ev) {
+  stamp(S.models.d, ev.donor, ev.donor && ev.donor.prefix_changed);
+  stamp(S.models.r, ev.receiver, true);
+  if (ev.donor && ev.donor.prefix_changed) S.lastDonorFresh = performance.now();
+  S.bridgeCur = ev.bridge;
+  if (ev.bridge) {
+    const mx = Math.max(...Object.values(ev.bridge.gates_by_layer), 0);
+    S.gScale = Math.max(0.02, Math.max(S.gScale * 0.98, mx * 1.15));
+  }
+}
+function setPulseFromEvent(ev) {
+  for (const m of Object.values(S.models)) { m.pulse.fill(0); }
+  stamp(S.models.d, ev.donor, true); stamp(S.models.r, ev.receiver, true);
+  S.bridgeCur = ev.bridge;
+}
+
+function updateStrip(ev) {
+  if (!ev) { $("stripD").textContent = "donor –"; $("stripB").textContent = "bridge –"; $("stripR").textContent = "receiver –"; return; }
+  const d = ev.donor, r = ev.receiver, b = ev.bridge;
+  const sm = (s) => s && s.summary ? `uniq <b>${s.summary.n_unique}</b> · H<sub>router</sub> <b>${(s.summary.router_entropy_bits || 0).toFixed(2)}</b>b` : "";
+  $("stripD").innerHTML = d ? `Qwen ${sm(d)} · ${d.used ? "<b style='color:var(--cyan)'>feeding</b>" : "shadow"}${d.prefix_changed ? " · <b style='color:var(--emerald)'>fresh</b>" : " · cached"}` : "donor not run";
+  $("stripB").innerHTML = b ? `${b.source} · g̅ <b>${b.mean_gate.toFixed(4)}</b> · <b>${ev.ms.toFixed(0)}</b> ms` : `bridge closed (${ev.mode}) · <b>${ev.ms.toFixed(0)}</b> ms`;
+  $("stripR").innerHTML = `Nemotron ${sm(r)} · token <b>${escapeHtml(JSON.stringify(ev.text))}</b>`;
+}
+function escapeHtml(s) { return s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+
+// ---------------------------------------------------------------------------------------------
+// Layout & drawing
+// ---------------------------------------------------------------------------------------------
+const cv = $("cv"), ctx = cv.getContext("2d");
+let DPR = 1;
+function resize() {
+  const r = $("canvasWrap").getBoundingClientRect();
+  DPR = window.devicePixelRatio || 1;
+  cv.width = Math.max(1, Math.round(r.width * DPR)); cv.height = Math.max(1, Math.round(r.height * DPR));
+  S.layout = computeLayout(r.width, r.height);
+}
+window.addEventListener("resize", resize);
+
+function computeLayout(W, H) {
+  const pad = 12, bridgeW = Math.min(360, Math.max(190, W * 0.25));
+  const panelW = Math.max(120, (W - 2 * pad - bridgeW) / 2);
+  const top = 40, sparkH = 46, bottom = H - sparkH - 24;
+  const d = { x: pad, w: panelW, gl: 30, gr: 34 };
+  d.mx = d.x + d.gl; d.mw = Math.max(10, d.w - d.gl - d.gr);
+  const b = { x: pad + panelW, w: bridgeW };
+  const r = { x: pad + panelW + bridgeW, w: panelW, gl: 0, gr: 62 };
+  r.mx = r.x; r.mw = Math.max(10, r.w - r.gr);
+  const gateW = Math.min(64, bridgeW * 0.22);
+  return { W, H, pad, top, bottom, sparkH, d, b, r, gateW,
+           arcL: d.x + d.w + 4, arcR: r.mx - gateW - 10 };
+}
+function rowY(m, i) { const L = S.layout; return L.top + (i + 0.5) * (L.bottom - L.top) / m.L; }
+
+const COL = {
+  bg: [13, 18, 25], d: [34, 211, 238], dA: [251, 191, 36], r: [232, 121, 249], rA: [52, 211, 153],
+  dTrail: [20, 90, 110], rTrail: [100, 40, 110],
+};
+const HEAT = [[8, 11, 16], [36, 20, 70], [110, 30, 120], [205, 60, 90], [250, 140, 50], [252, 230, 120]];
+function heat(t) {
+  t = Math.min(1, Math.max(0, t)) * (HEAT.length - 1);
+  const i = Math.min(HEAT.length - 2, Math.floor(t)), f = t - i, a = HEAT[i], b = HEAT[i + 1];
+  return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
+}
+
+function paintMatrix(m, dt) {
+  const decay = S.frozen ? 1 : Math.exp(-dt / 0.42);
+  const px = m.img.data, lc = Math.log1p(Math.max(1, m.cumMax));
+  const main = m.side === "d" ? COL.d : COL.r, acc = m.side === "d" ? COL.dA : COL.rA;
+  const trail = m.side === "d" ? COL.dTrail : COL.rTrail;
+  const selRow = S.selected && S.selected.side === m.side ? S.selected.row : -1;
+  const hovRow = S.hover && S.hover.side === m.side ? S.hover.row : -1;
+  for (let i = 0; i < m.L; i++) {
+    for (let e = 0; e < m.E; e++) {
+      const k = i * m.E + e, o = k * 4;
+      const c = m.cum[k], p = m.pulse[k];
+      let rgb;
+      if (S.view === "heat") {
+        rgb = heat(c > 0 ? 0.08 + 0.92 * Math.log1p(c) / lc : 0);
+        if (p > 0) { const h = m.hue[k] ? acc : main; const f = 0.55 * p; rgb = [rgb[0] + (h[0] - rgb[0]) * f, rgb[1] + (h[1] - rgb[1]) * f, rgb[2] + (h[2] - rgb[2]) * f]; }
+      } else {
+        const t = c > 0 ? 0.12 + 0.5 * Math.log1p(c) / lc : 0;
+        rgb = [COL.bg[0] + (trail[0] - COL.bg[0]) * t, COL.bg[1] + (trail[1] - COL.bg[1]) * t, COL.bg[2] + (trail[2] - COL.bg[2]) * t];
+        if (p > 0.004) { const h = m.hue[k] ? acc : main; rgb = [rgb[0] + (h[0] - rgb[0]) * p, rgb[1] + (h[1] - rgb[1]) * p, rgb[2] + (h[2] - rgb[2]) * p]; }
+      }
+      let dim = 1;
+      if (S.view === "inspect" && selRow >= 0 && i !== selRow) dim = 0.35;
+      if (i === hovRow) dim = Math.min(1.25, dim + 0.25);
+      px[o] = rgb[0] * dim; px[o + 1] = rgb[1] * dim; px[o + 2] = rgb[2] * dim; px[o + 3] = 255;
+      if (!S.frozen) m.pulse[k] = p * decay;
+    }
+  }
+  m.off.getContext("2d").putImageData(m.img, 0, 0);
+}
+
+function drawMatrix(m, P, title, colorVar, t) {
+  const L = S.layout, h = L.bottom - L.top, rowH = h / m.L, cellW = P.mw / m.E;
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(m.off, P.mx, L.top, P.mw, h);
+  // row separators
+  if (rowH >= 5) {
+    ctx.strokeStyle = "rgba(8,11,16,.85)"; ctx.lineWidth = 1; ctx.beginPath();
+    for (let i = 1; i < m.L; i++) { const y = Math.round(L.top + i * rowH) + 0.5; ctx.moveTo(P.mx, y); ctx.lineTo(P.mx + P.mw, y); }
+    ctx.stroke();
+  }
+  // glow on the current token's experts
+  const cur = m.cur, main = m.side === "d" ? "34,211,238" : "232,121,249", acc = m.side === "d" ? "251,191,36" : "52,211,153";
+  if (cur && cur.layers && S.view !== "heat") {
+    ctx.globalCompositeOperation = "lighter";
+    const breathe = 0.75 + 0.25 * Math.sin(t / 180);
+    for (const [l, rec] of Object.entries(cur.layers)) {
+      const r = m.row.get(+l); if (r === undefined) continue;
+      const w0 = rec.weights[0] || 1;
+      rec.ids.forEach((e, j) => {
+        const a = (0.25 + 0.5 * rec.weights[j] / w0) * breathe;
+        ctx.fillStyle = `rgba(${j === 0 ? acc : main},${a * 0.45})`;
+        ctx.fillRect(P.mx + e * cellW - 2, L.top + r * rowH - 1.5, cellW + 4, rowH + 3);
+      });
+    }
+    ctx.globalCompositeOperation = "source-over";
+  }
+  // frame + title
+  ctx.strokeStyle = "#1d2733"; ctx.lineWidth = 1; ctx.strokeRect(P.mx - 0.5, L.top - 0.5, P.mw + 1, h + 1);
+  ctx.fillStyle = colorVar; ctx.font = "600 12px Inter, system-ui, sans-serif"; ctx.textBaseline = "alphabetic";
+  ctx.fillText(title, P.mx, 16);
+  ctx.fillStyle = "#7d8b9b"; ctx.font = "11px ui-monospace, monospace";
+  const role = m.side === "d" ? "donor" : "receiver";
+  ctx.fillText(`${role} · ${m.L} MoE layers × ${m.E} experts · top-${m.k}` + (m.side === "d" && cur && !cur.used ? " · shadow" : ""), P.mx, 31);
+  // labels and top-expert badges
+  const step = rowH >= 10 ? 1 : rowH >= 5 ? 2 : 4;
+  ctx.font = `${Math.max(7, Math.min(10, rowH - 1))}px ui-monospace, monospace`; ctx.textBaseline = "middle";
+  const pfx = m.side === "d" ? "Q" : "N";
+  const slotSet = new Set(m.side === "d" ? S.bridge.slots : S.bridge.layers);
+  for (let i = 0; i < m.L; i++) {
+    const y = L.top + (i + 0.5) * rowH, l = m.layers[i];
+    const isSlot = slotSet.has(l);
+    if (i % step === 0 || isSlot) {
+      ctx.fillStyle = isSlot ? (m.side === "d" ? "#67e8f9" : "#f0abfc") : "#56636f";
+      if (m.side === "d") { ctx.textAlign = "right"; ctx.fillText(`${pfx}${l}`, P.mx - 5, y); }
+      else { ctx.textAlign = "left"; ctx.fillText(`${pfx}${l}`, P.mx + P.mw + 5, y); }
+    }
+    const rec = cur && cur.layers ? cur.layers[String(l)] : null;
+    if (rec && (i % step === 0 || rowH >= 7)) {
+      const w = rec.weights[0];
+      ctx.fillStyle = `rgba(${acc},${0.45 + 0.55 * Math.min(1, w * m.k / 2)})`;
+      ctx.textAlign = "left";
+      const bx = m.side === "d" ? P.mx + P.mw + 4 : P.mx + P.mw + 30;
+      ctx.fillText(`#${rec.ids[0]}`, bx, y);
+    }
+  }
+  ctx.textAlign = "left";
+  // sparkline: cumulative usage per expert (summed over layers), current token's experts highlighted
+  const sy0 = L.bottom + 14, sh = L.sparkH - 6;
+  let mx = 0; for (let e = 0; e < m.E; e++) if (m.perExpert[e] > mx) mx = m.perExpert[e];
+  const now = new Set(); if (cur && cur.layers) for (const rec of Object.values(cur.layers)) rec.ids.forEach((e) => now.add(e));
+  for (let e = 0; e < m.E; e++) {
+    const v = mx > 0 ? m.perExpert[e] / mx : 0, bh = Math.max(1, v * sh);
+    ctx.fillStyle = now.has(e) ? `rgb(${acc})` : `rgba(${main},${0.25 + 0.5 * v})`;
+    ctx.fillRect(P.mx + e * cellW + (cellW > 3 ? 0.5 : 0), sy0 + sh - bh, Math.max(1, cellW - (cellW > 3 ? 1 : 0)), bh);
+  }
+  ctx.fillStyle = "#56636f"; ctx.font = "10px ui-monospace, monospace"; ctx.textBaseline = "alphabetic";
+  ctx.fillText("expert frequency (conversation)", P.mx, L.H - 4);
+  ctx.textAlign = "right"; ctx.fillText(`${m.E - 1}`, P.mx + P.mw, L.H - 4); ctx.textAlign = "left";
+}
+
+function bez(x0, y0, x1, y1, t) {
+  const cx0 = x0 + (x1 - x0) * 0.45, cx1 = x1 - (x1 - x0) * 0.45, u = 1 - t;
+  return [u * u * u * x0 + 3 * u * u * t * cx0 + 3 * u * t * t * cx1 + t * t * t * x1,
+          u * u * u * y0 + 3 * u * u * t * y0 + 3 * u * t * t * y1 + t * t * t * y1];
+}
+
+function drawBridge(t) {
+  const L = S.layout, b = S.bridgeCur, md = S.models.d, mr = S.models.r;
+  const x0 = L.arcL, x1 = L.arcR;
+  ctx.fillStyle = "#a78bfa"; ctx.font = "600 12px Inter, system-ui, sans-serif"; ctx.textBaseline = "alphabetic";
+  ctx.fillText("Latent Translator", L.b.x + 14, 16);
+  ctx.fillStyle = "#7d8b9b"; ctx.font = "11px ui-monospace, monospace";
+  const arm = S.info ? S.info.bridge.arm : "";
+  ctx.fillText(b ? `${arm} · ${b.source} · ḡ ${b.mean_gate.toFixed(4)}` : `${arm} · closed`, L.b.x + 14, 31);
+  // donor slot anchors (left), receiver layer anchors (right)
+  const slotY = S.bridge.slots.map((l) => (md.row.has(l) ? rowY(md, md.row.get(l)) : null));
+  const recY = S.bridge.layers.map((l) => (mr.row.has(l) ? rowY(mr, mr.row.get(l)) : null));
+  // faint skeleton
+  ctx.lineWidth = 1; ctx.strokeStyle = "rgba(167,139,250,0.05)";
+  for (const ys of slotY) for (const yr of recY) { if (ys == null || yr == null) continue;
+    ctx.beginPath(); ctx.moveTo(x0, ys); ctx.bezierCurveTo(x0 + (x1 - x0) * .45, ys, x1 - (x1 - x0) * .45, yr, x1, yr); ctx.stroke(); }
+  const flows = [];
+  if (b) {
+    for (const [ls, g] of Object.entries(b.gates_by_layer)) {
+      const ri = S.bridge.layers.indexOf(+ls); if (ri < 0 || recY[ri] == null) continue;
+      const a = b.slot_weights_by_layer[ls] || S.bridge.slots.map(() => 1 / Math.max(1, S.bridge.slots.length));
+      a.forEach((w, k) => { if (slotY[k] != null) flows.push({ ys: slotY[k], yr: recY[ri], v: g * w, g, k, ri }); });
+    }
+  }
+  const vmax = Math.max(1e-9, ...flows.map((f) => f.v));
+  flows.sort((p, q) => p.v - q.v);
+  ctx.globalCompositeOperation = "lighter";
+  for (const f of flows) {
+    const rel = f.v / vmax, abs = Math.min(1, f.g / S.gScale);
+    if (rel < 0.03) continue;
+    const grad = ctx.createLinearGradient(x0, 0, x1, 0);
+    grad.addColorStop(0, `rgba(34,211,238,${0.12 + 0.6 * rel * abs})`);
+    grad.addColorStop(0.5, `rgba(167,139,250,${0.15 + 0.7 * rel * abs})`);
+    grad.addColorStop(1, `rgba(232,121,249,${0.12 + 0.6 * rel * abs})`);
+    ctx.strokeStyle = grad; ctx.lineWidth = 0.6 + 6.5 * rel;
+    ctx.beginPath(); ctx.moveTo(x0, f.ys); ctx.bezierCurveTo(x0 + (x1 - x0) * .45, f.ys, x1 - (x1 - x0) * .45, f.yr, x1, f.yr); ctx.stroke();
+  }
+  // particles along the strongest arcs
+  const top = flows.slice(-36);
+  for (const f of top) {
+    const rel = f.v / vmax; if (rel < 0.15) continue;
+    const n = 1 + Math.round(2 * rel);
+    for (let j = 0; j < n; j++) {
+      const ph = ((t / 1000) * (0.35 + 0.5 * rel) + j / n + f.k * 0.13 + f.ri * 0.07) % 1;
+      const [px, py] = bez(x0, f.ys, x1, f.yr, ph);
+      ctx.fillStyle = `rgba(230,220,255,${0.35 + 0.6 * rel})`;
+      ctx.beginPath(); ctx.arc(px, py, 1.2 + 1.6 * rel, 0, 2 * Math.PI); ctx.fill();
+    }
+  }
+  ctx.globalCompositeOperation = "source-over";
+  // anchors
+  for (const ys of slotY) if (ys != null) { ctx.fillStyle = "#22d3ee"; ctx.beginPath(); ctx.arc(x0, ys, 2.4, 0, 2 * Math.PI); ctx.fill(); }
+  // gate bars (absolute, auto-scaled), growing left from the receiver matrix
+  const gx1 = L.r.mx - 5, gw = L.gateW;
+  ctx.font = "9px ui-monospace, monospace"; ctx.textBaseline = "middle";
+  const rowH = (L.bottom - L.top) / mr.L;
+  S.bridge.layers.forEach((l, ri) => {
+    const y = recY[ri]; if (y == null) return;
+    const g = b && b.gates_by_layer[String(l)] != null ? b.gates_by_layer[String(l)] : 0;
+    const len = Math.min(1, g / S.gScale) * gw;
+    ctx.fillStyle = "rgba(167,139,250,0.10)"; ctx.fillRect(gx1 - gw, y - Math.max(1.5, rowH * 0.3), gw, Math.max(3, rowH * 0.6));
+    ctx.fillStyle = `rgba(196,181,253,${0.5 + 0.5 * Math.min(1, g / S.gScale)})`;
+    ctx.fillRect(gx1 - len, y - Math.max(1.5, rowH * 0.3), len, Math.max(3, rowH * 0.6));
+    ctx.fillStyle = "#e9d5ff"; ctx.beginPath(); ctx.arc(x1, y, 2.2, 0, 2 * Math.PI); ctx.fill();
+  });
+  ctx.fillStyle = "#56636f"; ctx.textAlign = "right"; ctx.textBaseline = "middle"; ctx.font = "10px ui-monospace, monospace";
+  ctx.fillText(`gate 0–${S.gScale.toFixed(3)}`, gx1, L.bottom + 10); ctx.textAlign = "left";
+  // donor confidence meter + freshness light
+  const ev = S.frozen || S.live, conf = ev && ev.donor ? ev.donor.conf : null;
+  const cx = L.b.x + 14, cy = L.bottom + 24, cw = L.b.w - 28;
+  const rows = [["entropy", conf ? Math.min(1, conf.entropy_bits / 8) : 0, conf ? conf.entropy_bits.toFixed(2) + " b" : "–", "#f472b6"],
+                ["max p", conf ? conf.max_prob : 0, conf ? conf.max_prob.toFixed(3) : "–", "#22d3ee"],
+                ["margin", conf ? conf.margin : 0, conf ? conf.margin.toFixed(3) : "–", "#34d399"]];
+  ctx.font = "10px ui-monospace, monospace"; ctx.textBaseline = "middle";
+  rows.forEach(([name, v, txt, c], j) => {
+    const y = cy + j * 12;
+    ctx.fillStyle = "#7d8b9b"; ctx.fillText(name, cx, y);
+    ctx.fillStyle = "#16202b"; ctx.fillRect(cx + 52, y - 3, cw - 112, 6);
+    ctx.fillStyle = c; ctx.fillRect(cx + 52, y - 3, (cw - 112) * Math.max(0, Math.min(1, v)), 6);
+    ctx.fillStyle = "#d9e2ec"; ctx.fillText(txt, cx + cw - 54, y);
+  });
+  const age = (performance.now() - S.lastDonorFresh) / 1000, on = !S.frozen && age < 0.35;
+  const lbl = cw > 250 ? "donor conf · fresh prefix" : "donor conf";
+  ctx.fillStyle = "#56636f"; ctx.fillText(lbl, cx, cy - 14);
+  ctx.fillStyle = on ? "#34d399" : "#1f2a36"; ctx.beginPath(); ctx.arc(cx + ctx.measureText(lbl).width + 8, cy - 14, 3.5, 0, 2 * Math.PI); ctx.fill();
+}
+
+let lastT = performance.now();
+function frame(t) {
+  const dt = Math.min(0.1, (t - lastT) / 1000); lastT = t;
+  const L = S.layout;
+  if (L && S.models.d) {
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.clearRect(0, 0, L.W, L.H);
+    paintMatrix(S.models.d, dt); paintMatrix(S.models.r, dt);
+    drawMatrix(S.models.d, L.d, S.models.d.spec.model, "#22d3ee", t);
+    drawBridge(t);
+    drawMatrix(S.models.r, L.r, S.models.r.spec.model, "#e879f9", t);
+  }
+  requestAnimationFrame(frame);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hover, selection, inspector
+// ---------------------------------------------------------------------------------------------
+function hit(x, y) {
+  const L = S.layout; if (!L || y < L.top || y > L.bottom) return null;
+  for (const [side, P] of [["d", L.d], ["r", L.r]]) {
+    const m = S.models[side];
+    if (x >= P.mx - (side === "d" ? P.gl : 0) && x <= P.mx + P.mw + (side === "r" ? P.gr : 0)) {
+      const row = Math.min(m.L - 1, Math.floor((y - L.top) / ((L.bottom - L.top) / m.L)));
+      const e = x >= P.mx && x < P.mx + P.mw ? Math.floor((x - P.mx) / (P.mw / m.E)) : -1;
+      return { side, row, e };
+    }
+  }
+  return null;
+}
+cv.addEventListener("mousemove", (ev) => {
+  const r = cv.getBoundingClientRect(), x = ev.clientX - r.left, y = ev.clientY - r.top;
+  const h = hit(x, y); S.hover = h;
+  const tip = $("tip");
+  if (!h) { tip.style.display = "none"; cv.style.cursor = "default"; return; }
+  cv.style.cursor = "pointer";
+  const m = S.models[h.side], l = m.layers[h.row];
+  const rec = m.cur && m.cur.layers ? m.cur.layers[String(l)] : null;
+  let html = `<b>${h.side === "d" ? "Qwen Q" : "Nemotron N"}${l}</b>`;
+  if (h.e >= 0) {
+    const j = rec ? rec.ids.indexOf(h.e) : -1;
+    html += ` · expert <b>#${h.e}</b><br>now: ${j >= 0 ? `routed, w=${rec.weights[j].toFixed(3)} (rank ${j + 1})` : "not routed"}` +
+            `<br>conversation: ${m.cum[h.row * m.E + h.e]} tokens`;
+  }
+  if (rec) html += `<br>top-${m.k}: ${rec.ids.slice(0, 8).join(", ")}`;
+  if (h.side === "r" && S.bridgeCur && S.bridgeCur.gates_by_layer[String(l)] != null) html += `<br>gate g=${S.bridgeCur.gates_by_layer[String(l)].toFixed(4)}`;
+  html += `<br><span style="color:#56636f">click to inspect layer</span>`;
+  tip.innerHTML = html; tip.style.display = "block";
+  const tw = tip.offsetWidth;
+  tip.style.left = Math.min(r.width - tw - 8, x + 14) + "px"; tip.style.top = (y + 14) + "px";
+});
+cv.addEventListener("mouseleave", () => { S.hover = null; $("tip").style.display = "none"; });
+cv.addEventListener("click", (ev) => {
+  const r = cv.getBoundingClientRect(); const h = hit(ev.clientX - r.left, ev.clientY - r.top);
+  if (!h) return;
+  S.selected = { side: h.side, row: h.row };
+  renderInspector();
+});
+for (const b of document.querySelectorAll("#views button")) {
+  b.onclick = () => {
+    S.view = b.dataset.v;
+    for (const o of document.querySelectorAll("#views button")) o.classList.toggle("on", o === b);
+    if (S.view === "inspect" && !S.selected) S.selected = { side: "r", row: Math.floor(S.models.r.L / 2) };
+    renderInspector();
+  };
+}
+function closeInspector() { S.selected = null; renderInspector(); }
+
+function bars(items, color, fmt) {
+  const mx = Math.max(1e-9, ...items.map((i) => i[1]));
+  return `<div class="bars">` + items.map(([k, v]) =>
+    `<span>${k}</span><span class="bar" style="width:${(100 * v / mx).toFixed(1)}%;background:${color}"></span><span style="text-align:right">${fmt(v)}</span>`).join("") + `</div>`;
+}
+function renderInspector() {
+  const box = $("inspector");
+  if (!S.selected) { box.classList.remove("show"); return; }
+  const { side, row } = S.selected, m = S.models[side], l = m.layers[row];
+  const ev = S.frozen || S.live;
+  const part = ev ? (side === "d" ? ev.donor : ev.receiver) : null;
+  const rec = part && part.layers ? part.layers[String(l)] : null;
+  let html = `<h3><span>${side === "d" ? "Qwen3 donor · layer Q" : "Nemotron receiver · layer N"}${l}${S.frozen ? " · 📌 pinned" : ""}</span><span class="x" id="inspX">✕</span></h3>`;
+  if (rec) {
+    html += `<div class="meta">routed experts for token ${ev ? JSON.stringify(ev.text) : ""} (normalized weights)</div>`;
+    html += bars(rec.ids.map((e, j) => [`#${e}`, rec.weights[j]]), side === "d" ? "var(--cyan)" : "var(--magenta)", (v) => v.toFixed(3));
+  } else html += `<div class="meta">no routing recorded for this layer yet</div>`;
+  if (side === "r" && ev && ev.bridge && ev.bridge.gates_by_layer[String(l)] != null) {
+    const g = ev.bridge.gates_by_layer[String(l)], a = ev.bridge.slot_weights_by_layer[String(l)];
+    html += `<div class="meta" style="margin-top:8px">translator gate g = <b style="color:var(--violet)">${g.toFixed(4)}</b>${a ? " · donor slot attention a<sub>l,k</sub>" : ""}</div>`;
+    if (a) html += bars(a.map((w, k) => [`Q${S.bridge.slots[k]}`, w]), "var(--violet)", (v) => v.toFixed(3));
+  }
+  const cnt = []; for (let e = 0; e < m.E; e++) { const c = m.cum[row * m.E + e]; if (c) cnt.push([e, c]); }
+  cnt.sort((p, q) => q[1] - p[1]);
+  if (cnt.length) {
+    html += `<div class="meta" style="margin-top:8px">most used in this layer (conversation)</div>`;
+    html += bars(cnt.slice(0, 8).map(([e, c]) => [`#${e}`, c]), side === "d" ? "var(--amber)" : "var(--emerald)", (v) => String(v));
+  }
+  if (part && part.summary) {
+    const s = part.summary;
+    html += `<div class="meta" style="margin-top:8px">token: ${s.n_unique} distinct experts over ${m.L} layers · router entropy ${(s.router_entropy_bits || 0).toFixed(2)} b · top-k entropy ${(s.topk_entropy_bits || 0).toFixed(2)} b</div>`;
+  }
+  box.innerHTML = html; box.classList.add("show");
+  box.style.left = side === "r" ? "12px" : "auto"; box.style.right = side === "r" ? "auto" : "12px";
+  $("inspX").onclick = closeInspector;
+}
+
+boot().catch((e) => { $("pairName").textContent = "failed to load /api/info: " + e.message; });
+</script>
+</body>
+</html>

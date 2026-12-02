@@ -54,13 +54,16 @@ from scripts.pilot_probe_bridge import known_bytes
 LN2 = math.log(2.0)
 
 TIER_SPECS: dict[str, dict] = {
-    "XXS":      dict(d_lat=32,  n_heads=4, n_enc=1, n_dec=1, d_ff=64,  d_recv_proj=0,   geom_only=True,  is_const=False),
-    "XS":       dict(d_lat=16,  n_heads=2, n_enc=1, n_dec=1, d_ff=32,  d_recv_proj=8,   geom_only=False, is_const=False),
-    "S":        dict(d_lat=32,  n_heads=4, n_enc=1, n_dec=1, d_ff=64,  d_recv_proj=16,  geom_only=False, is_const=False),
-    "M":        dict(d_lat=64,  n_heads=4, n_enc=2, n_dec=2, d_ff=128, d_recv_proj=32,  geom_only=False, is_const=False),
-    "L":        dict(d_lat=128, n_heads=4, n_enc=3, n_dec=3, d_ff=256, d_recv_proj=64,  geom_only=False, is_const=False),
-    "XL":       dict(d_lat=256, n_heads=8, n_enc=4, n_dec=4, d_ff=512, d_recv_proj=128, geom_only=False, is_const=False),
-    "XL_const": dict(d_lat=256, n_heads=8, n_enc=4, n_dec=4, d_ff=512, d_recv_proj=128, geom_only=False, is_const=True),
+    "XXS":       dict(d_lat=32,  n_heads=4, n_enc=1, n_dec=1, d_ff=64,  d_recv_proj=0,   geom_only=True,  reset_vertical=False, is_const=False),
+    "XXS_reset": dict(d_lat=32,  n_heads=4, n_enc=1, n_dec=1, d_ff=64,  d_recv_proj=0,   geom_only=True,  reset_vertical=True,  is_const=False),
+    "M_geom":    dict(d_lat=64,  n_heads=4, n_enc=2, n_dec=2, d_ff=128, d_recv_proj=0,   geom_only=True,  reset_vertical=False, is_const=False),
+    "L_geom":    dict(d_lat=128, n_heads=4, n_enc=3, n_dec=3, d_ff=256, d_recv_proj=0,   geom_only=True,  reset_vertical=False, is_const=False),
+    "XS":        dict(d_lat=16,  n_heads=2, n_enc=1, n_dec=1, d_ff=32,  d_recv_proj=8,   geom_only=False, reset_vertical=False, is_const=False),
+    "S":         dict(d_lat=32,  n_heads=4, n_enc=1, n_dec=1, d_ff=64,  d_recv_proj=16,  geom_only=False, reset_vertical=False, is_const=False),
+    "M":         dict(d_lat=64,  n_heads=4, n_enc=2, n_dec=2, d_ff=128, d_recv_proj=32,  geom_only=False, reset_vertical=False, is_const=False),
+    "L":         dict(d_lat=128, n_heads=4, n_enc=3, n_dec=3, d_ff=256, d_recv_proj=64,  geom_only=False, reset_vertical=False, is_const=False),
+    "XL":        dict(d_lat=256, n_heads=8, n_enc=4, n_dec=4, d_ff=512, d_recv_proj=128, geom_only=False, reset_vertical=False, is_const=False),
+    "XL_const":  dict(d_lat=256, n_heads=8, n_enc=4, n_dec=4, d_ff=512, d_recv_proj=128, geom_only=False, reset_vertical=False, is_const=True),
 }
 
 
@@ -87,6 +90,8 @@ def main() -> int:
     ap.add_argument("--p-wrong", type=float, default=0.20)
     ap.add_argument("--dropout", type=float, default=0.15)
     ap.add_argument("--tag", default="v2")
+    ap.add_argument("--reader", default="n", choices=("n", "q"))
+    ap.add_argument("--donor", default="q", choices=("q", "n"))
     args = ap.parse_args()
 
     t0 = time.time()
@@ -95,13 +100,12 @@ def main() -> int:
         assert t in TIER_SPECS, f"Unknown tier {t!r}"
     seeds = [int(s) for s in args.seeds.split(",") if s.strip()]
     cfg = PilotConfig.from_yaml(args.config)
-    out_dir = Path(cfg.out_dir) / f"multidomain_{args.tag}_nq"
+    out_dir = Path(cfg.out_dir) / f"multidomain_{args.tag}_{args.reader}{args.donor}"
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     plan = json.loads((out_dir / "plan.json").read_text())
     MD = torch.load(out_dir / "donor_all.pt", map_location="cpu", weights_only=False)
     MR = torch.load(out_dir / "reader_all.pt", map_location="cpu", weights_only=False)
-    rg = torch.load(out_dir / "ridges_moe_cum.pt", map_location="cpu", weights_only=False)
     d_layers = list(MD["layers"])
     r_layers = list(MR["layers"])
     sl = MD["split_lens"]
@@ -111,6 +115,34 @@ def main() -> int:
     seal_sl = slice(n_fit + n_val, n_fit + n_val + n_seal)
 
     x_fit_rms = {l: MR["all"]["layers"][l]["x"][fit_sl] for l in r_layers}
+
+    ridge_p = out_dir / "ridges_moe_cum.pt"
+    if ridge_p.exists():
+        rg = torch.load(ridge_p, map_location="cpu", weights_only=False)
+    else:
+        print(f"[dt_scale:{args.out_tag}] Fitting WP4 moe_cum ridges for {args.donor}->{args.reader} ({len(r_layers)} reader x {len(d_layers)} donor layers)...", flush=True)
+        H_tmp = _stack_family_raw(MD["all"], d_layers, "moe_cum")
+        y_fit_r = {l: MR["all"]["layers"][l]["x"][fit_sl] for l in r_layers}
+        y_val_r = {l: MR["all"]["layers"][l]["x"][val_sl] for l in r_layers}
+        W_by_l = {l: [] for l in r_layers}
+        b_by_l = {l: [] for l in r_layers}
+        for ki in range(H_tmp.shape[1]):
+            hf = H_tmp[fit_sl, ki].to(device=dev, dtype=torch.float32)
+            hv = H_tmp[val_sl, ki].to(device=dev, dtype=torch.float32)
+            aff_l, _ = midprobe.fit_mid_ridge_multi(hf, y_fit_r, hv, y_val_r, lambdas=(500.0, 2000.0, 5000.0, 10000.0, 25000.0, 50000.0))
+            for l in r_layers:
+                Wl, bl = aff_l[l]
+                W_by_l[l].append(Wl.to(torch.bfloat16).cpu())
+                b_by_l[l].append(bl.to(torch.bfloat16).cpu())
+            del hf, hv
+        rg = {
+            "W_eff": {l: torch.stack(W_by_l[l], dim=0) for l in r_layers},
+            "b_eff": {l: torch.stack(b_by_l[l], dim=0) for l in r_layers},
+        }
+        torch.save(rg, ridge_p)
+        del H_tmp, y_fit_r, y_val_r
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
     del MR
 
     fit_wins = plan["splits"]["fit"]
@@ -172,20 +204,20 @@ def main() -> int:
     train_jl = Path(cfg.train_dir) / "train.jsonl"
     with train_jl.open() as f:
         texts_tr = [json.loads(ln)["text"] for ln in f if ln.strip()]
-    vr = load_views(views_path(train_jl, "n"))
-    vd = load_views(views_path(train_jl, "q"))
+    vr = load_views(views_path(train_jl, args.reader))
+    vd = load_views(views_path(train_jl, args.donor))
     fit_rows, fit_pos, fit_tgts = _window_inputs(fit_wins, vr)
     val_rows, val_pos, val_tgts = _window_inputs(val_wins, vr)
     seal_rows, seal_pos, seal_tgts = _window_inputs(seal_wins, vr)
     seal_tgts_flat = [t for ts in seal_tgts for t in ts]
 
-    tok_n = AutoTokenizer.from_pretrained(hf_id_of(cfg.models["n"]))
-    tok_q = AutoTokenizer.from_pretrained(hf_id_of(cfg.models["q"]))
+    tok_n = AutoTokenizer.from_pretrained(hf_id_of(cfg.models[args.reader]))
+    tok_q = AutoTokenizer.from_pretrained(hf_id_of(cfg.models[args.donor]))
     pad = pad_id(tok_n)
 
-    d_dense = torch.load(Path(cfg.models["q"]) / "dense.pt", map_location="cpu", weights_only=True)
+    d_dense = torch.load(Path(cfg.models[args.donor]) / "dense.pt", map_location="cpu", weights_only=True)
     d_head_w = d_dense["lm_head.weight"]
-    n_head_r = json.loads((Path(cfg.models["n"]) / "config.json").read_text())["vocab_size"]
+    n_head_r = json.loads((Path(cfg.models[args.reader]) / "config.json").read_text())["vocab_size"]
     spell_n = vb.vocab_bytes(tok_n, n_head_r)
     spell_q = vb.vocab_bytes(tok_q, d_head_w.shape[0])
     kb_seal = known_bytes(seal_wins, texts_tr, vr, vd, spell_n, spell_q)["fresh"]
@@ -195,8 +227,8 @@ def main() -> int:
     if dev.type == "cuda":
         torch.cuda.empty_cache()
 
-    print(f"[dt_scale:{args.out_tag}] Loading frozen Nemotron-30B on {dev} | tiers={tiers} | steps={args.steps} | bw={args.batch_windows}...", flush=True)
-    lm_n = load_quantized(cfg.models["n"], dev)
+    print(f"[dt_scale:{args.out_tag}] Loading frozen reader={args.reader} (donor={args.donor}) on {dev} | tiers={tiers} | steps={args.steps} | bw={args.batch_windows}...", flush=True)
+    lm_n = load_quantized(cfg.models[args.reader], dev)
     lm_n.eval()
     for p in lm_n.parameters():
         p.requires_grad_(False)
@@ -234,7 +266,7 @@ def main() -> int:
                 r_layers, d_reader, d_donor, K, W_eff_23, b_eff_23,
                 d_lat=sp["d_lat"], n_heads=sp["n_heads"], n_enc=sp["n_enc"], n_dec=sp["n_dec"],
                 d_ff=sp["d_ff"], d_recv_proj=sp["d_recv_proj"], conf_dim=3,
-                dropout=args.dropout, null_bias_init=2.2, reset_vertical=False, geom_only=sp["geom_only"],
+                dropout=args.dropout, null_bias_init=2.2, reset_vertical=sp["reset_vertical"], geom_only=sp["geom_only"],
             )
             m.set_x_rms(x_fit_rms)
             trs[t] = m.to(dev)
