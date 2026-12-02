@@ -466,6 +466,7 @@ class LatentDecisionTransformer(nn.Module):
         dropout: float = 0.15,
         null_bias_init: float = 2.2,
         reset_vertical: bool = False,
+        geom_only: bool = False,
     ):
         super().__init__()
         self.layers = sorted(set(layers))
@@ -479,14 +480,15 @@ class LatentDecisionTransformer(nn.Module):
         self.n_dec = n_dec
         self.conf_dim = int(conf_dim)
         self.reset_vertical = bool(reset_vertical)
+        self.geom_only = bool(geom_only)
 
         for l in self.layers:
             self.register_buffer(f"W_{l}", W_eff[l].detach().clone())
             self.register_buffer(f"b_{l}", b_eff[l].detach().clone())
             self.register_buffer(f"xrms_{l}", torch.tensor(1.0))
 
-        # Donor Latent Encoder (2 Transformer blocks over K donor depths + optional conf token)
-        self.donor_proj = nn.Linear(d_donor, d_lat, bias=True)
+        # Donor Latent Encoder (n_enc Transformer blocks over K donor depths + optional conf token)
+        self.donor_proj = nn.Linear(2 if self.geom_only else d_donor, d_lat, bias=True)
         self.donor_ln_in = nn.LayerNorm(d_lat)
         self.donor_depth_emb = nn.Parameter(torch.randn(n_slots, d_lat) * 0.02)
         if self.conf_dim > 0:
@@ -498,9 +500,14 @@ class LatentDecisionTransformer(nn.Module):
         self.donor_ln_out = nn.LayerNorm(d_lat)
 
         # Shared lean receiver encoder + geometric cue encoder + depth embeddings
-        self.recv_ln = nn.LayerNorm(d_reader)
-        self.recv_proj = nn.Linear(d_reader, d_recv_proj, bias=False)
-        self.recv_to_lat = nn.Linear(d_recv_proj + 4 * n_slots, d_lat, bias=True)
+        if not self.geom_only:
+            self.recv_ln = nn.LayerNorm(d_reader)
+            self.recv_proj = nn.Linear(d_reader, d_recv_proj, bias=False)
+            self.recv_to_lat = nn.Linear(d_recv_proj + 4 * n_slots, d_lat, bias=True)
+        else:
+            self.recv_ln = None
+            self.recv_proj = None
+            self.recv_to_lat = nn.Linear(4 * n_slots, d_lat, bias=True)
         self.recv_depth_emb = nn.Parameter(torch.randn(len(self.layers), d_lat) * 0.02)
 
         # Vertically-Causal Receiver Latent Decoder (2 Transformer decoder blocks)
@@ -541,7 +548,13 @@ class LatentDecisionTransformer(nn.Module):
         h_donor_raw: torch.Tensor | None = None,
     ) -> dict:
         hd = h_donor.float()
-        toks = self.donor_ln_in(self.donor_proj(self.drop(hd))) + self.donor_depth_emb.unsqueeze(0)
+        if self.geom_only:
+            rms_d = hd.pow(2).mean(dim=-1, keepdim=True).clamp_min(1e-8).sqrt().log()
+            abs_d = hd.abs().mean(dim=-1, keepdim=True)
+            d_in = torch.cat([rms_d, abs_d], dim=-1)  # [M, K, 2]
+        else:
+            d_in = self.drop(hd)
+        toks = self.donor_ln_in(self.donor_proj(d_in)) + self.donor_depth_emb.unsqueeze(0)
         if self.conf_dim > 0 and conf is not None:
             ctok = (self.conf_proj(conf.float()) + self.conf_tok_emb).unsqueeze(1)
             toks = torch.cat([toks, ctok], dim=1)
@@ -572,8 +585,11 @@ class LatentDecisionTransformer(nn.Module):
         log_x = torch.log(x_norm / xrms.clamp_min(1e-6)).expand_as(cos)
         gf = torch.stack([cos, log_nr, rel_d, log_x], dim=-1)  # [M, K, 4]
 
-        xr = self.drop(self.recv_proj(self.recv_ln(xf)))  # [M, d_recv_proj]
-        q = self.recv_to_lat(torch.cat([xr, gf.reshape(xf.shape[0], -1)], dim=-1)) + self.recv_depth_emb[ri].unsqueeze(0)
+        if self.geom_only:
+            q = self.recv_to_lat(gf.reshape(xf.shape[0], -1)) + self.recv_depth_emb[ri].unsqueeze(0)
+        else:
+            xr = self.drop(self.recv_proj(self.recv_ln(xf)))  # [M, d_recv_proj]
+            q = self.recv_to_lat(torch.cat([xr, gf.reshape(xf.shape[0], -1)], dim=-1)) + self.recv_depth_emb[ri].unsqueeze(0)
         z = q.unsqueeze(1)  # [M, 1, d_lat]
 
         mem = state["donor_mem"]
@@ -809,6 +825,7 @@ def train_translators_ce(
         for k in names
     }
     gen = torch.Generator().manual_seed(seed + 4242)
+    gen_wr = torch.Generator().manual_seed(seed + 9091)
 
     best_val = {k: 1e9 for k in names}
     best_step = {k: 0 for k in names}
@@ -859,21 +876,24 @@ def train_translators_ce(
         flat_idx = [p for w in w_pick for p in range(win_offs[w][0], win_offs[w][1])]
         idx_t = torch.tensor(flat_idx, dtype=torch.long)
 
-        # Build per-arm donor batches (with cross-domain wrong-donor exposure where p_wrong > 0)
+        # Build per-arm donor batches (shared wrong-donor draw per step so split-GPU runs see identical batches!)
         h_batch: list[torch.Tensor] = []
         hr_batch: list[torch.Tensor | None] = []
         c_batch: list[torch.Tensor | None] = []
+        wr_u = torch.rand(len(idx_t), generator=gen_wr)
+        wr_pick_pool = {}
+        for mi in range(len(idx_t)):
+            d_i = pos_dom[int(idx_t[mi])]
+            pool_o = other_dom_idx[d_i]
+            if len(pool_o) > 0:
+                wr_pick_pool[mi] = int(pool_o[int(torch.randint(0, len(pool_o), (1,), generator=gen_wr).item())])
         for k in names:
             pw = p_wrong_by_arm.get(k, 0.0)
             idx_k = idx_t.clone()
             if pw > 0.0:
-                mask_w = torch.rand(len(idx_k), generator=gen) < pw
-                for mi in torch.nonzero(mask_w, as_tuple=False).squeeze(-1).tolist():
-                    d_i = pos_dom[int(idx_t[mi])]
-                    pool_o = other_dom_idx[d_i]
-                    if len(pool_o) > 0:
-                        r_o = int(torch.randint(0, len(pool_o), (1,), generator=gen).item())
-                        idx_k[mi] = pool_o[r_o]
+                for mi in torch.nonzero(wr_u < pw, as_tuple=False).squeeze(-1).tolist():
+                    if mi in wr_pick_pool:
+                        idx_k[mi] = wr_pick_pool[mi]
             h_batch.append(H_fit[k][idx_k].to(dev, non_blocking=True))
             hr_k = None if H_fit_raw is None else H_fit_raw.get(k)
             hr_batch.append(None if hr_k is None else hr_k[idx_k].to(dev, non_blocking=True))

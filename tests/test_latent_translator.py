@@ -233,4 +233,17 @@ def test_latent_decision_transformer_causality_and_reset_ablation():
     assert dt_v.donor_proj.weight.grad.abs().sum() > 0
     assert dt_v.recv_proj.weight.grad.abs().sum() > 0
 
+    # geom_only=True XXS tier works cleanly with zero raw-hidden projection weights and full grad flow
+    dt_g = lt.LatentDecisionTransformer(
+        layers, d_r, d_d, K, W_eff, b_eff, d_lat=32, n_heads=4, n_enc=1, n_dec=1, d_ff=64, conf_dim=3, dropout=0.0, geom_only=True
+    )
+    assert dt_g.recv_proj is None and dt_g.donor_proj.in_features == 2
+    st_g = dt_g.begin_pass(hd, cf, h_donor_raw=hdr)
+    xg = xs[1].clone()
+    for l in layers:
+        xg, _ = dt_g.step_layer(l, xg, st_g)
+    xg.pow(2).mean().backward()
+    assert dt_g.donor_proj.weight.grad.abs().sum() > 0
+    assert dt_g.recv_to_lat.weight.grad.abs().sum() > 0
+
 
