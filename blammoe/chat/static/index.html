@@ -121,6 +121,7 @@
           <option value="nq">NemoQwen (Q → N)</option>
           <option value="qn">Qwenotron (N → Q)</option>
           <option value="bi">Bidirectional (Q ⇄ N)</option>
+          <option value="coupled">Coupled (Q ⇄ LaM ⇄ N, 1-pass)</option>
         </select>
       </label>
       <label id="polWrap" style="display:none">Speaker policy
@@ -200,8 +201,9 @@ const S = {
   busy: false, abort: null, hover: null, selected: null, selTok: null,
   gen: { t0: 0, n: 0, gateSum: 0, gateN: 0 }, lastFresh: { q: 0, n: 0 }, layout: null,
 };
-const DIR_LABEL = { nq: "NemoQwen", qn: "Qwenotron", bi: "Qwenotron ⇄ NemoQwen" };
-const DIR_ARROW = { nq: "→", qn: "←", bi: "⇄" };
+const DIR_LABEL = { nq: "NemoQwen", qn: "Qwenotron", bi: "Qwenotron ⇄ NemoQwen", coupled: "Coupled Q ⇄ LaM ⇄ N" };
+const DIR_ARROW = { nq: "→", qn: "←", bi: "⇄", coupled: "⇄" };
+const isBi = (d) => d === "bi" || d === "coupled";
 const MODEL_TAG = { q: "Qwen", n: "Nemotron" };
 
 // HTML is only ever built through h`...`: every interpolation is escaped unless wrapped in raw()
@@ -226,7 +228,7 @@ function makeModel(side, spec) {
            img: off.getContext("2d").createImageData(Math.max(1, E), Math.max(1, L)), cur: null };
 }
 const bridgeOf = (spec) => (spec ? { layers: spec.layers || [], slots: spec.donor_layers || [], spec } : null);
-const shows = (d) => !!S.bridges[d] && (S.dir === d || S.dir === "bi");
+const shows = (d) => !!S.bridges[d] && (S.dir === d || isBi(S.dir));
 
 // ---------------------------------------------------------------------------------------------
 // Boot
@@ -262,18 +264,19 @@ async function boot() {
 function setDirection(d) {
   S.dir = S.dirs.includes(d) ? d : S.dirs[0];
   $("direction").value = S.dir;
-  const bi = S.dir === "bi";
+  const bi = isBi(S.dir);
   $("polWrap").style.display = bi ? "" : "none";
   $("spkPill").style.display = bi ? "" : "none";
   const logo = { nq: h`<span class="n">Nemo</span><span class="q">Qwen</span>`,
                  qn: h`<span class="q">Qwen</span>o<span class="n">tron</span>`,
-                 bi: h`<span class="q">Qwen</span>o<span class="n">tron</span> ⇄ <span class="n">Nemo</span><span class="q">Qwen</span>` };
+                 bi: h`<span class="q">Qwen</span>o<span class="n">tron</span> ⇄ <span class="n">Nemo</span><span class="q">Qwen</span>`,
+                 coupled: h`<span class="q">Qwen</span> ⇄ LaM ⇄ <span class="n">Nemo</span>` };
   $("logo").innerHTML = logo[S.dir];
-  const kind = bi ? "bidirectional" : "1-way";
+  const kind = S.dir === "coupled" ? "coupled 1-pass" : (bi ? "bidirectional" : "1-way");
   $("pairName").textContent = `${S.models.q.spec.model}  ${DIR_ARROW[S.dir]}  ${S.models.n.spec.model}  (${kind})` + (S.info.mock ? "   [mock]" : "");
   const armTxt = (d2) => { const b = S.bridges[d2]; return b ? `${b.spec.arm} · ${(b.spec.n_params || 0).toLocaleString()} params` : "–"; };
-  $("arm").textContent = bi ? `Q→N ${S.bridges.nq.spec.arm} · N→Q ${S.bridges.qn.spec.arm}` : armTxt(S.dir);
-  $("soloOpt").textContent = { nq: "solo (Nemotron alone)", qn: "solo (Qwen alone)", bi: "solo (both unfused)" }[S.dir];
+  $("arm").textContent = S.dir === "coupled" ? `CoupledStageLaM · 1-pass Q ⇄ N` : (bi ? `Q→N ${S.bridges.nq.spec.arm} · N→Q ${S.bridges.qn.spec.arm}` : armTxt(S.dir));
+  $("soloOpt").textContent = { nq: "solo (Nemotron alone)", qn: "solo (Qwen alone)", bi: "solo (both unfused)", coupled: "solo (both unfused)" }[S.dir];
   $("lgNQ").style.display = S.bridges.nq ? "" : "none";
   $("lgQN").style.display = S.bridges.qn ? "" : "none";
   $("input").placeholder = `Ask ${DIR_LABEL[S.dir]} something…  (Enter to send, Shift+Enter for a new line)`;
@@ -356,7 +359,7 @@ function addToken(bot, ev, idx) {
   const N = norm(ev);
   const sp = document.createElement("span");
   sp.className = "tok" + (ev.text === "" ? " empty" : "");
-  if (N.dir === "bi") {
+  if (isBi(N.dir)) {
     sp.classList.add("spk-" + N.speaker);
     if (bot.last[ev.lane] && bot.last[ev.lane] !== N.speaker) sp.classList.add("swap");
     bot.last[ev.lane] = N.speaker;
@@ -366,7 +369,7 @@ function addToken(bot, ev, idx) {
   const sc = S.gScale[activeDir(N)] || 0.05;
   if (g > 0) sp.style.background = `rgba(${N.speaker === "q" && N.dir !== "nq" ? "251,191,36" : "167,139,250"},${Math.min(0.42, 0.05 + 0.37 * g / Math.max(sc, 1e-6))})`;
   let title = `step ${ev.step} · id ${ev.token_id} · ${fx(ev.ms, 0)} ms` + (ev.bridge ? ` · gate ${fx(ev.bridge.mean_gate, 3)}` : "");
-  if (N.dir === "bi") {
+  if (isBi(N.dir)) {
     title += ` · speaker ${MODEL_TAG[N.speaker]}`;
     if (N.info) title += ` (H_Q=${fx(N.info.H_q, 2)}b, H_N=${fx(N.info.H_n, 2)}b, ${N.info.reason})`;
   }
@@ -385,7 +388,7 @@ function pin(i, sp) {
   if (S.selTok) S.selTok.classList.remove("sel");
   S.selTok = sp; if (sp) sp.classList.add("sel");
   S.frozen = ev; setPulseFromEvent(ev);
-  $("pinnedText").textContent = `step ${ev.step} ${JSON.stringify(ev.text)} · ${ev.mode}` + (ev.speaker && norm(ev).dir === "bi" ? ` · ${MODEL_TAG[ev.speaker]}` : "");
+  $("pinnedText").textContent = `step ${ev.step} ${JSON.stringify(ev.text)} · ${ev.mode}` + (ev.speaker && isBi(norm(ev).dir) ? ` · ${MODEL_TAG[ev.speaker]}` : "");
   $("pinned").classList.add("show");
   updateStrip(ev); renderInspector();
 }
@@ -438,7 +441,7 @@ async function send() {
   $("empty").style.display = "none";
   const body = { message: text, mode: S.mode, temperature: +$("temp").value, top_p: +$("topp").value,
                  max_new_tokens: +$("maxTok").value, seed: +$("seed").value, compare_b: $("compareB").value };
-  if (S.info.directions) { body.direction = S.dir; if (S.dir === "bi") body.bi_policy = $("biPolicy").value; }
+  if (S.info.directions) { body.direction = S.dir; if (isBi(S.dir)) body.bi_policy = $("biPolicy").value; }
   S.gen = { t0: performance.now(), n: 0, gateSum: 0, gateN: 0 };
   let bot = null;
   try {
@@ -490,7 +493,7 @@ function onToken(bot, ev) {
 }
 function onDone(bot, ev) {
   if (!bot) return;
-  const spk = (n) => { const c = ev.speakers && ev.speakers[n]; return c && Object.keys(c).length > 1 || (c && ev.direction === "bi") ? ` (Q ${c.q || 0} / N ${c.n || 0})` : ""; };
+  const spk = (n) => { const c = ev.speakers && ev.speakers[n]; return c && Object.keys(c).length > 1 || (c && isBi(ev.direction)) ? ` (Q ${c.q || 0} / N ${c.n || 0})` : ""; };
   const parts = Object.entries(ev.lanes).map(([n, l]) => `${n === "main" ? "" : n + ": "}${l.n_tokens} tok${spk(n)}, ${l.reason}`);
   bot.meta.textContent = `${parts.join(" · ")} · ${fx(ev.elapsed_s, 1)} s · ${fx(ev.tok_per_s, 2)} tok/s` +
                          (ev.mean_gate != null ? ` · mean gate ${fx(ev.mean_gate, 4)}` : "");
@@ -545,7 +548,7 @@ function pulseEvent(ev) {
       S.gateEma[d][ls] = S.gateEma[d][ls] == null ? g : (0.85 * S.gateEma[d][ls] + 0.15 * g);
     }
   }
-  if (N.dir === "bi") {
+  if (isBi(N.dir)) {
     $("spk").textContent = MODEL_TAG[N.speaker] + (N.info ? ` (H=${fx(N.info["H_" + N.speaker], 1)}b vs ${N.speaker === "q" ? "N" : "Q"}=${fx(N.info["H_" + (N.speaker === "q" ? "n" : "q")], 1)}b)` : "");
     $("spkPill").className = "pill spk-" + N.speaker;
   }
@@ -564,7 +567,7 @@ function updateStrip(ev) {
   const role = (p) => {
     if (!p) return h`not run`;
     if (p.role === "donor") return h`${raw(p.used ? h`<b style='color:var(--cyan)'>feeding</b>` : "shadow")}${raw(p.prefix_changed ? h` · <b style='color:var(--emerald)'>fresh</b>` : " · cached")}`;
-    return h`receiver · H <b>${fx(p.entropy_bits, 2)}</b>b${raw(p.speaker && N.dir === "bi" ? h` · <b style='color:var(--amber)'>speaking</b>` : "")}`;
+    return h`receiver · H <b>${fx(p.entropy_bits, 2)}</b>b${raw(p.speaker && isBi(N.dir) ? h` · <b style='color:var(--amber)'>speaking</b>` : "")}`;
   };
   const bs = [];
   if (N.bnq) bs.push(h`Q→N ${N.bnq.source} ḡ <b>${fx(N.bnq.mean_gate, 4)}</b>`);
@@ -653,6 +656,7 @@ function paintMatrix(m, dt) {
 // Role of model k in the shown direction.
 function roleOf(k) {
   const d = S.cur ? S.cur.dir : S.dir;
+  if (d === "coupled") return "co-evolving ⇄";
   if (d === "bi") return "donor ⇄ receiver";
   return (d === "nq") === (k === "q") ? "donor" : "receiver";
 }
@@ -683,7 +687,7 @@ function drawMatrix(m, P, title, colorVar, t) {
     ctx.globalCompositeOperation = "source-over";
   }
   // frame + title; in bi the emitting model's frame glows
-  const speaking = S.cur && S.cur.dir === "bi" && S.cur.speaker === m.side;
+  const speaking = S.cur && isBi(S.cur.dir) && S.cur.speaker === m.side;
   if (speaking) {
     ctx.save(); ctx.shadowColor = `rgba(${main},0.9)`; ctx.shadowBlur = 14; ctx.strokeStyle = `rgba(${main},0.85)`; ctx.lineWidth = 2;
     ctx.strokeRect(P.mx - 2, L.top - 2, P.mw + 4, hgt + 4); ctx.restore();
@@ -759,7 +763,7 @@ function drawFlow(d, b, t) {
   const md = isNQ ? S.models.q : S.models.n, mr = isNQ ? S.models.n : S.models.q;
   const xD = isNQ ? L.xL : L.xR, xRc = isNQ ? L.xR : L.xL;
   const bus = isNQ ? L.qBus : L.nBus, edge = isNQ ? L.qEdge - 1 : L.n.mx;
-  const off = S.dir === "bi" || (S.cur && S.cur.dir === "bi") ? (isNQ ? -16 : 16) : 0;
+  const off = isBi(S.dir) || (S.cur && isBi(S.cur.dir)) ? (isNQ ? -16 : 16) : 0;
   const slotY = br.slots.map((l) => (md.row.has(l) ? rowY(md, md.row.get(l)) : null));
   const recY = br.layers.map((l) => (mr.row.has(l) ? rowY(mr, mr.row.get(l)) : null));
   if (shows(d)) {   // faint skeleton of the selected direction(s)
@@ -945,18 +949,18 @@ function drawBridge(t) {
   const L = S.layout, N = S.cur, d = N ? N.dir : S.dir;
   ctx.textAlign = "left";
   ctx.fillStyle = d === "qn" ? "#fbbf24" : "#a78bfa"; ctx.font = "600 12px Inter, system-ui, sans-serif"; ctx.textBaseline = "alphabetic";
-  ctx.fillText({ nq: "Latent Bridge  Q → N", qn: "Latent Bridge  Q ← N", bi: "Latent Bridges  Q ⇄ N" }[d], L.b.x + 14, 16);
+  ctx.fillText({ nq: "Latent Bridge  Q → N", qn: "Latent Bridge  Q ← N", bi: "Latent Bridges  Q ⇄ N", coupled: "Coupled LaM  Q ⇄ LaM ⇄ N (1-pass)" }[d], L.b.x + 14, 16);
   ctx.fillStyle = "#7d8b9b"; ctx.font = "11px ui-monospace, monospace";
   const gbar = (k) => { const b = N ? N[k === "nq" ? "bnq" : "bqn"] : null; return b ? `ḡ ${b.mean_gate.toFixed(4)}` : "closed"; };
   const one = (k) => { const b = N ? N[k === "nq" ? "bnq" : "bqn"] : null, br = S.bridges[k];
     return br ? `${br.spec.arm} · ${b ? `${b.source} · ` : ""}${gbar(k)}` : ""; };
-  ctx.fillText(d === "bi" ? `Q→N ${gbar("nq")} · N→Q ${gbar("qn")}` : one(d), L.b.x + 14, 31);
+  ctx.fillText(isBi(d) ? `Q→N ${gbar("nq")} · N→Q ${gbar("qn")}` : one(d), L.b.x + 14, 31);
   drawFlow("nq", N ? N.bnq : null, t);
   drawFlow("qn", N ? N.bqn : null, t);
-  // meters: donor confidence (1-way) or both models' next-token entropy + speaker (bi)
+  // meters: donor confidence (1-way) or both models' next-token entropy + speaker (bi / coupled)
   const cx = L.b.x + 14, cy = L.bottom + (L.hasQN ? 36 : 24), cw = L.b.w - 28;
   let rows, lbl, freshKey = null;
-  if (d === "bi") {
+  if (isBi(d)) {
     const iq = N && N.q ? N.q.entropy_bits : null, inn = N && N.n ? N.n.entropy_bits : null;
     rows = [["H Qwen", iq != null ? Math.min(1, iq / 8) : 0, iq != null ? iq.toFixed(2) + " b" : "–", "#22d3ee"],
             ["H Nemo", inn != null ? Math.min(1, inn / 8) : 0, inn != null ? inn.toFixed(2) + " b" : "–", "#e879f9"],

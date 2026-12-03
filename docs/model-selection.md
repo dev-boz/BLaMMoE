@@ -1,5 +1,7 @@
 # Model selection — concrete choices per rung
 
+> **Historical note (Oct 2026):** Pre-pilot proposal (`OLMoE` / `Qwen1.5-MoE`). The actual cross-lab 30B pilot used `Qwen/Qwen3-30B-A3B-Base` (Alibaba) and `nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-Base-BF16` (NVIDIA); see [docs/pilot-plan.md](pilot-plan.md) and [docs/results-30b.md](results-30b.md).
+
 These are **proposed** and encoded in `blammoe/models/registry.py`. Every number
 is VERIFY-tagged until an agent confirms it against the real checkpoint (WP1).
 

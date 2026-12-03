@@ -28,7 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from blammoe.chat.engine import ALL_DIRECTIONS, ALL_MODES, BI_POLICIES, ChatEngineBase, EngineBusy
+from blammoe.chat.engine import ALL_DIRECTIONS, ALL_MODES, BI_POLICIES, VALID_DIRECTIONS, ChatEngineBase, EngineBusy
 
 STATIC = Path(__file__).with_name("static")
 MAX_BODY = 1 << 20
@@ -65,8 +65,8 @@ def parse_chat_request(body: dict[str, Any], max_tokens_cap: int = 1024) -> dict
         "compare_b": compare_b,
     }
     if body.get("direction") is not None:
-        if body["direction"] not in ALL_DIRECTIONS:
-            raise ValueError(f"'direction' must be one of {list(ALL_DIRECTIONS)}")
+        if body["direction"] not in VALID_DIRECTIONS:
+            raise ValueError(f"'direction' must be one of {list(VALID_DIRECTIONS)}")
         out["direction"] = body["direction"]
     if body.get("bi_policy") is not None:
         if body["bi_policy"] not in BI_POLICIES:

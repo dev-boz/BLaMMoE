@@ -1,5 +1,7 @@
 # BLaMMoE Phase 1 — Architecture & Design
 
+> **Historical design note (Oct 2026):** Early Phase 1 blueprint (`OLMoE` / `Qwen1.5-MoE` / WP1–WP11). The completed 30B×30B cross-lab architecture (`Qwen3-30B-A3B` ↔ `Nemotron-3-Nano-30B-A3B`, WP4 ridges, `LatentDecisionTransformer`, `CoupledStageLaM30B`, and live chat visualizer) is documented in [README.md](../README.md) and [docs/results-30b.md](results-30b.md).
+
 ## The one thing to get right: the hook point
 
 The experiment captures **a specific expert's own FFN output, before router

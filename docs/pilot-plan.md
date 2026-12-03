@@ -1,4 +1,6 @@
-# Small-level pilot: plan (agreed 2026-11-04, not started)
+# Small-level pilot: plan (agreed 2026-11-04; completed Dec 2026)
+
+> **Status:** This pilot has been executed and extended well beyond its original scope (all-23-layer routed MoE sharing, 5-domain `sealed_v2`, 30B compositional super-additivity, 3-hop simultaneous ping-pong, cascaded expert decoupling, closed-loop coupled `Q ⇄ LaM ⇄ N`, and live dual-GPU chat). See [docs/results-30b.md](results-30b.md) and [docs/HANDOFF.md](HANDOFF.md) for final numbers.
 
 ## Why this
 

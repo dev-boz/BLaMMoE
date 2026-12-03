@@ -1,5 +1,7 @@
 # BLaMMoE Phase 1 — Work Plan
 
+> **Historical planning document (Oct 2026):** Superseded by the completed 30B×30B pilot (`Qwen3-30B-A3B` ↔ `Nemotron-3-Nano-30B-A3B`). For current code paths, verified results, and reproduction commands, see [README.md](../README.md), [docs/results-30b.md](results-30b.md), and [docs/HANDOFF.md](HANDOFF.md).
+
 The spec (`../blammoe-spec-and-bibliography-v4.md`) decomposed into independently
 buildable work packages (WPs). Each WP is sized for one agent to pick up, build
 **wired + tested**, and hand back. Honor the interface signatures so packages

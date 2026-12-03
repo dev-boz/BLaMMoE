@@ -43,7 +43,9 @@ import torch
 from blammoe.chat.engine import (
     ALL_DIRECTIONS,
     ARM_FILES,
+    COUPLED_DIRECTION,
     ROUTER_ARMS,
+    VALID_DIRECTIONS,
     BridgeSide,
     ChatEngineBase,
     DualModelChatEngine,
@@ -68,8 +70,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--config", default="configs/pilot_qn.yaml")
-    ap.add_argument("--direction", choices=ALL_DIRECTIONS, default="nq",
-                    help="nq: Nemotron reads Qwen3 (Q->N); qn: Qwen3 reads Nemotron (N->Q); bi: load both bridges")
+    ap.add_argument("--direction", choices=VALID_DIRECTIONS, default="nq",
+                    help="nq: Nemotron reads Qwen3 (Q->N); qn: Qwen3 reads Nemotron (N->Q); bi: both bridges; coupled: 1-pass Q⇄LaM⇄N")
+    ap.add_argument("--coupled-ckpt", default=None,
+                    help="path to CoupledStageLaM30B checkpoint (results/coupled_lam_30b/coupled_lam_30b_ckpt.pt)")
     ap.add_argument("--ckpt-dir", default=DEFAULT_CKPT_DIR, help="nq (Q->N) checkpoint directory")
     ap.add_argument("--arm", default="XXS", help=f"nq bridge arm; known: {ARM_CHOICES}")
     ap.add_argument("--ckpt-file", default=None, help="checkpoint file in --ckpt-dir holding --arm (default: by arm)")
@@ -139,7 +143,21 @@ def build_live_engine(args: argparse.Namespace) -> DualModelChatEngine:
     check_gpus({i: torch.cuda.get_device_name(i) for i in ids if i < n_vis}, args.gpu_q, args.gpu_n,
                allow_same_gpu=args.allow_same_gpu)
     dev = {"q": torch.device(f"cuda:{args.gpu_q}"), "n": torch.device(f"cuda:{args.gpu_n}")}
-    want = ["nq", "qn"] if args.direction == "bi" else [args.direction]
+    coupled_lam = None
+    if args.coupled_ckpt:
+        from blammoe.pilot import coupled_lam_30b as cl
+        ckpt_c = torch.load(args.coupled_ckpt, map_location="cpu", weights_only=False)
+        coupled_lam = cl.CoupledStageLaM30B(
+            ckpt_c["d_q"], ckpt_c["d_n"], tuple(tuple(s) for s in ckpt_c["stages"]),
+            d_lat=ckpt_c.get("d_lat", 64), n_heads=ckpt_c.get("n_heads", 4), d_proj=ckpt_c.get("d_proj", 0),
+        ).to(dev["n"])
+        coupled_lam.load_state_dict({k: v.to(dev["n"]) for k, v in ckpt_c["coupled_sd"].items()})
+        coupled_lam.eval()
+        print(f"[chat] coupled: CoupledStageLaM30B stages={coupled_lam.stages} "
+              f"({sum(p.numel() for p in coupled_lam.parameters()):,} params) from {args.coupled_ckpt} -> {dev['n']}", flush=True)
+    if args.direction == COUPLED_DIRECTION and coupled_lam is None:
+        raise SystemExit("--direction coupled requires --coupled-ckpt <path>")
+    want = [] if args.direction == COUPLED_DIRECTION else (["nq", "qn"] if args.direction == "bi" else [args.direction])
     t0 = time.time()
     bridges: dict[str, BridgeSide] = {}
     for d in want:  # receiver d[0] carries the bridge
@@ -162,7 +180,7 @@ def build_live_engine(args: argparse.Namespace) -> DualModelChatEngine:
     eng = DualModelChatEngine.from_bridges(
         stacks, toks, spells, bridges, default_direction=args.direction, eos=eos,
         shadow_donor=not args.no_shadow_donor, max_prompt_tokens=args.max_prompt_tokens,
-        parallel=False if args.sequential else None)
+        parallel=False if args.sequential else None, coupled_lam=coupled_lam)
     print(f"[chat] directions {eng.directions} (default {eng.default_direction}) | eos q={sorted(eos['q'])} "
           f"n={sorted(eos['n'])} | parallel bi passes: {eng.parallel} | loaded in {time.time() - t0:.0f}s", flush=True)
     return eng

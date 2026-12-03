@@ -50,10 +50,19 @@ When offered 9 cumulative prefix sums (`moe_cum`), `L_geom` puts `99.1%` of its 
 - **Verifiable multi-token translator GRPO RL (`scripts/pilot_translator_rl.py`, Chinese-worded 2-step arithmetic, 1 seed, `n_train=128 / n_val=48 / n_seal=96`, `steps=64, group_size=6`, exact on-policy `temperature=0.80, top_p=1.0`, paired problem-level bootstrap CIs):**
   - Despite a `+20.8 pp` solo donor advantage (`Qwen3_solo 78.1%` vs `Nemotron_solo 57.3%`), exact-on-policy GRPO (`31` non-skipped updates for `GRPO_Real`, `35` for `GRPO_Const`) never surpassed step-0 `Init_XXS` on `val` (`best_step=0`, `62.5%` vs `58.3%`), yielding a **clean null** on `sealed_test`: `GRPO_Real = 57.3%` (`+0.00% [-5.21%, +5.21%]` vs solo; `+0.00%` vs `Init_XXS 57.3%`; `+1.04% [-4.17%, +6.25%]` vs `GRPO_Const 56.2%`; `-1.04% [-5.21%, +3.12%]` vs `GRPO_Real_wr 58.3%`). A natural hypothesis for future work is that flipping exact discrete arithmetic answers requires larger RL budgets or unfreezing/replacing the frozen general-purpose WP4 ridge projections (here `XXS` injects `g · (p_mix − x)` at `g ≈ 0.025`).
 
-### 5. Live Dual-GPU Bidirectional Chat & Real-Time Expert Visualizer
-`scripts/nemoqwen_chat.py` and `blammoe/chat/` serve a live browser UI running both frozen 30B models simultaneously across two 65 GB GPUs in **`nq` (NemoQwen)**, **`qn` (Qwenotron)**, or simultaneous **`bi` (Q ⇄ N)** mode (with `confidence` or `alternate` speaker policies, per-speaker token coloring, live 48×128 + 23×128 top-k routed expert heatmaps, and `moe_cum` / disjoint `moe_band` flow-arc visualization).
+### 5. True Simultaneous Coupled Co-Evolution (`Q ⇄ LaM ⇄ N`) & 3-Hop Ping-Pong
+- **3-stage closed-loop natural text (`scripts/pilot_coupled_lam_30b.py`, `CoupledStageLaM30B`, 69,702 shared params, `Q17⇄N20`, `Q35⇄N36`, `Q41⇄N43`, `sealed_v2` 750 docs):** ONE shared 2-layer Latent Attention Core mediates BOTH frozen 30B models simultaneously in one forward pass. Both sides have statistically significant pooled contrasts against their wrong-partner controls (`N_Coupled_vs_WrongPartner = -0.01069 [-0.01552, -0.00562]*` b/t, `5/5` domain point estimates negative, `2/5` CIs < 0 on `zh`/`maths`; `Q_Coupled_vs_WrongPartner = -0.01021 [-0.01594, -0.00483]*` b/t, `5/5` negative, `2/5` CIs < 0 on `de`/`en`). Vs solo, `N` improves (`-0.00548 [-0.01081, +0.00003]`, `Uncoupled -0.00606*`), `Q` is a null (`+0.00229`), and **`Coupled` ties `Uncoupled`** (`N +0.00057`, `Q +0.00148`), demonstrating stable 1-pass co-evolution (caveat: validation checkpoint selection over 300 steps picked step 75 (`val_every=75`), where flat gates mean wrong-partner hurts `+0.005–0.013` b/t vs solo).
+- **3-hop simultaneous ping-pong (`scripts/pilot_pingpong_30b.py`, `Q → LaM → N → LaM → Q`, private non-factorized bijection `T_N` in Nemotron Hop 2, `UNSEEN_B` chance `3.85%`):** Using the same split-composition scope boundary (each frozen specialist holds its own complete isolated private table; `UNSEEN_B` / `b_test` is strictly held out from the cross-model translators trained on `b_train`), this exposed a **compositional interaction-shortcut bottleneck** (receivers trained on exact natural states cheat on pairwise token interactions `h_int`, yielding `0.00%` live Hop 2 transfer despite `34.4%–46.9%` zero-shot `L33` linear probe of Exchange-1 predictions). Adding strictly model-internal additive interaction dropout (`v5`, `70%` additive + Qwen `L39` aux loss) unlocked live 2-hop cross-model execution of Nemotron's private random bijection `T_N` (**`17.71%`** routed-only / **`18.75%`** resid / **`19.79%`** `SharedBidirectionalLaM30B` exact top-2 over 131k vocab, `~25–28×` over `1/144` chance), while full 3-hop chaining quantified two-bridge attenuation (`PingPong_Linear_Resid_Ref 7.81% [4.2%, 12.2%]`, routed-only `5.99%–6.25%` CIs crossing `3.85%` chance; all 11 baseline/negative controls including `Direct_Shortcut_Q1_to_Q3` have point estimates near chance `3.1%–4.9%` with CIs including `3.85%`).
 
-Full technical logs, caveats, and independent dual-model audits are in [`docs/HANDOFF.md`](docs/HANDOFF.md).
+### 6. End-to-End Backbone-Free Expert Decoupling — Honest Null & Reservoir Catch
+Testing whether frozen foreign MoE experts can be called directly inside a receiver with **zero donor backbone at inference**:
+- **Toy 3-seed size ladder (`scripts/toy_decouple.py`, same-tok & cross-tok char→BPE):** End-to-end backprop through frozen foreign SwiGLU experts (`mixed_e2e`; `zeroshot_align` uses donor-backbone targets during code-only training on `same_tok_char_pair` and is backbone-free at inference) beats `Solo`, `Permuted`, and the routerless `Bypass` MLP (`-0.063*` / `-0.060*` bpc; note Toy `Bypass` uses `learned_router=False` so it has fewer params than `Live`) — **yet ties same-domain `CodeExperts` (`+0.00043 / -0.00023`) and LOSES to isotropic `Random_Experts` by `0.014–0.021 bpc*`**, exposing a **frozen random-feature reservoir trap** (Extreme Learning Machine effect).
+- **30B 6-layer cascaded `Q36..41` inside `N29..40` (`scripts/pilot_decouple_30b.py`, zero Qwen backbone):** WP4 warm-starts hit `56.0%–60.3%` top-8 routing overlap (`~10×` chance), yet `u R² ≈ 0.2` is too far off-manifold without Qwen's 48L backbone; on untouched `sealed_v2` (`rank=8`, exact 987,569-param parity across `Live`, `Random_MoE`, and `Bypass`), `Live_vs_Solo = +0.01211 [+0.00385, +0.02025]` (worse\*), tying `Random_MoE (-0.00228)`, `Bypass (+0.00293)`, and `Permuted (-0.00481)` — confirming both models need their own backbones running side by side.
+
+### 7. Live Bidirectional & 1-Pass Coupled Chat + Real-Time Expert Visualizer
+`scripts/nemoqwen_chat.py` and `blammoe/chat/` serve a live browser UI running both frozen 30B models simultaneously across two 65 GB GPUs (or one 65 GB GPU with `--allow-same-gpu`) in **`nq` (NemoQwen)**, **`qn` (Qwenotron)**, **`bi` (Q ⇄ N)**, or single-pass **`coupled` (`Q ⇄ LaM ⇄ N` via `--coupled-ckpt`)** mode (with `confidence` or `alternate` speaker policies, per-speaker token coloring, live 48×128 + 23×128 top-k routed expert heatmaps, and `moe_cum` / disjoint `moe_band` flow-arc visualization).
+
+Full standalone 30B results & Spec-vs-Reality scorecard are in [`docs/results-30b.md`](docs/results-30b.md); complete technical logs, caveats, and independent dual-model audits are in [`docs/HANDOFF.md`](docs/HANDOFF.md).
 
 ## Where it started
 
@@ -97,9 +106,10 @@ blammoe/            importable package (only tested modules exist)
   data/pooling.py   char-span pooling for tokenizer mismatch
   adapters/         Tx/Rx tanh-gated cross-attention (WP6)
   pilot/            30B pilot: Rule-7 causal views, WP4 midprobe, routers, LatentDecisionTransformer,
-                    live persistent generation, exact cross-tokenizer PoE
-  chat/             live bidirectional NemoQwen / Qwenotron engine, stdlib HTTP+SSE server, web UI
-  toy/              toy MoE pair, leak audits, and split-composition two-hop benchmark
+                    live persistent generation, exact cross-tokenizer PoE, 30B split composition,
+                    30B 3-hop ping-pong, 30B simultaneous coupled LaM, and 30B expert decoupling
+  chat/             live bidirectional & 1-pass coupled NemoQwen / Qwenotron engine, stdlib HTTP+SSE server, web UI
+  toy/              toy MoE pair, leak audits, split-composition two-hop benchmark, and expert decoupling
 configs/            experiment YAMLs (incl. configs/pilot_qn.yaml)
 docs/               handoff log, design docs, and toy write-ups
 papers/             source papers as markdown, local only (see below)
@@ -132,11 +142,18 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1 PYTORCH_CUDA_ALLOC_CONF=ex
   --arm L_geom --ckpt-file latent_dt_scale_band3s_ckpt.pt \
   --arm-qn L_geom --ckpt-file-qn latent_dt_scale_band3s_qn_ckpt.pt \
   --gpu-q 0 --gpu-n 1 --port 8765
+
+# Live 30B single-pass simultaneous coupled Q ⇄ LaM ⇄ N chat (fits on ONE 65 GB GPU!)
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+  HF_HOME=/media/boz/Data/blammoe/hf_cache PYTHONPATH=.:scripts .venv/bin/python -u \
+  scripts/nemoqwen_chat.py --config configs/pilot_qn.yaml --direction coupled \
+  --coupled-ckpt results/coupled_lam_30b/coupled_lam_30b_ckpt.pt \
+  --gpu-q 0 --gpu-n 0 --allow-same-gpu --port 8765
 ```
 
 ## Status & History
 
-**Start with [`docs/HANDOFF.md`](docs/HANDOFF.md)** for the full verified 30B results, independent Codex/Opus audit history, and reproduction commands.
+**Start with [`docs/results-30b.md`](docs/results-30b.md)** (standalone 30B results + Spec-vs-Reality scorecard) and **[`docs/HANDOFF.md`](docs/HANDOFF.md)** (full verified logs, independent Codex/Opus audit history, and reproduction commands).
 
 Earlier toy-programme write-ups (each with its own Reproduce section):
 - One-way expert transmission between two different toy MoEs: [`docs/toy-poc-results.md`](docs/toy-poc-results.md).

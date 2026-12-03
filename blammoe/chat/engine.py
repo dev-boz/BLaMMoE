@@ -66,6 +66,8 @@ MODES = ("solo", "mean", "merged", "persistent")
 ALL_MODES = MODES + ("compare",)
 DIRECTIONS = ("nq", "qn")  # 1-way: receiver = first letter, donor = second (as multidomain_v2_<dir>)
 ALL_DIRECTIONS = DIRECTIONS + ("bi",)
+COUPLED_DIRECTION = "coupled"
+VALID_DIRECTIONS = ALL_DIRECTIONS + (COUPLED_DIRECTION,)
 BI_POLICIES = ("confidence", "alternate")
 BI_SWITCH_MARGIN_BITS = 0.5  # mid-word, the other model takes over only when this much more confident
 BI_ALTERNATE_MAX_RUN = 4  # "alternate": switch after this many tokens without a word boundary
@@ -473,7 +475,7 @@ class ChatEngineBase(abc.ABC):
             yield {"type": "start", "mode": mode, "lanes": {n: m for n, m in lanes}, "prompt_chars": len(prompt),
                    "turns_dropped": dropped, "temperature": temperature, "top_p": top_p,
                    "max_new_tokens": max_new_tokens, "seed": seed, "direction": direction,
-                   "bi_policy": bi_policy if direction == "bi" else None}
+                   "bi_policy": bi_policy if direction in ("bi", COUPLED_DIRECTION) else None}
             gens = {n: self._lane(prompt, m, float(temperature), float(top_p), int(seed), direction=direction,
                                   bi_policy=bi_policy) for n, m in lanes}
             bufs = {n: StopStringBuffer(self.stop_strings) for n, _ in lanes}
@@ -654,7 +656,8 @@ class DualModelChatEngine(ChatEngineBase):
                  b_eff: dict[int, torch.Tensor] | None = None, family: str = "moe_cum",
                  reverse: BridgeSide | None = None,
                  spell_d: list[bytes] | None = None, eos_ids_d: set[int] | None = None,
-                 default_direction: str | None = None, parallel: bool | None = None, **kw: Any):
+                 default_direction: str | None = None, parallel: bool | None = None,
+                 coupled_lam: Any = None, **kw: Any):
         if direction not in DIRECTIONS:
             raise ValueError(f"direction must be one of {DIRECTIONS}, not {direction!r}")
         rk, dk = direction[0], direction[1]
@@ -677,14 +680,34 @@ class DualModelChatEngine(ChatEngineBase):
             if donor is None or spell_d is None or reverse.module is None:
                 raise ValueError("the reverse bridge needs the donor model, its spelling spell_d and a bridge module")
             self.bridges[other] = reverse
-        self.directions = [d for d in ALL_DIRECTIONS if d == direction or (reverse is not None and d in (other, "bi"))]
-        self.default_direction = default_direction or direction
+        self.coupled_lam = coupled_lam
+        if coupled_lam is not None and translator is None and reverse is None:
+            self.directions = [COUPLED_DIRECTION]
+        else:
+            self.directions = [d for d in ALL_DIRECTIONS if d == direction or (reverse is not None and d in (other, "bi"))]
+            if coupled_lam is not None:
+                self.directions.append(COUPLED_DIRECTION)
+        if coupled_lam is not None and (donor is None or spell_d is None):
+            raise ValueError("coupled_lam requires both models and both spellings")
+        self.default_direction = default_direction or (COUPLED_DIRECTION if self.directions == [COUPLED_DIRECTION] else direction)
         if self.default_direction not in self.directions:
             raise ValueError(f"default_direction {self.default_direction!r} not in {self.directions}")
         self.shadow_donor = shadow_donor and donor is not None
         self.parallel = self._auto_parallel() if parallel is None else bool(parallel)
         self.model_specs = {k: self.models[k].spec for k in MODEL_KEYS}
         self.bridge_specs = {d: (b.spec() if b is not None else None) for d, b in self.bridges.items()}
+        if coupled_lam is not None:
+            q_st = [ql for ql, _ in coupled_lam.stages]
+            n_st = [nl for _, nl in coupled_lam.stages]
+            n_par = sum(p.numel() for p in coupled_lam.parameters())
+            if self.bridge_specs.get("nq") is None or self.bridge_specs["nq"].get("kind") == "none":
+                self.bridge_specs["nq"] = {"arm": "CoupledStageLaM", "layers": n_st, "donor_layers": q_st,
+                                           "n_slots": len(q_st), "translator": type(coupled_lam).__name__,
+                                           "n_params": n_par, "kind": "coupled", "direction": "nq", "family": "moe_band"}
+            if self.bridge_specs.get("qn") is None or self.bridge_specs["qn"].get("kind") == "none":
+                self.bridge_specs["qn"] = {"arm": "CoupledStageLaM", "layers": q_st, "donor_layers": n_st,
+                                           "n_slots": len(n_st), "translator": type(coupled_lam).__name__,
+                                           "n_params": n_par, "kind": "coupled", "direction": "qn", "family": "moe_band"}
         super().__init__(**kw)
 
     # -- legacy 1-way attributes (the primary direction) ------------------------------------------
@@ -748,8 +771,8 @@ class DualModelChatEngine(ChatEngineBase):
         return all(d.type == "cuda" for d in devs) and len({str(d) for d in devs}) == 2
 
     def _n_tokens(self, text: str) -> int:
-        return max(len(self.models[d[0]].tok.encode(text, add_special_tokens=False))
-                   for d in self.directions if d in DIRECTIONS)
+        keys = {d[0] for d in self.directions if d in DIRECTIONS} or {k for k in MODEL_KEYS if self.models[k].tok is not None}
+        return max(len(self.models[k].tok.encode(text, add_special_tokens=False)) for k in keys)
 
     # -- one forward each ---------------------------------------------------------------------------
     @torch.no_grad()
@@ -847,6 +870,8 @@ class DualModelChatEngine(ChatEngineBase):
             raise ValueError(f"unknown lane mode {mode!r}")
         if direction == "bi":
             return self._lane_bi(prompt, mode, temperature, top_p, seed, bi_policy)
+        if direction == COUPLED_DIRECTION:
+            return self._lane_coupled(prompt, mode, temperature, top_p, seed, bi_policy)
         if self.bridges.get(direction) is None:
             raise ValueError(f"direction {direction!r} is not loaded")
         return self._lane_oneway(prompt, mode, temperature, top_p, seed, direction)
@@ -1027,26 +1052,145 @@ class DualModelChatEngine(ChatEngineBase):
             if pool is not None:
                 pool.shutdown(wait=True)
 
+    @torch.no_grad()
+    def _lane_coupled(self, prompt: str, mode: str, temperature: float, top_p: float, seed: int,
+                      bi_policy: str) -> Iterator[dict]:
+        """True single-pass simultaneous closed-loop ``Q ⇄ LaM ⇄ N`` co-evolution lane."""
+        from blammoe.pilot import coupled_lam_30b as cl
+        if self.coupled_lam is None:
+            raise ValueError("direction 'coupled' requires coupled_lam to be loaded")
+        M = self.models
+        buf = prompt.encode("utf-8")
+        ids: dict[str, list[int]] = {}
+        for k in MODEL_KEYS:
+            ids[k] = M[k].tok.encode(prompt, add_special_tokens=False)
+            if not ids[k]:
+                raise ValueError("empty prompt tokenization")
+            if b"".join(M[k].spell[t] for t in ids[k]) != buf:
+                raise ValueError(f"the {MODEL_FIELDS[k]} tokenizer does not spell the prompt back byte for byte")
+        n0 = len(buf)
+        tail = Utf8Tail()
+        tail.feed(buf)
+        gen = torch.Generator().manual_seed(seed)
+        inject = mode != "solo"
+        stages = self.coupled_lam.stages
+        q_st = [ql for ql, _ in stages]
+        n_st = [nl for _, nl in stages]
+        enc_cache: dict[str, tuple[str | None, list[int]]] = {"q": (None, []), "n": (None, [])}
+        last: str | None = None
+        run = 0
+        shown = ""
+        pool = ThreadPoolExecutor(2, thread_name_prefix="nemoqwen-coupled") if self.parallel else None
+
+        def enc(k: str, text: str) -> list[int]:
+            if enc_cache[k][0] != text:
+                enc_cache[k] = (text, M[k].tok.encode(text, add_special_tokens=False))
+            return enc_cache[k][1]
+
+        try:
+            while True:
+                prefix = live_gen.strict_utf8_prefix(buf)
+                pending = tail.pending
+                for k in MODEL_KEYS:
+                    if k != last:
+                        ids[k] = enc(k, prefix)
+                synced = {k: k == last or not pending for k in MODEL_KEYS}
+
+                with ExpertTelemetryCollector(M["q"].stack) as qcol, ExpertTelemetryCollector(M["n"].stack) as ncol:
+                    lg_q, lg_n, s_gates = cl.coupled_live_step_logits(
+                        M["q"].stack, M["n"].stack, ids["q"], ids["n"], self.coupled_lam,
+                        inject=inject, pool=pool,
+                    )
+                layers_by = {"q": qcol.layers(), "n": ncol.layers()}
+                sum_by = {"q": qcol.summary(layers_by["q"]), "n": ncol.summary(layers_by["n"])}
+                logits_by = {"q": lg_q, "n": lg_n}
+                H = {k: entropy_bits(logits_by[k]) for k in MODEL_KEYS}
+
+                if last is None or not shown or not shown[-1].isalnum():
+                    boundary = True
+                else:
+                    boundary = starts_word(M[last].spell[int(logits_by[last].argmax())])
+                spk, why = choose_speaker(bi_policy, last, run, H, {k for k in MODEL_KEYS if synced[k]}, boundary)
+                if not synced[spk]:
+                    raise RuntimeError(f"speaker {spk!r} cannot continue a half-written UTF-8 character")
+                nxt = live_gen._sample_next_token(logits_by[spk], temperature=temperature, top_p=top_p, gen=gen)
+                piece_b = M[spk].spell[nxt]
+                text_now = live_gen.strict_utf8_prefix(buf[n0:] + piece_b)
+                piece = text_now[len(shown):] if text_now.startswith(shown) else text_now
+
+                S_n = len(stages)
+                g_qn_vals = [sg["g_qn"] for sg in s_gates]
+                g_nq_vals = [sg["g_nq"] for sg in s_gates]
+                br_nq = {
+                    "arm": "CoupledStageLaM", "source": "coupled_1pass" if inject else "solo",
+                    "mean_gate": _r(sum(g_qn_vals) / max(1, S_n)),
+                    "gates_by_layer": {str(nl): _r(g_qn_vals[s]) for s, (_, nl) in enumerate(stages)},
+                    "slot_weights_by_layer": {str(nl): [1.0 if j == s else 0.0 for j in range(S_n)] for s, (_, nl) in enumerate(stages)},
+                    "slot_layers": list(q_st), "direction": "nq", "kind": "coupled",
+                }
+                br_qn = {
+                    "arm": "CoupledStageLaM", "source": "coupled_1pass" if inject else "solo",
+                    "mean_gate": _r(sum(g_nq_vals) / max(1, S_n)),
+                    "gates_by_layer": {str(ql): _r(g_nq_vals[s]) for s, (ql, _) in enumerate(stages)},
+                    "slot_weights_by_layer": {str(ql): [1.0 if j == s else 0.0 for j in range(S_n)] for s, (ql, _) in enumerate(stages)},
+                    "slot_layers": list(n_st), "direction": "qn", "kind": "coupled",
+                }
+                P = {
+                    "q": self._payload("q", role="receiver", layers=layers_by["q"], summary=sum_by["q"],
+                                       entropy=H["q"], used=inject, donor_layers=n_st,
+                                       prefix_changed=True, prefix_chars=len(prefix), speaker=(spk == "q")),
+                    "n": self._payload("n", role="receiver", layers=layers_by["n"], summary=sum_by["n"],
+                                       entropy=H["n"], used=inject, donor_layers=q_st,
+                                       prefix_changed=True, prefix_chars=len(prefix), speaker=(spk == "n")),
+                }
+                P["q"]["synced"] = synced["q"]
+                P["n"]["synced"] = synced["n"]
+                br_spk = br_nq if spk == "n" else br_qn
+                yield {"token_id": int(nxt), "text": piece, "direction": COUPLED_DIRECTION, "speaker": spk,
+                       "speaker_info": {"policy": bi_policy, "reason": why, "H_q": _r(H["q"]), "H_n": _r(H["n"]),
+                                        "boundary": boundary, "switched": last is not None and spk != last,
+                                        "eligible": [k for k in MODEL_KEYS if synced[k]]},
+                       "qwen": P["q"], "nemotron": P["n"], "bridge_nq": br_nq, "bridge_qn": br_qn,
+                       "donor": P[other_model(spk)], "receiver": P[spk], "bridge": br_spk}
+                if spk != last:
+                    ids[spk] = list(ids[spk])
+                    run = 0
+                ids[spk].append(nxt)
+                run += 1
+                buf += piece_b
+                tail.feed(piece_b)
+                last = spk
+                shown = text_now
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True)
+
     @classmethod
     def from_bridges(cls, stacks: dict[str, Any], toks: dict[str, Any], spells: dict[str, list[bytes] | None],
                      bridges: dict[str, BridgeSide], *, default_direction: str | None = None,
                      eos: dict[str, set[int]] | None = None, names: dict[str, str] | None = None,
-                     **kw: Any) -> "DualModelChatEngine":
+                     coupled_lam: Any = None, **kw: Any) -> "DualModelChatEngine":
         """Engine from per-model dicts (keys ``q``, ``n``) and the loaded bridges (``nq`` and/or
         ``qn``): the first loaded of ``nq``, ``qn`` is the primary direction, the other the reverse."""
         loaded = [d for d in DIRECTIONS if bridges.get(d) is not None]
+        if not loaded and coupled_lam is None:
+            raise ValueError("need at least one bridge or coupled_lam")
         if not loaded:
-            raise ValueError("need at least one bridge")
+            # Coupled-only mode: construct a minimal nq placeholder side with module=None so DualModelChatEngine works cleanly
+            q_st = [ql for ql, _ in coupled_lam.stages]
+            bridges = {"nq": BridgeSide("nq", None, q_st, None, arm="CoupledStageLaM")}
+            loaded = ["nq"]
         p = loaded[0]
         rk, dk = p[0], p[1]
         B = bridges[p]
         rev = bridges.get(other_direction(p))
         eos, names = eos or {}, names or {}
+        d_def = default_direction or (COUPLED_DIRECTION if coupled_lam is not None else ("bi" if rev is not None else p))
         return cls(stacks[rk], stacks[dk], toks[rk], toks[dk], spells[rk], B.module, B.donor_layers, B.stats,
                    arm=B.arm, W_eff=B.W_eff, b_eff=B.b_eff, family=B.family, direction=p, reverse=rev,
-                   spell_d=spells.get(dk) if rev is not None else None, eos_ids=eos.get(rk), eos_ids_d=eos.get(dk),
+                   spell_d=spells.get(dk), eos_ids=eos.get(rk), eos_ids_d=eos.get(dk),
                    receiver_name=names.get(rk), donor_name=names.get(dk),
-                   default_direction=default_direction or ("bi" if rev is not None else p), **kw)
+                   default_direction=d_def, coupled_lam=coupled_lam, **kw)
 
 
 # --------------------------------------------------------------------------------------------
