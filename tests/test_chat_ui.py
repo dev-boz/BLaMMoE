@@ -1573,3 +1573,85 @@ def test_load_ridges_rejects_family_mismatch(tmp_path):
     assert 1 in W and 1 in b
     with pytest.raises(ValueError, match="ridge family"):
         E.load_ridges(tmp_path, [1], expected_family="moe_band")
+
+
+def test_multimode_all_seven_directions_engine_mock_and_html():
+    """Verify ONE DualModelChatEngine loads all 7 dropdown modes (nq, qn, bi, arbiter, coupled, coupled23, freeform)
+    and streams valid telemetry for arbiter, coupled23, and freeform."""
+    from blammoe.pilot import arbiter_lam_30b as arb, coupled23_lam_30b as c23, coupled_lam_30b as cl
+    import scripts.nemoqwen_chat as nc
+
+    base = E.build_tiny_engine(direction="bi", seed=3)
+    sq, sn = base.models["q"].stack, base.models["n"].stack
+    b_nq, b_qn = base.bridges["nq"], base.bridges["qn"]
+
+    arb_lam = arb.ArbiterBiLaM30B(
+        len(b_nq.donor_layers), len(b_qn.donor_layers),
+        len(b_nq.layers), len(b_qn.layers),
+        n_depth=6, d_lat=16, n_heads=2, n_core_layers=1, dropout=0.0,
+    ).eval()
+    c_lam = cl.CoupledStageLaM30B(sq.d_model, sn.d_model, stages=((1, 1), (5, 7)), d_lat=16, n_heads=2, dropout=0.0).eval()
+    c23_lam = c23.Coupled23FreeformLaM30B(
+        sq.d_model, sn.d_model,
+        q_band_ends=(1, 3, 5), n_band_ends=(1, 5, 7),
+        q_inj_layers=(1, 3, 5), n_inj_layers=(1, 3, 5, 7),
+        d_lat=16, dropout=0.0,
+    ).eval()
+    c23_lam.load_band_ridges(
+        {li: torch.randn(3, sq.d_model, sn.d_model) * 0.1 for li in (1, 3, 5, 7)},
+        {li: torch.zeros(3, sn.d_model) for li in (1, 3, 5, 7)},
+        {li: torch.randn(3, sn.d_model, sq.d_model) * 0.1 for li in (1, 3, 5)},
+        {li: torch.zeros(3, sq.d_model) for li in (1, 3, 5)},
+    )
+
+    eng = E.DualModelChatEngine.from_bridges(
+        {"q": sq, "n": sn},
+        {"q": base.models["q"].tok, "n": base.models["n"].tok},
+        {"q": base.models["q"].spell, "n": base.models["n"].spell},
+        {"nq": b_nq, "qn": b_qn},
+        default_direction="arbiter",
+        coupled_lam=c_lam,
+        arbiter_lam=arb_lam,
+        coupled23_lam=c23_lam,
+    )
+    assert eng.directions == ["nq", "qn", "bi", "arbiter", "coupled", "coupled23", "freeform"]
+    assert eng.default_direction == "arbiter"
+
+    for d_mode in ("arbiter", "coupled23", "freeform"):
+        evs = list(eng.stream("Hello", mode="merged", temperature=0.0, max_new_tokens=3, direction=d_mode))
+        toks = _tokens(evs)
+        assert len(toks) >= 1 and evs[-1]["type"] == "done"
+        json.dumps(evs)
+        if d_mode == "arbiter":
+            ai = toks[0]["arbiter_info"]
+            assert ai["mean_p_qn"] + ai["mean_p_nq"] + ai["mean_p_off"] == pytest.approx(1.0, abs=1e-2)
+        else:
+            ci = toks[0]["conductor_info"]
+            assert len(ci["schedule"]) == 6 and ci["schedule"].count("Q") == 3 and ci["schedule"].count("N") == 3
+            assert toks[0]["bridge_nq"]["family"] == "moe_band"
+        eng.clear()
+
+    # Mock engine + CLI parser + HTML dropdown options
+    for md_dir in ("arbiter", "coupled23", "freeform"):
+        mk = E.MockChatEngine(direction=md_dir)
+        assert mk.directions == list(E.VALID_DIRECTIONS)
+        mevs = list(mk.stream("Hi", mode="merged", max_new_tokens=3, direction=md_dir))
+        assert _tokens(mevs) and mevs[-1]["type"] == "done"
+    args = nc.parse_args(["--direction", "freeform", "--arbiter-ckpt", "a.pt", "--coupled23-ckpt", "c23.pt",
+                          "--ridges-band", "rb_nq.pt", "--ridges-band-qn", "rb_qn.pt"])
+    assert (args.direction == "freeform" and args.arbiter_ckpt == "a.pt" and args.coupled23_ckpt == "c23.pt"
+            and args.ridges_band == "rb_nq.pt" and args.ridges_band_qn == "rb_qn.pt")
+    html = (ROOT / "blammoe" / "chat" / "static" / "index.html").read_text(encoding="utf-8")
+    for v in E.VALID_DIRECTIONS:
+        assert f'<option value="{v}"' in html
+
+    # Rule-7 regression (Codex R9): when emitting a partial UTF-8 byte (pending=True), cross-model
+    # injection is suppressed (`bridge_nq` and `bridge_qn` are None) on arbiter / coupled / coupled23!
+    for d_mode in ("arbiter", "coupled", "coupled23", "freeform"):
+        evs_utf = list(eng.stream("Hello", mode="merged", temperature=1.0, top_p=1.0, max_new_tokens=16, seed=11, direction=d_mode))
+        toks_utf = _tokens(evs_utf)
+        # Check every step where `synced` had a False side (half-char lock) had zero cross-model injection!
+        for t_ev in toks_utf:
+            if not (t_ev["qwen"]["synced"] and t_ev["nemotron"]["synced"]):
+                assert t_ev["bridge_nq"] is None and t_ev["bridge_qn"] is None
+        eng.clear()

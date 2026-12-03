@@ -120,8 +120,11 @@
         <select id="direction">
           <option value="nq">NemoQwen (Q → N)</option>
           <option value="qn">Qwenotron (N → Q)</option>
-          <option value="bi">Bidirectional (Q ⇄ N)</option>
-          <option value="coupled">Coupled (Q ⇄ LaM ⇄ N, 1-pass)</option>
+          <option value="bi">Bidirectional (Q ⇄ N, 47L)</option>
+          <option value="arbiter">Meta-Arbiter (Q ⇄ Arbiter ⇄ N, 47L)</option>
+          <option value="coupled">Coupled 3-Stage (Q ⇄ LaM ⇄ N, 1-pass)</option>
+          <option value="coupled23">Coupled 23-Stage (Q ⇄ LaM23 ⇄ N, 47L)</option>
+          <option value="freeform">Freeform Conductor (Q ⇄ Conductor ⇄ N, 47L)</option>
         </select>
       </label>
       <label id="polWrap" style="display:none">Speaker policy
@@ -201,9 +204,13 @@ const S = {
   busy: false, abort: null, hover: null, selected: null, selTok: null,
   gen: { t0: 0, n: 0, gateSum: 0, gateN: 0 }, lastFresh: { q: 0, n: 0 }, layout: null,
 };
-const DIR_LABEL = { nq: "NemoQwen", qn: "Qwenotron", bi: "Qwenotron ⇄ NemoQwen", coupled: "Coupled Q ⇄ LaM ⇄ N" };
-const DIR_ARROW = { nq: "→", qn: "←", bi: "⇄", coupled: "⇄" };
-const isBi = (d) => d === "bi" || d === "coupled";
+const DIR_LABEL = {
+  nq: "NemoQwen", qn: "Qwenotron", bi: "Qwenotron ⇄ NemoQwen",
+  arbiter: "Meta-Arbiter Q ⇄ N", coupled: "Coupled 3-Stage Q ⇄ LaM ⇄ N",
+  coupled23: "Coupled 23-Stage Q ⇄ LaM23 ⇄ N", freeform: "Freeform Conductor Q ⇄ N",
+};
+const DIR_ARROW = { nq: "→", qn: "←", bi: "⇄", arbiter: "⇄", coupled: "⇄", coupled23: "⇄", freeform: "⇄" };
+const isBi = (d) => d === "bi" || d === "arbiter" || d === "coupled" || d === "coupled23" || d === "freeform";
 const MODEL_TAG = { q: "Qwen", n: "Nemotron" };
 
 // HTML is only ever built through h`...`: every interpolation is escaped unless wrapped in raw()
@@ -270,13 +277,26 @@ function setDirection(d) {
   const logo = { nq: h`<span class="n">Nemo</span><span class="q">Qwen</span>`,
                  qn: h`<span class="q">Qwen</span>o<span class="n">tron</span>`,
                  bi: h`<span class="q">Qwen</span>o<span class="n">tron</span> ⇄ <span class="n">Nemo</span><span class="q">Qwen</span>`,
-                 coupled: h`<span class="q">Qwen</span> ⇄ LaM ⇄ <span class="n">Nemo</span>` };
+                 arbiter: h`<span class="q">Qwen</span> ⇄ Arbiter ⇄ <span class="n">Nemo</span>`,
+                 coupled: h`<span class="q">Qwen</span> ⇄ LaM ⇄ <span class="n">Nemo</span>`,
+                 coupled23: h`<span class="q">Qwen</span> ⇄ LaM23 ⇄ <span class="n">Nemo</span>`,
+                 freeform: h`<span class="q">Qwen</span> ⇄ Conductor ⇄ <span class="n">Nemo</span>` };
   $("logo").innerHTML = logo[S.dir];
-  const kind = S.dir === "coupled" ? "coupled 1-pass" : (bi ? "bidirectional" : "1-way");
+  const kindMap = { nq: "1-way", qn: "1-way", bi: "bidirectional 47L", arbiter: "meta-arbiter 47L",
+                    coupled: "coupled 3-stage 1-pass", coupled23: "coupled 23-stage 47L", freeform: "freeform conductor 47L" };
+  const kind = kindMap[S.dir] || "bidirectional";
   $("pairName").textContent = `${S.models.q.spec.model}  ${DIR_ARROW[S.dir]}  ${S.models.n.spec.model}  (${kind})` + (S.info.mock ? "   [mock]" : "");
   const armTxt = (d2) => { const b = S.bridges[d2]; return b ? `${b.spec.arm} · ${(b.spec.n_params || 0).toLocaleString()} params` : "–"; };
-  $("arm").textContent = S.dir === "coupled" ? `CoupledStageLaM · 1-pass Q ⇄ N` : (bi ? `Q→N ${S.bridges.nq.spec.arm} · N→Q ${S.bridges.qn.spec.arm}` : armTxt(S.dir));
-  $("soloOpt").textContent = { nq: "solo (Nemotron alone)", qn: "solo (Qwen alone)", bi: "solo (both unfused)", coupled: "solo (both unfused)" }[S.dir];
+  const armMap = {
+    arbiter: `ArbiterBiLaM · 47L Switchboard`,
+    coupled: `CoupledStageLaM · 3-stage 1-pass`,
+    coupled23: `Coupled23FreeformLaM · 47L Lockstep+Carry`,
+    freeform: `Coupled23FreeformLaM · 47L Freeform Conductor`,
+  };
+  $("arm").textContent = armMap[S.dir] || (bi ? `Q→N ${S.bridges.nq.spec.arm} · N→Q ${S.bridges.qn.spec.arm}` : armTxt(S.dir));
+  $("soloOpt").textContent = { nq: "solo (Nemotron alone)", qn: "solo (Qwen alone)", bi: "solo (both unfused)",
+                               arbiter: "solo (both unfused)", coupled: "solo (both unfused)",
+                               coupled23: "solo (both unfused)", freeform: "solo (both unfused)" }[S.dir];
   $("lgNQ").style.display = S.bridges.nq ? "" : "none";
   $("lgQN").style.display = S.bridges.qn ? "" : "none";
   $("input").placeholder = `Ask ${DIR_LABEL[S.dir]} something…  (Enter to send, Shift+Enter for a new line)`;
@@ -309,7 +329,8 @@ function norm(ev) {
     if (n && !n.role) n.role = qn ? "donor" : "receiver";
   }
   const speaker = ev.speaker || (dir === "qn" ? "q" : "n");
-  ev._n = { dir, q: q || null, n: n || null, bnq: bnq || null, bqn: bqn || null, speaker, info: ev.speaker_info || null };
+  ev._n = { dir, q: q || null, n: n || null, bnq: bnq || null, bqn: bqn || null, speaker,
+            info: ev.speaker_info || null, arb: ev.arbiter_info || null, cond: ev.conductor_info || null };
   return ev._n;
 }
 const activeDir = (N) => (N.speaker === "q" ? "qn" : "nq");
@@ -572,6 +593,8 @@ function updateStrip(ev) {
   const bs = [];
   if (N.bnq) bs.push(h`Q→N ${N.bnq.source} ḡ <b>${fx(N.bnq.mean_gate, 4)}</b>`);
   if (N.bqn) bs.push(h`N→Q ${N.bqn.source} ḡ <b>${fx(N.bqn.mean_gate, 4)}</b>`);
+  if (N.arb) bs.push(h`arb <b>${Math.round(N.arb.mean_p_qn * 100)}%</b>→ / <b>${Math.round(N.arb.mean_p_nq * 100)}%</b>← / <b>${Math.round(N.arb.mean_p_off * 100)}%</b>off`);
+  if (N.cond && N.cond.schedule) bs.push(h`sched <b>${N.cond.schedule}</b>`);
   $("stripQ").innerHTML = h`Qwen ${raw(sm(N.q))} · ${raw(role(N.q))}`;
   $("stripB").innerHTML = bs.length ? h`${raw(bs.join(" · "))} · <b>${fx(ev.ms, 0)}</b> ms` : h`bridge closed (${ev.mode}) · <b>${fx(ev.ms, 0)}</b> ms`;
   $("stripN").innerHTML = h`Nemotron ${raw(sm(N.n))} · ${raw(role(N.n))} · token <b>${raw(escapeHtml(JSON.stringify(ev.text)))}</b>`;
@@ -656,7 +679,8 @@ function paintMatrix(m, dt) {
 // Role of model k in the shown direction.
 function roleOf(k) {
   const d = S.cur ? S.cur.dir : S.dir;
-  if (d === "coupled") return "co-evolving ⇄";
+  if (d === "coupled" || d === "coupled23" || d === "freeform") return "co-evolving ⇄";
+  if (d === "arbiter") return "arbiter-switched ⇄";
   if (d === "bi") return "donor ⇄ receiver";
   return (d === "nq") === (k === "q") ? "donor" : "receiver";
 }
@@ -758,38 +782,41 @@ const FLOW = {   // per direction: donor → receiver colours
 
 // One bridge: donor Σ spine → slot anchors → gated arcs + particles → receiver gate bars.
 function drawFlow(d, b, t) {
-  const br = S.bridges[d]; if (!br) return;
+  const br = S.bridges[d]; if (!br && !b) return;
   const L = S.layout, C = FLOW[d], isNQ = d === "nq";
   const md = isNQ ? S.models.q : S.models.n, mr = isNQ ? S.models.n : S.models.q;
   const xD = isNQ ? L.xL : L.xR, xRc = isNQ ? L.xR : L.xL;
   const bus = isNQ ? L.qBus : L.nBus, edge = isNQ ? L.qEdge - 1 : L.n.mx;
   const off = isBi(S.dir) || (S.cur && isBi(S.cur.dir)) ? (isNQ ? -16 : 16) : 0;
-  const slotY = br.slots.map((l) => (md.row.has(l) ? rowY(md, md.row.get(l)) : null));
-  const recY = br.layers.map((l) => (mr.row.has(l) ? rowY(mr, mr.row.get(l)) : null));
+  const activeSlots = (b && b.slot_layers && b.slot_layers.length) ? b.slot_layers : (br ? br.slots : []);
+  const activeLayers = (b && b.gates_by_layer && Object.keys(b.gates_by_layer).length)
+    ? Object.keys(b.gates_by_layer).map(Number).sort((a, z) => a - z) : (br ? br.layers : []);
+  const slotY = activeSlots.map((l) => (md.row.has(l) ? rowY(md, md.row.get(l)) : null));
+  const recY = activeLayers.map((l) => (mr.row.has(l) ? rowY(mr, mr.row.get(l)) : null));
   if (shows(d)) {   // faint skeleton of the selected direction(s)
     ctx.lineWidth = 1; ctx.strokeStyle = `rgba(${C.skel},0.05)`;
     for (const ys of slotY) for (const yr of recY) { if (ys == null || yr == null) continue; arc(xD, ys, xRc, yr, off); }
   }
   const flows = [];
-  const slotPull = br.slots.map(() => 0);
+  const slotPull = activeSlots.map(() => 0);
   if (b) {
     for (const [ls, g] of Object.entries(b.gates_by_layer)) {
-      const ri = br.layers.indexOf(+ls); if (ri < 0 || recY[ri] == null) continue;
-      const a = b.slot_weights_by_layer[ls] || br.slots.map(() => 1 / Math.max(1, br.slots.length));
+      const ri = activeLayers.indexOf(+ls); if (ri < 0 || recY[ri] == null) continue;
+      const a = b.slot_weights_by_layer[ls] || activeSlots.map(() => 1 / Math.max(1, activeSlots.length));
       a.forEach((w, k) => {
         if (slotY[k] != null) { const v = g * w; flows.push({ ys: slotY[k], yr: recY[ri], v, g, w, k, ri, rl: +ls }); slotPull[k] += v; }
       });
     }
   }
   const totalPull = slotPull.reduce((s, v) => s + v, 0);
-  const isBand = !!(br.spec && br.spec.family === "moe_band");
+  const isBand = ((b && b.family) || (br && br.spec && br.spec.family)) === "moe_band";
   // Donor collector spine: disjoint depth-band brackets for moe_band, cumulative Σ spine for moe_cum
   if (b && totalPull > 0 && md.L > 0 && bus != null) {
     if (isBand) {
       ctx.globalCompositeOperation = "lighter";
       let prevL = -1;
-      for (let k = 0; k < br.slots.length; k++) {
-        const hiL = br.slots[k], share = slotPull[k] / totalPull;
+      for (let k = 0; k < activeSlots.length; k++) {
+        const hiL = activeSlots[k], share = slotPull[k] / totalPull;
         if (share >= 0.01 && slotY[k] != null) {
           const rows = [];
           for (let i = 0; i < md.L; i++) if (md.layers[i] > prevL && md.layers[i] <= hiL) rows.push(i);
@@ -821,7 +848,7 @@ function drawFlow(d, b, t) {
       for (let i = 0; i < md.L; i++) {
         const lj = md.layers[i];
         let f = 0;
-        for (let k = 0; k < br.slots.length; k++) if (br.slots[k] >= lj) f += slotPull[k];
+        for (let k = 0; k < activeSlots.length; k++) if (activeSlots[k] >= lj) f += slotPull[k];
         cumFeed[i] = f / totalPull;
         if (cumFeed[i] > 0.05) maxRowActive = i;
       }
@@ -852,7 +879,7 @@ function drawFlow(d, b, t) {
           ctx.fillStyle = `rgba(${C.pkt},${0.25 + 0.65 * ph})`;
           ctx.beginPath(); ctx.arc(bus, py, 1.0 + 1.4 * ph, 0, 2 * Math.PI); ctx.fill();
         }
-        for (let k = 0; k < br.slots.length; k++) {
+        for (let k = 0; k < activeSlots.length; k++) {
           if (slotY[k] == null) continue;
           const share = slotPull[k] / totalPull;
           if (share < 0.005) continue;
@@ -893,7 +920,7 @@ function drawFlow(d, b, t) {
   }
   ctx.globalCompositeOperation = "source-over";
   let domK = -1, domShare = 0;
-  for (let k = 0; k < br.slots.length; k++) {
+  for (let k = 0; k < activeSlots.length; k++) {
     const ys = slotY[k]; if (ys == null) continue;
     const share = totalPull > 0 ? slotPull[k] / totalPull : 0;
     if (!b && !shows(d)) continue;
@@ -905,8 +932,8 @@ function drawFlow(d, b, t) {
     ctx.fillStyle = `rgba(${C.pkt},0.9)`; ctx.font = "9px ui-monospace, monospace"; ctx.textBaseline = "middle";
     ctx.textAlign = isNQ ? "left" : "right";
     let prevL = -1;
-    for (let k = 0; k < br.slots.length; k++) {
-      const hiL = br.slots[k], share = slotPull[k] / totalPull;
+    for (let k = 0; k < activeSlots.length; k++) {
+      const hiL = activeSlots[k], share = slotPull[k] / totalPull;
       if (slotY[k] != null && share >= 0.08) {
         const loL = k === 0 ? 0 : prevL + 1;
         ctx.fillText(`B${loL}–${hiL} (${Math.round(share * 100)}%)`, xD + (isNQ ? 6 : -6), slotY[k]);
@@ -917,14 +944,14 @@ function drawFlow(d, b, t) {
   } else if (domK >= 0 && slotY[domK] != null && domShare > 0.15) {
     ctx.fillStyle = `rgba(${C.pkt},0.9)`; ctx.font = "9px ui-monospace, monospace"; ctx.textBaseline = "middle";
     ctx.textAlign = isNQ ? "left" : "right";
-    ctx.fillText(`Σ0–${br.slots[domK]} (${Math.round(domShare * 100)}%)`, xD + (isNQ ? 6 : -6), slotY[domK] + (isNQ ? 10 : -10));
+    ctx.fillText(`Σ0–${activeSlots[domK]} (${Math.round(domShare * 100)}%)`, xD + (isNQ ? 6 : -6), slotY[domK] + (isNQ ? 10 : -10));
     ctx.textAlign = "left";
   }
   // gate bars (absolute, auto-scaled) beside the receiver matrix, highlighting gate surges
   const gw = L.gateW, rowH = (L.bottom - L.top) / mr.L;
   ctx.font = "9px ui-monospace, monospace"; ctx.textBaseline = "middle";
   let peakL = null, peakG = 0;
-  br.layers.forEach((l, ri) => {
+  activeLayers.forEach((l, ri) => {
     const y = recY[ri]; if (y == null) return;
     const g = b && b.gates_by_layer[String(l)] != null ? b.gates_by_layer[String(l)] : 0;
     if (g > peakG) { peakG = g; peakL = l; }
@@ -948,13 +975,21 @@ function drawFlow(d, b, t) {
 function drawBridge(t) {
   const L = S.layout, N = S.cur, d = N ? N.dir : S.dir;
   ctx.textAlign = "left";
-  ctx.fillStyle = d === "qn" ? "#fbbf24" : "#a78bfa"; ctx.font = "600 12px Inter, system-ui, sans-serif"; ctx.textBaseline = "alphabetic";
-  ctx.fillText({ nq: "Latent Bridge  Q → N", qn: "Latent Bridge  Q ← N", bi: "Latent Bridges  Q ⇄ N", coupled: "Coupled LaM  Q ⇄ LaM ⇄ N (1-pass)" }[d], L.b.x + 14, 16);
+  ctx.fillStyle = d === "qn" ? "#fbbf24" : (d === "arbiter" ? "#34d399" : "#a78bfa"); ctx.font = "600 12px Inter, system-ui, sans-serif"; ctx.textBaseline = "alphabetic";
+  const titles = {
+    nq: "Latent Bridge  Q → N", qn: "Latent Bridge  Q ← N", bi: "Latent Bridges  Q ⇄ N (47L)",
+    arbiter: "Meta-Arbiter Switchboard  Q ⇄ N (47L)", coupled: "Coupled 3-Stage LaM  Q ⇄ N (1-pass)",
+    coupled23: "Coupled 23-Stage LaM  Q ⇄ N (47L)", freeform: "Freeform Conductor LaM  Q ⇄ N (47L)",
+  };
+  ctx.fillText(titles[d] || "Latent Bridges  Q ⇄ N", L.b.x + 14, 16);
   ctx.fillStyle = "#7d8b9b"; ctx.font = "11px ui-monospace, monospace";
   const gbar = (k) => { const b = N ? N[k === "nq" ? "bnq" : "bqn"] : null; return b ? `ḡ ${b.mean_gate.toFixed(4)}` : "closed"; };
   const one = (k) => { const b = N ? N[k === "nq" ? "bnq" : "bqn"] : null, br = S.bridges[k];
     return br ? `${br.spec.arm} · ${b ? `${b.source} · ` : ""}${gbar(k)}` : ""; };
-  ctx.fillText(isBi(d) ? `Q→N ${gbar("nq")} · N→Q ${gbar("qn")}` : one(d), L.b.x + 14, 31);
+  let subline = isBi(d) ? `Q→N ${gbar("nq")} · N→Q ${gbar("qn")}` : one(d);
+  if (N && N.arb) subline += ` · ${Math.round(N.arb.mean_p_qn * 100)}%→/${Math.round(N.arb.mean_p_nq * 100)}%←`;
+  if (N && N.cond && N.cond.schedule) subline += ` · ${N.cond.schedule}`;
+  ctx.fillText(subline, L.b.x + 14, 31);
   drawFlow("nq", N ? N.bnq : null, t);
   drawFlow("qn", N ? N.bqn : null, t);
   // meters: donor confidence (1-way) or both models' next-token entropy + speaker (bi / coupled)

@@ -42,8 +42,11 @@ import torch
 
 from blammoe.chat.engine import (
     ALL_DIRECTIONS,
+    ARBITER_DIRECTION,
     ARM_FILES,
+    COUPLED23_DIRECTION,
     COUPLED_DIRECTION,
+    FREEFORM_DIRECTION,
     ROUTER_ARMS,
     VALID_DIRECTIONS,
     BridgeSide,
@@ -71,9 +74,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--config", default="configs/pilot_qn.yaml")
     ap.add_argument("--direction", choices=VALID_DIRECTIONS, default="nq",
-                    help="nq: Nemotron reads Qwen3 (Q->N); qn: Qwen3 reads Nemotron (N->Q); bi: both bridges; coupled: 1-pass Q⇄LaM⇄N")
+                    help="nq / qn / bi / arbiter (47L Meta-Arbiter) / coupled (3-stage 1-pass) / coupled23 (47L 1-pass) / freeform (47L Conductor)")
+    ap.add_argument("--arbiter-ckpt", default=None,
+                    help="path to ArbiterBiLaM30B checkpoint (results/arbiter_lam_30b/arbiter_lam_30b_ckpt.pt)")
+    ap.add_argument("--arbiter-mode", choices=("per_layer", "per_token"), default="per_layer",
+                    help="which ArbiterBiLaM30B checkpoint weights to load from --arbiter-ckpt")
     ap.add_argument("--coupled-ckpt", default=None,
                     help="path to CoupledStageLaM30B checkpoint (results/coupled_lam_30b/coupled_lam_30b_ckpt.pt)")
+    ap.add_argument("--coupled23-ckpt", default=None,
+                    help="path to Coupled23FreeformLaM30B checkpoint (results/coupled23_lam_30b/coupled23_lam_30b_ckpt.pt)")
+    ap.add_argument("--ridges-band", default=None,
+                    help="Q->N disjoint band ridge file for --coupled23-ckpt (default: --ckpt-dir/ridges_moe_band.pt)")
+    ap.add_argument("--ridges-band-qn", default=None,
+                    help="N->Q disjoint band ridge file for --coupled23-ckpt (default: --ckpt-dir-qn/ridges_moe_band.pt)")
     ap.add_argument("--ckpt-dir", default=DEFAULT_CKPT_DIR, help="nq (Q->N) checkpoint directory")
     ap.add_argument("--arm", default="XXS", help=f"nq bridge arm; known: {ARM_CHOICES}")
     ap.add_argument("--ckpt-file", default=None, help="checkpoint file in --ckpt-dir holding --arm (default: by arm)")
@@ -155,9 +168,56 @@ def build_live_engine(args: argparse.Namespace) -> DualModelChatEngine:
         coupled_lam.eval()
         print(f"[chat] coupled: CoupledStageLaM30B stages={coupled_lam.stages} "
               f"({sum(p.numel() for p in coupled_lam.parameters()):,} params) from {args.coupled_ckpt} -> {dev['n']}", flush=True)
+    arbiter_lam = None
+    if args.arbiter_ckpt:
+        from blammoe.pilot import arbiter_lam_30b as arb
+        ckpt_a = torch.load(args.arbiter_ckpt, map_location="cpu", weights_only=False)
+        arbiter_lam = arb.ArbiterBiLaM30B(
+            ckpt_a["n_q_slots"], ckpt_a["n_n_slots"], ckpt_a["n_n_layers"], ckpt_a["n_q_layers"],
+            n_depth=ckpt_a.get("n_depth", 24), d_lat=ckpt_a.get("d_lat", 64), mode=args.arbiter_mode,
+        ).to(dev["n"])
+        sd_key = "per_layer_sd" if args.arbiter_mode == "per_layer" else "per_token_sd"
+        arbiter_lam.load_state_dict({k: v.to(dev["n"]) for k, v in ckpt_a[sd_key].items()})
+        arbiter_lam.eval()
+        print(f"[chat] arbiter: ArbiterBiLaM30B mode={args.arbiter_mode} "
+              f"({sum(p.numel() for p in arbiter_lam.parameters()):,} params) from {args.arbiter_ckpt} -> {dev['n']}", flush=True)
+    coupled23_lam = None
+    if args.coupled23_ckpt:
+        from blammoe.pilot import coupled23_lam_30b as c23
+        ckpt_23 = torch.load(args.coupled23_ckpt, map_location="cpu", weights_only=False)
+        coupled23_lam = c23.Coupled23FreeformLaM30B(
+            ckpt_23["d_q"], ckpt_23["d_n"],
+            q_band_ends=ckpt_23.get("q_band_ends", c23.Q_BAND_ENDS),
+            n_band_ends=ckpt_23.get("n_band_ends", c23.N_BAND_ENDS),
+            q_inj_layers=ckpt_23.get("q_inj_layers", c23.Q_INJ_LAYERS),
+            n_inj_layers=ckpt_23.get("n_inj_layers", c23.N_INJ_LAYERS),
+            d_lat=ckpt_23.get("d_lat", 64),
+        ).to(dev["n"])
+        rb_nq = Path(args.ridges_band) if args.ridges_band else (Path(args.ckpt_dir) / "ridges_moe_band.pt")
+        rb_qn = Path(args.ridges_band_qn) if args.ridges_band_qn else (Path(args.ckpt_dir_qn) / "ridges_moe_band.pt")
+        r_nq = torch.load(rb_nq, map_location="cpu", weights_only=False)
+        r_qn = torch.load(rb_qn, map_location="cpu", weights_only=False)
+        coupled23_lam.load_band_ridges(
+            r_nq["W_eff"], r_nq["b_eff"], r_qn["W_eff"], r_qn["b_eff"],
+            dev_n=dev["n"], dev_q=dev["q"],
+        )
+        del r_nq, r_qn
+        coupled23_lam.load_state_dict({k: v.to(dev["n"]) for k, v in ckpt_23["light_sd"].items()}, strict=False)
+        coupled23_lam.eval()
+        print(f"[chat] coupled23/freeform: Coupled23FreeformLaM30B 47 active layers "
+              f"({sum(p.numel() for p in coupled23_lam.parameters()):,} params) from {args.coupled23_ckpt}", flush=True)
     if args.direction == COUPLED_DIRECTION and coupled_lam is None:
         raise SystemExit("--direction coupled requires --coupled-ckpt <path>")
-    want = [] if args.direction == COUPLED_DIRECTION else (["nq", "qn"] if args.direction == "bi" else [args.direction])
+    if args.direction == ARBITER_DIRECTION and arbiter_lam is None:
+        raise SystemExit("--direction arbiter requires --arbiter-ckpt <path>")
+    if args.direction in (COUPLED23_DIRECTION, FREEFORM_DIRECTION) and coupled23_lam is None:
+        raise SystemExit(f"--direction {args.direction} requires --coupled23-ckpt <path>")
+    if args.direction in ("bi", ARBITER_DIRECTION) or arbiter_lam is not None:
+        want = ["nq", "qn"]
+    elif args.direction in (COUPLED_DIRECTION, COUPLED23_DIRECTION, FREEFORM_DIRECTION):
+        want = []
+    else:
+        want = [args.direction]
     t0 = time.time()
     bridges: dict[str, BridgeSide] = {}
     for d in want:  # receiver d[0] carries the bridge
@@ -180,7 +240,8 @@ def build_live_engine(args: argparse.Namespace) -> DualModelChatEngine:
     eng = DualModelChatEngine.from_bridges(
         stacks, toks, spells, bridges, default_direction=args.direction, eos=eos,
         shadow_donor=not args.no_shadow_donor, max_prompt_tokens=args.max_prompt_tokens,
-        parallel=False if args.sequential else None, coupled_lam=coupled_lam)
+        parallel=False if args.sequential else None, coupled_lam=coupled_lam,
+        arbiter_lam=arbiter_lam, coupled23_lam=coupled23_lam)
     print(f"[chat] directions {eng.directions} (default {eng.default_direction}) | eos q={sorted(eos['q'])} "
           f"n={sorted(eos['n'])} | parallel bi passes: {eng.parallel} | loaded in {time.time() - t0:.0f}s", flush=True)
     return eng
