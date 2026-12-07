@@ -342,6 +342,7 @@ class ChatEngineBase(abc.ABC):
         self.max_prompt_tokens = int(max_prompt_tokens)
         self.mock = mock
         self.history: list[tuple[str, str]] = []
+        self._hist_lock = threading.Lock()
         self._cancel = threading.Event()
         self._clearing = threading.Event()
         self._lock = threading.Lock()
@@ -407,7 +408,8 @@ class ChatEngineBase(abc.ABC):
             if not self._lock.acquire(timeout=timeout):
                 return False
             try:
-                self.history.clear()
+                with self._hist_lock:
+                    self.history.clear()
                 for u in self.usage_by.values():
                     u.reset()
                 self._cancel.clear()
@@ -416,6 +418,11 @@ class ChatEngineBase(abc.ABC):
             return True
         finally:
             self._clearing.clear()
+
+    def history_snapshot(self) -> list[tuple[str, str]]:
+        """Thread-safe copy of the conversation turns."""
+        with self._hist_lock:
+            return list(self.history)
 
     def info(self) -> dict[str, Any]:
         ld = self.legacy_direction
@@ -460,6 +467,10 @@ class ChatEngineBase(abc.ABC):
         direction = self.default_direction if direction is None else direction
         if direction not in self.directions:
             raise ValueError(f"direction {direction!r} is not loaded; this engine has {self.directions}")
+        if mode == "mean" and direction in (ARBITER_DIRECTION, COUPLED_DIRECTION, COUPLED23_DIRECTION, FREEFORM_DIRECTION):
+            raise ValueError(
+                f"mode 'mean' is not supported for direction {direction!r}; use 'merged', 'solo', or 'compare'"
+            )
         if bi_policy not in BI_POLICIES:
             raise ValueError(f"bi_policy must be one of {BI_POLICIES}, not {bi_policy!r}")
         if not message.strip():
@@ -535,7 +546,8 @@ class ChatEngineBase(abc.ABC):
             fused = lanes[-1][0]
             reply = bufs[fused].text.strip()
             if reply:
-                self.history.append((message.strip(), reply))
+                with self._hist_lock:
+                    self.history.append((message.strip(), reply))
             elapsed = time.perf_counter() - t_start
             yield {"type": "done", "lanes": {n: {"mode": m, "text": bufs[n].text, "reason": reason[n],
                                                  "n_tokens": steps[n]} for n, m in lanes},
@@ -920,6 +932,8 @@ class DualModelChatEngine(ChatEngineBase):
         if not r_ids:
             raise ValueError("empty prompt tokenization")
         buf = b"".join(R.spell[t] for t in r_ids)
+        if buf != prompt.encode("utf-8"):
+            raise ValueError(f"the {MODEL_FIELDS[R.key]} tokenizer does not spell the prompt back byte for byte")
         n0 = len(buf)
         const = self._const(B)
         gen = torch.Generator().manual_seed(seed)
@@ -1093,6 +1107,8 @@ class DualModelChatEngine(ChatEngineBase):
         from blammoe.pilot import coupled_lam_30b as cl
         if self.coupled_lam is None:
             raise ValueError("direction 'coupled' requires coupled_lam to be loaded")
+        if mode == "mean":
+            raise ValueError("mode 'mean' is not supported for direction 'coupled'; use 'merged', 'solo', or 'compare'")
         M = self.models
         buf = prompt.encode("utf-8")
         ids: dict[str, list[int]] = {}
@@ -1207,6 +1223,8 @@ class DualModelChatEngine(ChatEngineBase):
         from blammoe.pilot import arbiter_lam_30b as arb
         if self.arbiter_lam is None or self.bridges.get("nq") is None or self.bridges.get("qn") is None:
             raise ValueError("direction 'arbiter' requires arbiter_lam and both nq/qn bridges")
+        if mode == "mean":
+            raise ValueError("mode 'mean' is not supported for direction 'arbiter'; use 'merged', 'solo', or 'compare'")
         M = self.models
         B_nq, B_qn = self.bridges["nq"], self.bridges["qn"]
         buf = prompt.encode("utf-8")
@@ -1328,6 +1346,8 @@ class DualModelChatEngine(ChatEngineBase):
         from blammoe.pilot import coupled23_lam_30b as c23
         if self.coupled23_lam is None:
             raise ValueError(f"direction {direction!r} requires coupled23_lam to be loaded")
+        if mode == "mean":
+            raise ValueError(f"mode 'mean' is not supported for direction {direction!r}; use 'merged', 'solo', or 'compare'")
         M = self.models
         buf = prompt.encode("utf-8")
         ids: dict[str, list[int]] = {}

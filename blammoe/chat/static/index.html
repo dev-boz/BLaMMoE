@@ -138,7 +138,7 @@
           <option value="merged">merged (live donor)</option>
           <option value="persistent">persistent (all positions)</option>
           <option value="solo" id="soloOpt">solo (Nemotron alone)</option>
-          <option value="mean">mean (constant donor)</option>
+          <option value="mean" id="meanOpt">mean (constant donor)</option>
           <option value="compare">compare (solo vs fused)</option>
         </select>
       </label>
@@ -297,6 +297,9 @@ function setDirection(d) {
   $("soloOpt").textContent = { nq: "solo (Nemotron alone)", qn: "solo (Qwen alone)", bi: "solo (both unfused)",
                                arbiter: "solo (both unfused)", coupled: "solo (both unfused)",
                                coupled23: "solo (both unfused)", freeform: "solo (both unfused)" }[S.dir];
+  const noMean = S.dir === "arbiter" || S.dir === "coupled" || S.dir === "coupled23" || S.dir === "freeform";
+  $("meanOpt").disabled = noMean;
+  if (noMean && $("mode").value === "mean") setMode("merged");
   $("lgNQ").style.display = S.bridges.nq ? "" : "none";
   $("lgQN").style.display = S.bridges.qn ? "" : "none";
   $("input").placeholder = `Ask ${DIR_LABEL[S.dir]} something…  (Enter to send, Shift+Enter for a new line)`;
@@ -436,10 +439,10 @@ for (const [id, o] of [["temp", "tempO"], ["topp", "toppO"]]) {
 }
 $("input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } });
 $("send").onclick = send;
-$("stop").onclick = () => fetch("/api/stop", { method: "POST", body: "{}" });
+$("stop").onclick = () => fetch("/api/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
 $("clear").onclick = async () => {
-  if (S.busy) await fetch("/api/stop", { method: "POST", body: "{}" });
-  await fetch("/api/clear", { method: "POST", body: "{}" });
+  if (S.busy) await fetch("/api/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  await fetch("/api/clear", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
   $("transcript").innerHTML = ""; S.events = []; S.live = null; unpin();
   for (const m of Object.values(S.models)) { m.pulse.fill(0); m.cum.fill(0); m.cur = null; recomputeCum(m); }
   S.cur = null; S.gateEma = { nq: {}, qn: {} }; S.gScale = { nq: 0.05, qn: 0.05 }; S.gen = { t0: 0, n: 0, gateSum: 0, gateN: 0 };

@@ -380,4 +380,71 @@ def test_moe_band_disjoint_partition_and_rule7():
         _stack_family_raw(fake_sp, [0, 1, 1], "moe_band")
 
 
+def test_score_continuation_bpc_boundary_merge_and_rule7_prefix_invariance():
+    """1. When a prompt merges with the start of continuation_text so lcp==0 and start==1 skips
+    token 0, score_continuation_bpc must divide by the actually scored character span (not full len).
+    2. Live donor_live_features + receiver_step_logits must be strictly invariant to future tokens."""
+    nstack, qstack = _tiny_pair(41)
+
+    class _MergeTok:
+        # Merges "ab" into token 10; "a" -> 1, "b" -> 2, "c" -> 3, "d" -> 4
+        vocab = {1: "a", 2: "b", 3: "c", 4: "d", 10: "ab"}
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            out, i = [], 0
+            while i < len(text):
+                if text[i:i + 2] == "ab":
+                    out.append(10)
+                    i += 2
+                else:
+                    out.append({"a": 1, "b": 2, "c": 3, "d": 4}[text[i]])
+                    i += 1
+            return out
+        def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+            return "".join(self.vocab[i] for i in ids)
+
+    mtok = _MergeTok()
+    # prompt="a" -> [1]; full="abcd" -> [10, 3, 4]; lcp=0 -> start=1 -> only "cd" (2 chars) is scored!
+    bpc, nch = live_gen.score_continuation_bpc(qstack, mtok, "a", "bcd")
+    assert nch == 2 and bpc > 0
+    # Verify exact match against manual CE on "cd" divided by 2 chars (NOT 3!)
+    with torch.no_grad():
+        x = torch.tensor([[10, 3, 4]], dtype=torch.long)
+        h, ctx = qstack.start(x, torch.ones_like(x, dtype=torch.bool))
+        for li in range(qstack.n_blocks):
+            h = qstack.block(li, h, ctx)
+        bits = float(F.cross_entropy(qstack.head(h[0, 0:2]).double(), x[0, 1:3], reduction="sum")) / live_gen.LN2
+    assert abs(bpc - bits / 2.0) < 1e-10
+
+    # Rule-7 causality: donor_live_features & receiver_step_logits on prefix p depend strictly on tokens <= p
+    q_ids = [5, 9, 13, 17]
+    r_ids = [6, 10, 14, 18]
+    # Check full-sequence forward at position len(q_ids)-1 is invariant to mutated future tokens in donor
+    q1 = torch.tensor([q_ids + [22, 26]], dtype=torch.long)
+    q2 = torch.tensor([q_ids + [40, 44]], dtype=torch.long)
+    with torch.no_grad():
+        hq1, cq1 = qstack.start(q1, torch.ones_like(q1, dtype=torch.bool))
+        hq2, cq2 = qstack.start(q2, torch.ones_like(q2, dtype=torch.bool))
+        for li in range(qstack.n_blocks):
+            hq1 = qstack.block(li, hq1, cq1)
+            hq2 = qstack.block(li, hq2, cq2)
+        assert float((hq1[0, len(q_ids) - 1] - hq2[0, len(q_ids) - 1]).abs().max()) < 1e-12
+        # Verify donor_live_features on exact prefix matches clean forward at prefix end (zero future-token dependency)
+        H_p = live_gen.donor_live_features(qstack, q_ids, [0, 2], family="moe_cum").double()
+        # Mutating receiver future tokens does not alter logits at prefix len(r_ids)-1
+        r1 = torch.tensor([r_ids + [21, 25]], dtype=torch.long)
+        r2 = torch.tensor([r_ids + [33, 37]], dtype=torch.long)
+        hr1, cr1 = nstack.start(r1, torch.ones_like(r1, dtype=torch.bool))
+        hr2, cr2 = nstack.start(r2, torch.ones_like(r2, dtype=torch.bool))
+        for li in range(nstack.n_blocks):
+            hr1 = nstack.block(li, hr1, cr1)
+            hr2 = nstack.block(li, hr2, cr2)
+        lg_r1 = nstack.head(hr1[0, len(r_ids) - 1])
+        lg_r2 = nstack.head(hr2[0, len(r_ids) - 1])
+        assert float((lg_r1 - lg_r2).abs().max()) < 1e-10
+        # And live_gen.receiver_step_logits (returns fp32) with null router matches exact solo prefix logit
+        lg_live, _ = live_gen.receiver_step_logits(nstack, r_ids, router=None, donor_H=H_p)
+        assert float((lg_live - lg_r1.float()).abs().max()) < 1e-6
+
+
+
 

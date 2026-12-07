@@ -432,24 +432,44 @@ def arbiter_live_step_logits(
                 if j is not None:
                     x_cur = h[:, -1, :]
                     if B.kind == "latent":
-                        # Capture exact slot weights via forward hook on slot_head (same as BridgeTelemetryCollector!)
-                        cap_sw: list[torch.Tensor] = []
-                        def _hk_sw(_m, _inp, out):
-                            cap_sw.append(out.detach())
-                        hk = mod.slot_head.register_forward_hook(_hk_sw)
+                        # Capture exact slot weights via forward hooks on BOTH slot_head and slot_geom
+                        # (matching LatentDecisionTransformer.step_layer and BridgeTelemetryCollector!).
+                        cap_sh: list[torch.Tensor] = []
+                        cap_sg: list[torch.Tensor] = []
+                        def _hk_sh(_m, _inp, out):
+                            cap_sh.append(out.detach())
+                        def _hk_sg(_m, _inp, out):
+                            cap_sg.append(out.detach())
+                        hks = []
+                        if hasattr(mod, "slot_head"):
+                            hks.append(mod.slot_head.register_forward_hook(_hk_sh))
+                        if hasattr(mod, "slot_geom"):
+                            hks.append(mod.slot_geom.register_forward_hook(_hk_sg))
                         try:
                             xo, g_t = mod.step_layer(li, x_cur, st_lt)
                         finally:
-                            hk.remove()
+                            for hk in hks:
+                                hk.remove()
                         mj = float(mult_vec[j])
                         h = h.clone()
                         h[:, -1, :] = x_cur + mj * (xo - x_cur)
                         g_eff = mj * float(g_t[0, 0])
                         g_by_l[str(li)] = round(g_eff, 5)
-                        # Note: exact softmax attention weights match mod's internal s_slots (fallback uniform if hook unused)
-                        if cap_sw:
+                        if cap_sh and cap_sg and hasattr(mod, "slot_bias"):
                             ri = mod._layer_idx[li]
-                            sw = F.softmax(mod.slot_bias[ri].to(cap_sw[0].device) + cap_sw[0][0].float(), dim=-1)
+                            s_tot = (
+                                mod.slot_bias[ri].to(cap_sh[0].device).float()
+                                + cap_sg[0][0].squeeze(-1).float()
+                                + cap_sh[0][0].float()
+                            )
+                            sw = F.softmax(s_tot, dim=-1)
+                            s_by_l[str(li)] = [round(float(z), 4) for z in sw.tolist()]
+                        elif cap_sh:
+                            if hasattr(mod, "slot_bias"):
+                                ri = mod._layer_idx[li]
+                                sw = F.softmax(mod.slot_bias[ri].to(cap_sh[0].device).float() + cap_sh[0][0].float(), dim=-1)
+                            else:
+                                sw = F.softmax(cap_sh[0][0].float(), dim=-1)
                             s_by_l[str(li)] = [round(float(z), 4) for z in sw.tolist()]
                         else:
                             s_by_l[str(li)] = [round(1.0 / len(B.donor_layers), 4)] * len(B.donor_layers)

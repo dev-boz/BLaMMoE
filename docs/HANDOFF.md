@@ -1,10 +1,9 @@
-# Handoff — BLaMMoE, state as of 2026-11-10
+# Handoff — BLaMMoE, state as of 2026-12-07
 
 For whoever picks this up next, human or agent. Read `CLAUDE.md` first (working agreement).
-The repo is **public** (github.com/dev-boz/BLaMMoE, MIT) since 2026-11-03. `main` and `audit-fixes`
-point at the same commit; everything is pushed. Work on a branch and keep `main` the public face.
-Nothing private goes in commits (results/, data/, weights and papers/ are gitignored). 119 tests pass:
-`CUDA_VISIBLE_DEVICES="" PYTHONPATH=. .venv/bin/python -m pytest -q` (the venv is `.venv`).
+The repo is **public** (github.com/dev-boz/BLaMMoE, MIT) since 2026-11-03. Work on a branch (`audit-fixes`) and keep `main` the public face.
+Nothing private goes in commits (`results/`, `data/`, weights and `papers/` are gitignored). `416` CPU tests pass (`7` skipped when CUDA or optional local `papers/*.md` absent; `423` collected):
+`CUDA_VISIBLE_DEVICES="" PYTHONPATH=.:scripts .venv/bin/python -m pytest -q` (the venv is `.venv`).
 
 ## Project goal (from the owner)
 
@@ -56,9 +55,28 @@ and several agreeing counts for more than one strong reviewer.
   --dangerously-bypass-approvals-and-sandbox -C <dir> -o <report> - < prompt.md`. agy can't take
   prompts headless, so run it in tmux.
 
-## START HERE (next session, from 2026-12-03 night)
+## START HERE (next session, from 2026-12-07 — Post-13-Agent Gauntlet Bulletproof Hardening)
 
-**Prompt for the next session (2026-12-03 night — 47-Layer Meta-Arbiter Switchboard `ArbiterBiLaM30B`, Full 23-Stage 47-Layer Coupled + Hybrids A/B/C/D + Freeform Conductor `Coupled23FreeformLaM30B`, 7-Mode Live Chat Dropdown & Round-9 Dual-Model Audits):**
+**Prompt for the next session (2026-12-07 — All 10 Engineering Bugs Fixed, Cached CPU Audits, & All 3 Closing GPU Experiments Completed Strictly on x4 GPU 0):**
+> Resume BLaMMoE on branch `audit-fixes`: read [`docs/audit-2026-12-04.md`](audit-2026-12-04.md) and [`docs/results-30b.md`](results-30b.md). Verified 2026-12-07 post-gauntlet milestones added on top of `407abbe`:
+> 1. **13-Agent Whole-Project Adversarial Gauntlet Merged & Verified (`docs/audit-2026-12-04.md`, `scripts/analyze_gauntlet_cpu.py` → `results/gauntlet_20261204_cpu_checks.json`):**
+>    - All 13 reviewers confirmed 0 Rule-7 causality leaks, 0 Rule-8 shared-expert leaks, exact numerical fidelity, and clean chat UI XSS/locking.
+>    - Fixed all 10 verified engineering/test/UI bugs: clean-clone `papers/*.md` `skipif` guards (`tests/test_corpus.py`, `test_sweep.py`), `arbiter` visualizer `slot_geom` parity hook (`blammoe/pilot/arbiter_lam_30b.py`), `--tiny` CLI usage error (`scripts/nemoqwen_chat.py`), `mode="mean"` rejection (`blammoe/chat/engine.py`, `index.html`), `_lane_oneway` prompt byte assertion, `score_continuation_bpc` boundary-merge char denominator (`blammoe/pilot/live_gen.py`), localhost CSRF Origin/Content-Type guards + `_hist_lock` (`blammoe/chat/server.py`), `_paired_t` `sd==0` fix (`scripts/pilot_split_compose_30b.py`), docstring drift, and float64 future-token invariance tests (`416 passed, 7 skipped`, 0 failures).
+>    - CPU decisive checks confirmed Holm-Bonferroni & BH FDR across all 13 `sealed_v2` JSONs (`77` contrasts), confirmed `Coupled23` `conductor_head` `QQQQQQQQQNNNNNNNNN` is a step-0 init artifact (`15/20` untrained seeds already monotone; `47/47` `gate_bias` near `-3.0`), and tightened docs around the owner's genuine-mixing thesis and honest caveats (`GRPO` `best_step=0` inconclusive, `decouple_30b` optimization failure at tested budget).
+> 2. **Exp 1 — True Expert-Resident Split Composition (`Qwen3 L47 4/128 routed experts → Nemotron L43..51`, ZERO dense adapters) + 5-World Val-Tuned `λ`, Procrustes & `MatchedMLP` (`blammoe/pilot/expert_resident_30b.py`, `scripts/pilot_expert_resident_30b.py`, `scripts/pilot_wp4_residual_lambda_5w.py`):**
+>    - `w42` `L47` `4/128` target experts (`bias=2.6334`, `50%` share, `max_abs_other124=0.0`): `ResWP4 full_L47_1L` (blind to which 4/128 experts hold `G_Q`) hits **`11.46% [8.07%, 15.10%]`** (`cal_CE = 4.368`, `3.0×` chance; val-CE `13.54%`), collapsing to **`1.56%`** under `Knockout_Target4` while holding **`12.50%`** under `Knockout_Top4Other` (`WrongDonor 4.43%`; `other124 4.17%`, `attn_5L 4.43%`, `pre_l47 3.91%`, all `cal_CE=4.747–4.748`). 3-seed `LatentTF_L` on 5L `full_5L` hits **`10.76%`** → `2.08%` (`Knockout_Target4`) vs `7.47%` (`Knockout_Top4Other`).
+>    - 5-world `cum_routed_only` (`w42..404`): `LatentTF_L` **`21.30%`** beats val-tuned `ResWP4` (`16.82%` val-MSE / `17.92%` val-CE) on **`5/5` worlds** (`t=+6.94..+7.51`); capacity-matched pure MLP `MatchedMLP` (`5.62M`, zero attention) hits **`20.50%`** (`96.3%` of `LatentTF_L`, `+0.80 pp, t=+1.95`); pure rotation `ResProcrustes_L47` hits **`9.43%`** (`2.45×` chance).
+> 3. **Exp 2 — Fresh Untouched `sealed_v3` One-Shot Confirmation + `GeomScalarGate` + `SelfDonor` + Bidirectional Spec Test B (`scripts/pilot_sealed_v3_confirm.py`, `results/sealed_v3_confirm/sealed_v3_confirm_summary.json`):**
+>    - **750 completely virgin docs** (`11,388` prior sources excluded, 0 source & 0 200-char shingle overlap): `Q → N` (3s) `XXS = -0.01960 [-0.02761, -0.01180]*` (`4/5` domains CI < 0; `vs_dm = -0.02109*`, paired-cluster `vs_wr = -0.02114*`, `wr = +0.00154` safe), `L_geom = -0.01944*`, `vgru = -0.01954*` (`wr = +0.01085*` unsafe); `N → Q` (1s) `M_geom = -0.00406*`, `XXS = -0.00481*`, `L_geom = -0.00525*`; `AlwaysOn_Bi` joint **`-0.01296*`**.
+>    - 241-param `GeomScalarGate` is null vs solo (`-0.00452`, `wr = +0.01603*` unsafe) — `XXS` beats it by **`-0.01509*` (`4.3×`)** (`GeomScalar_QN` 251p = `-0.00069` null). `SelfDonor N→N` is null (`+0.00481`; `XXS − SelfDonor = -0.02441*`).
+>    - **Spec Test B (partner-WRONG disagreement tokens):** On `1,015` Qwen-wrong tokens, `L_geom` pulls Nemotron **`+0.31030*`** bits (`6.90%` vs `1.87%` adopt; `real − dm = +0.15981*`, `real − wr = +0.27133*`) and `XXS` pulls `+0.26565*` (`real − dm = +0.11616*`), while `GeomScalar` fails `real − dm` (`+0.01960` null). Reverse `N → Q` (`949` Nemotron-wrong tokens): `M_geom` `real − dm = +0.02346*`.
+> 4. **Exp 3 — Second Independent Cross-Lab MoE Pair (`Qwen1.5-MoE-A2.7B ↔ OLMoE-1B-7B`, `scripts/pilot_second_pair.py`, `results/second_pair_olmoe_qwen15/second_pair_summary.json`):**
+>    - Added native `olmoe` & `qwen2_moe` (with Rule-8 gated `shared_expert` subtraction, `< 1e-10` float64 HF parity tested) to `blammoe/models/{moe_record,hf_pair}.py` and `blammoe/pilot/midprobe.py`.
+>    - Natural 5-domain mixing (`500` sealed docs, 3s): `Qwen1.5 → OLMoE` `XXS = -0.00851 [-0.01352, -0.00334]*` (`5/5` domains negative, `vs_dm = -0.00880*`, paired-cluster `vs_wr = -0.00807*`, `wr = -0.00044` safe), beating 116p `GeomScalar` (`-0.00167` null, `wr = +0.00782*`) by **`-0.00684*` (`5.1×`)** and passing partner-wrong Test B (`real − dm = +0.03388*`; `GeomScalar` null `+0.00558`). Reverse `OLMoE → Qwen1.5` (smaller 1.3B-active English-centric donor) is an honest asymmetric null (`+0.00015`, safe `wr`).
+>    - Expert-resident `Qwen1.5 L23 2/60 → OLMoE L13..15` (`w=777`): donor probes `98.96%` (`full`/`target`/`ko_other`) vs `0.00%` (`other58`, `ko_target`, `pre_l23`, **`shared_L23_1L = 0.00%`**). Cross-model `ResWP4 full_L23_1L = 8.85% [5.99%, 11.98%]` → `4.69%` (`Knockout_Target2`) vs `9.11%` (`Knockout_Top2Other`, `shared_L23_1L = 4.17%`, `WrongDonor = 3.39%`); 3s `LatentTF_L` on `full_5L` = **`8.42%`** → **`3.91%`** (`Knockout_Target2`) vs **`8.42%`** (`Knockout_Top2Other`).
+> - **Hardware note (hot-day single-GPU discipline):** **GPU 0 (`08:00.0`, 65 GB CMP 170HX, PCIe x4)** handled all Phase-2 GPU runs cleanly (`41–60°C`); keep GPU 1 (`09:00.0`, x16, missing fan) idle on hot days unless explicitly cleared by user, and NEVER touch GPU 2 (`42:00.0`, desktop RTX 3060 Ti). Always set `CUDA_DEVICE_ORDER=PCI_BUS_ID` and `CUDA_VISIBLE_DEVICES=""` for CPU/pytest.
+
+**Older prompt (2026-12-03 night — 47-Layer Meta-Arbiter Switchboard `ArbiterBiLaM30B`, Full 23-Stage 47-Layer Coupled + Hybrids A/B/C/D + Freeform Conductor `Coupled23FreeformLaM30B`, 7-Mode Live Chat Dropdown & Round-9 Dual-Model Audits):**
 > Resume BLaMMoE: read [`docs/results-30b.md`](results-30b.md) and `docs/HANDOFF.md` entries below. Verified 2026-12-03 night milestones added on top of `d3d808c`:
 > 1. **47-Layer Meta-Arbiter Direction Switchboard (`blammoe/pilot/arbiter_lam_30b.py`, `scripts/pilot_arbiter_lam_30b.py`, `results/arbiter_lam_30b/arbiter_lam_30b_{summary.json,ckpt.pt}`):**
 >    - Learned 2-layer Transformer Meta-Arbiter (`72,362` trainable params, ZERO domain/language labels) modulating frozen 47-layer `L_geom` (`Q → N`, 23L) + `M_geom` (`N → Q`, 24L) bridges via a mutually exclusive simplex `(p_qn, p_nq, p_off)` at every depth layer (`PerLayer`, `best_val_step=40`) or once per token (`PerToken`, `best_val_step=80`), evaluated across 7 arms on full untouched 5-domain `sealed_v2` (`750` docs, `4,500` N / `4,203` Q tokens):

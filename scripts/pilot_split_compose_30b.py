@@ -47,9 +47,14 @@ def _paired_t(a: list[float], b: list[float]) -> dict:
     if n < 2:
         return {"diff": round(mu, 5), "t": 0.0, "wins_gt": sum(x > y for x, y in zip(a, b)), "n": n}
     sd = math.sqrt(sum((v - mu) ** 2 for v in d) / (n - 1))
-    t = mu / (sd / math.sqrt(n)) if sd > 1e-12 else (99.0 if mu > 0 else (-99.0 if mu < 0 else 0.0))
+    if sd > 1e-12:
+        t: float | None = round(mu / (sd / math.sqrt(n)), 2)
+    elif abs(mu) <= 1e-12:
+        t = 0.0
+    else:
+        t = None  # zero variance with non-zero mean: t-statistic undefined
     return {
-        "diff": round(mu, 5), "std": round(sd, 5), "t": round(t, 2),
+        "diff": round(mu, 5), "std": round(sd, 5), "t": t,
         "wins_gt": sum(x > y for x, y in zip(a, b)),
         "wins_lt": sum(x < y for x, y in zip(a, b)),
         "n": n,

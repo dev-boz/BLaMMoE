@@ -30,7 +30,8 @@ from blammoe.models.kernels import route_mamba_kernels
 from blammoe.models.moe_record import RecordingMoE, install_recording
 from blammoe.toy.fused import NEVER, NO_ABLATION, REL_BUCKETS, BusAblation, Link, char_distance_buckets, read_mask
 
-SUPPORTED = ("qwen3_moe", "nemotron_h")
+SUPPORTED = ("qwen3_moe", "nemotron_h", "olmoe", "qwen2_moe")
+_STD_DECODER_KINDS = ("qwen3_moe", "olmoe", "qwen2_moe")
 
 
 class HFStack:
@@ -71,9 +72,9 @@ class HFStack:
     def _start(self, ids: torch.Tensor) -> tuple[torch.Tensor, dict]:
         pos = torch.arange(ids.shape[1], device=ids.device).unsqueeze(0)
         cfg = self.lm.config
-        if self.kind == "qwen3_moe":
+        if self.kind in _STD_DECODER_KINDS:
             h = self.base.embed_tokens(ids)
-            if cfg.sliding_window is not None:
+            if getattr(cfg, "sliding_window", None) is not None and self.kind == "qwen3_moe":
                 raise ValueError("sliding-window Qwen3-MoE configs are not supported")
             mask = self._mod.create_causal_mask(config=cfg, inputs_embeds=h, attention_mask=None,
                                                 past_key_values=None, position_ids=pos)
@@ -96,7 +97,7 @@ class HFStack:
 
     def _layer(self, i: int, h: torch.Tensor, ctx: dict) -> torch.Tensor:
         layer = self.base.layers[i]
-        if self.kind == "qwen3_moe":
+        if self.kind in _STD_DECODER_KINDS:
             return layer(h, attention_mask=ctx["mask"], position_ids=ctx["pos"], past_key_values=None,
                          use_cache=False, position_embeddings=ctx["pe"])
         return layer(h, attention_mask=ctx["masks"].get(layer.block_type), position_ids=ctx["pos"],
@@ -104,7 +105,7 @@ class HFStack:
 
     def final_norm(self, h: torch.Tensor) -> torch.Tensor:
         """The norm after the last block: its output is what the LM head reads."""
-        return (self.base.norm if self.kind == "qwen3_moe" else self.base.norm_f)(h)
+        return (self.base.norm if self.kind in _STD_DECODER_KINDS else self.base.norm_f)(h)
 
     def head_from_normed(self, h_normed: torch.Tensor) -> torch.Tensor:
         """Apply ONLY ``lm_head`` to states that have ALREADY passed through ``final_norm``."""

@@ -111,8 +111,8 @@ def _clean_pass_with_past(
       for every non-MoE layer ``li >= past_from_layer``;
     - ``final_h``: ``[M, D]`` clean pre-final-norm output of the last block;
     - ``win_idx, pos_idx``: ``[M]`` long tensors mapping each sample to ``(window, token)``."""
-    if stack.kind not in ("nemotron_h", "qwen3_moe"):
-        raise NotImplementedError(f"midprobe supports nemotron_h and qwen3_moe stacks, got {stack.kind!r}")
+    if stack.kind not in ("nemotron_h", "qwen3_moe", "olmoe", "qwen2_moe"):
+        raise NotImplementedError(f"midprobe supports nemotron_h/qwen3_moe/olmoe/qwen2_moe stacks, got {stack.kind!r}")
     dev = next(stack.lm.parameters()).device
     T = max(len(r) for r in rows_b)
     x_ids = torch.full((len(rows_b), T), pad, dtype=torch.long, device=dev)
@@ -127,7 +127,7 @@ def _clean_pass_with_past(
     h, ctx = stack.start(x_ids, valid)
     x_clean: dict[int, torch.Tensor] = {}
     past: dict[int, dict] = {}
-    if stack.kind == "qwen3_moe":
+    if stack.kind in ("qwen3_moe", "olmoe", "qwen2_moe"):
         cos_all, sin_all = ctx["pe"]  # [1, T, head_dim]
         cos_m = cos_all[0, pos_idx].detach()
         sin_m = sin_all[0, pos_idx].detach()
@@ -137,9 +137,21 @@ def _clean_pass_with_past(
                 hn = layer.input_layernorm(h)
                 attn = layer.self_attn
                 hs = (*hn.shape[:-1], -1, attn.head_dim)
-                K = attn.k_norm(attn.k_proj(hn).view(hs)).transpose(1, 2)
+                k_raw = attn.k_proj(hn)
+                v_raw = attn.v_proj(hn)
+                if stack.kind == "qwen3_moe":
+                    K = attn.k_norm(k_raw.view(hs)).transpose(1, 2)
+                elif stack.kind == "olmoe":
+                    k_n = attn.k_norm(k_raw)
+                    clip = getattr(attn.config, "clip_qkv", None)
+                    if clip is not None:
+                        k_n = k_n.clamp(min=-clip, max=clip)
+                        v_raw = v_raw.clamp(min=-clip, max=clip)
+                    K = k_n.view(hs).transpose(1, 2)
+                else:  # qwen2_moe (no q/k norm)
+                    K = k_raw.view(hs).transpose(1, 2)
                 K = (K * cos_all.unsqueeze(1) + qm.rotate_half(K) * sin_all.unsqueeze(1)).detach()
-                V = attn.v_proj(hn).view(hs).transpose(1, 2).detach()
+                V = v_raw.view(hs).transpose(1, 2).detach()
                 past[li] = {"k": K, "v": V, "cos": cos_m, "sin": sin_m}
             h = stack.block(li, h, ctx)
             if li in target_set:
@@ -226,7 +238,7 @@ def _step_attn_1tok(
     scores_past = scores_past.masked_fill(~past_mask[:, None, None, :], float("-inf"))
     score_self = (q * k_cur_r).sum(dim=-1, keepdim=True) * attn.scaling           # [M, H_q, C, 1]
     scores = torch.cat([scores_past, score_self], dim=-1)                         # [M, H_q, C, T+1]
-    weights = F.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
+    weights = F.softmax(scores, dim=-1, dtype=torch.float64 if q.dtype == torch.float64 else torch.float32).to(q.dtype)
     out = torch.matmul(weights[..., :T], V_past) + weights[..., T:] * v_cur_r     # [M, H_q, C, d_h]
     out = out.permute(2, 0, 1, 3).contiguous().reshape(C, M, -1)                  # [C, M, H_q*d_h]
     return h + attn.o_proj(out)
@@ -277,14 +289,32 @@ def _step_mamba_1tok(
 def _step_qwen_block_1tok(
     layer, h: torch.Tensor, past_li: dict,
     win_idx: torch.Tensor, pos_idx: torch.Tensor,
+    *, kind: str = "qwen3_moe",
 ) -> torch.Tensor:
-    """Exact 1-token Qwen3-MoE block (RoPE + QK-Norm GQA against detached clean past + MoE FFN)."""
+    """Exact 1-token RoPE GQA + MoE block (`qwen3_moe`, `olmoe`, `qwen2_moe`) against detached clean past."""
     C, M, D = h.shape
     hn = layer.input_layernorm(h)
     attn = layer.self_attn
-    q = attn.q_norm(attn.q_proj(hn).view(C, M, -1, attn.head_dim)).permute(1, 2, 0, 3)      # [M, H_q, C, d_h]
-    k_cur = attn.k_norm(attn.k_proj(hn).view(C, M, -1, attn.head_dim)).permute(1, 2, 0, 3)  # [M, H_kv, C, d_h]
-    v_cur = attn.v_proj(hn).view(C, M, -1, attn.head_dim).permute(1, 2, 0, 3)               # [M, H_kv, C, d_h]
+    q_raw = attn.q_proj(hn)
+    k_raw = attn.k_proj(hn)
+    v_raw = attn.v_proj(hn)
+    if kind == "qwen3_moe":
+        q = attn.q_norm(q_raw.view(C, M, -1, attn.head_dim)).permute(1, 2, 0, 3)
+        k_cur = attn.k_norm(k_raw.view(C, M, -1, attn.head_dim)).permute(1, 2, 0, 3)
+    elif kind == "olmoe":
+        q_n = attn.q_norm(q_raw)
+        k_n = attn.k_norm(k_raw)
+        clip = getattr(attn.config, "clip_qkv", None)
+        if clip is not None:
+            q_n = q_n.clamp(min=-clip, max=clip)
+            k_n = k_n.clamp(min=-clip, max=clip)
+            v_raw = v_raw.clamp(min=-clip, max=clip)
+        q = q_n.view(C, M, -1, attn.head_dim).permute(1, 2, 0, 3)
+        k_cur = k_n.view(C, M, -1, attn.head_dim).permute(1, 2, 0, 3)
+    else:  # qwen2_moe (no q/k norm)
+        q = q_raw.view(C, M, -1, attn.head_dim).permute(1, 2, 0, 3)
+        k_cur = k_raw.view(C, M, -1, attn.head_dim).permute(1, 2, 0, 3)
+    v_cur = v_raw.view(C, M, -1, attn.head_dim).permute(1, 2, 0, 3)               # [M, H_kv, C, d_h]
     cos_m = past_li["cos"][:, None, None, :].to(q.dtype)                                    # [M, 1, 1, d_h]
     sin_m = past_li["sin"][:, None, None, :].to(q.dtype)                                    # [M, 1, 1, d_h]
     q = q * cos_m + qm.rotate_half(q) * sin_m
@@ -302,7 +332,7 @@ def _step_qwen_block_1tok(
     scores_past = scores_past.masked_fill(~past_mask[:, None, None, :], float("-inf"))
     score_self = (q * k_cur_r).sum(dim=-1, keepdim=True) * attn.scaling                     # [M, H_q, C, 1]
     scores = torch.cat([scores_past, score_self], dim=-1)                                   # [M, H_q, C, T+1]
-    weights = F.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
+    weights = F.softmax(scores, dim=-1, dtype=torch.float64 if q.dtype == torch.float64 else torch.float32).to(q.dtype)
     out = torch.matmul(weights[..., :T], V_past) + weights[..., T:] * v_cur_r               # [M, H_q, C, d_h]
     out = out.permute(2, 0, 1, 3).contiguous().reshape(C, M, -1)                            # [C, M, H_q*d_h]
     h = h + attn.o_proj(out)
@@ -315,8 +345,8 @@ def _step_block_1tok(stack, li: int, h: torch.Tensor, past_li: dict | None,
                      win_idx: torch.Tensor, pos_idx: torch.Tensor) -> torch.Tensor:
     """Propagate ``h`` [C, M, D] through layer ``li`` at positions ``(win_idx, pos_idx)``."""
     layer = stack.base.layers[li]
-    if stack.kind == "qwen3_moe":
-        return _step_qwen_block_1tok(layer, h, past_li, win_idx, pos_idx)
+    if stack.kind in ("qwen3_moe", "olmoe", "qwen2_moe"):
+        return _step_qwen_block_1tok(layer, h, past_li, win_idx, pos_idx, kind=stack.kind)
     btype = layer.block_type
     if btype == "full_attention":
         return _step_attn_1tok(layer, h, past_li["k"], past_li["v"], win_idx, pos_idx)
@@ -627,8 +657,9 @@ def collect_donor_multi(
         def _mk_hook(layer_i, moe_mod):
             def _hk(_mod, inp, out):
                 routed = out[cur_ar, cur_last]
-                if moe_mod.shared is not None:
-                    routed = routed - moe_mod.shared(inp[0][cur_ar, cur_last])
+                sh = moe_mod.shared_out(inp[0][cur_ar, cur_last])
+                if sh is not None:
+                    routed = routed - sh
                 last_moe_out[layer_i] = routed.detach()
                 if layer_i in pre_moe_set:
                     last_pre_moe[layer_i] = inp[0][cur_ar, cur_last].detach()
@@ -754,8 +785,9 @@ def collect_donor_multi_windowed(
         def _mk_hook(layer_i, moe_mod):
             def _hk(_mod, inp, out):
                 routed = out[cur_b, cur_t]
-                if moe_mod.shared is not None:
-                    routed = routed - moe_mod.shared(inp[0][cur_b, cur_t])
+                sh = moe_mod.shared_out(inp[0][cur_b, cur_t])
+                if sh is not None:
+                    routed = routed - sh
                 last_moe_out[layer_i] = routed.detach()
                 if layer_i in pre_moe_set:
                     last_pre_moe[layer_i] = inp[0][cur_b, cur_t].detach()

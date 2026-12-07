@@ -108,7 +108,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--max-tokens-cap", type=int, default=1024)
     ap.add_argument("--mock-delay", type=float, default=0.06, help="seconds per mock token")
     ap.add_argument("--verbose", action="store_true")
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if args.tiny and args.direction not in ALL_DIRECTIONS:
+        ap.error(
+            f"--tiny supports --direction in {list(ALL_DIRECTIONS)}, not {args.direction!r} "
+            "(use --mock or live checkpoints for arbiter/coupled/coupled23/freeform)"
+        )
+    return args
 
 
 def check_gpus(names: dict[int, str], gpu_q: int, gpu_n: int, required: str = REQUIRED_GPU,

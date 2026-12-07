@@ -27,6 +27,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from blammoe.chat.engine import ALL_DIRECTIONS, ALL_MODES, BI_POLICIES, VALID_DIRECTIONS, ChatEngineBase, EngineBusy
 
@@ -155,13 +156,31 @@ class ChatHandler(BaseHTTPRequestHandler):
         elif path == "/api/usage":
             self._json(eng.usage())
         elif path == "/api/history":
-            self._json({"turns": [{"user": u, "assistant": a} for u, a in eng.history]})
+            turns = eng.history_snapshot() if hasattr(eng, "history_snapshot") else list(eng.history)
+            self._json({"turns": [{"user": u, "assistant": a} for u, a in turns]})
         elif path == "/api/health":
             self._json({"ok": True, "busy": eng.busy})
         else:
             self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
+    def _check_post_csrf(self) -> bool:
+        """Basic localhost CSRF guard: require JSON Content-Type and reject foreign Origin headers."""
+        origin = self.headers.get("Origin")
+        if origin:
+            host = (urlparse(origin).hostname or "").lower()
+            allowed = {"127.0.0.1", "localhost", "::1", str(self.chat.httpd.server_address[0]).lower()}
+            if host not in allowed:
+                self._json({"error": f"forbidden origin {origin!r}"}, HTTPStatus.FORBIDDEN)
+                return False
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            self._json({"error": "Content-Type must be application/json"}, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+            return False
+        return True
+
     def do_POST(self) -> None:  # noqa: N802
+        if not self._check_post_csrf():
+            return
         path = self.path.split("?", 1)[0]
         eng = self.chat.engine
         try:

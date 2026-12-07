@@ -1,8 +1,8 @@
 """Attack 2 (Stage 2): 6-Layer Cascaded Virtual-Stream Cross-Model Expert Decoupling on 30B MoEs.
 
 Extracts ONLY 6 consecutive frozen 4-bit Qwen3-30B routed MoE blocks (`Q36, Q37, Q38, Q39, Q40, Q41`
-— the exact 6-layer peak band carrying 92.3% of Q->N transfer, ~2.1 GB VRAM, ZERO 48-layer Qwen
-backbone at inference!) and chains them across Nemotron-3-Nano-30B's peak mid-to-late band
+— the exact 6-layer peak band carrying 92.3% of Q->N transfer; ~17.77 GB peak VRAM during initial
+6-layer + matched-std Random_MoE extraction before dropping the 48-layer Qwen backbone at inference!) and chains them across Nemotron-3-Nano-30B's peak mid-to-late band
 (`N29, N31, N34, N36, N38, N40`, strictly before Nemotron's final full-attention block `L42`!)
 through a persistent virtual Qwen residual stream ``z``:
 

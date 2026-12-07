@@ -1,5 +1,6 @@
 """Audit M6: the file-level train/val/test split of papers/ and the stdlib, applied
 before the BPE fit, so held-out windows are never text anything was fitted on."""
+from pathlib import Path
 import pytest
 
 from blammoe.toy import setup
@@ -7,6 +8,9 @@ from blammoe.toy.config import ToyPOCConfig
 from blammoe.toy.corpus import SPLITS, MixedSampler, load_code, load_prose, split_names
 from blammoe.toy.fused_train import general_eval_set
 from blammoe.toy.tokenizers import BPETokenizer
+
+_HAS_PAPERS = any((Path(__file__).resolve().parents[1] / "papers").glob("*.md"))
+_NEED_PAPERS = pytest.mark.skipif(not _HAS_PAPERS, reason="local papers/*.md prose corpus not present")
 
 
 def test_split_names_is_a_disjoint_cover_that_keeps_packages_whole():
@@ -59,6 +63,7 @@ def test_loaders_split_by_file_and_cap_after_splitting(tmp_path):
         load_prose(papers, "all", 0.2, 0.2)
 
 
+@_NEED_PAPERS
 def test_bpe_fit_sees_only_train_text(tmp_path, monkeypatch):
     cfg = ToyPOCConfig(out_dir=str(tmp_path))
     asked, fitted = [], []
@@ -74,6 +79,7 @@ def test_bpe_fit_sees_only_train_text(tmp_path, monkeypatch):
     assert list(tmp_path.glob("bpe*.json")) == [tmp_path / "bpe1024_train_v0.1_t0.1.json"]
 
 
+@_NEED_PAPERS
 def test_held_out_windows_are_almost_never_train_text():
     """Real corpus. Not zero: license headers and code copied between stdlib modules
     survive any file split (~0.5% of windows). A per-file split gave ~5% (codec tables)."""
@@ -118,6 +124,7 @@ def test_p_prose_sets_the_prose_share_of_non_recall_windows():
         assert lo <= ordinary.count("prose") / len(ordinary) <= hi
 
 
+@_NEED_PAPERS
 def test_a_bpe_is_fitted_on_its_own_models_mix(tmp_path, monkeypatch):
     cfg = ToyPOCConfig(out_dir=str(tmp_path))
     fitted, real_train = [], BPETokenizer.train.__func__

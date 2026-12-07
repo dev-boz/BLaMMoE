@@ -1655,3 +1655,42 @@ def test_multimode_all_seven_directions_engine_mock_and_html():
             if not (t_ev["qwen"]["synced"] and t_ev["nemotron"]["synced"]):
                 assert t_ev["bridge_nq"] is None and t_ev["bridge_qn"] is None
         eng.clear()
+
+    # Gauntlet fixes: mode="mean" rejected cleanly on arbiter/coupled/coupled23/freeform
+    for d_mode in ("arbiter", "coupled", "coupled23", "freeform"):
+        with pytest.raises(ValueError, match="mean"):
+            next(eng.stream("Hello", mode="mean", direction=d_mode))
+
+    # CLI guard: --tiny rejects unsupported directions cleanly via parser.error (SystemExit(2))
+    with pytest.raises(SystemExit) as exc_info:
+        nc.parse_args(["--tiny", "--direction", "arbiter"])
+    assert exc_info.value.code == 2
+
+    # Server CSRF guard: foreign Origin -> 403, non-JSON Content-Type -> 415, localhost JSON -> 200
+    srv = ChatServer(E.MockChatEngine(delay_s=0.0, direction="bi")).start()
+    try:
+        req_evil = urllib.request.Request(
+            srv.url + "/api/clear", data=b"{}", method="POST",
+            headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as e_evil:
+            urllib.request.urlopen(req_evil, timeout=10)
+        assert e_evil.value.code == 403
+
+        req_plain = urllib.request.Request(
+            srv.url + "/api/clear", data=b"{}", method="POST",
+            headers={"Content-Type": "text/plain"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as e_plain:
+            urllib.request.urlopen(req_plain, timeout=10)
+        assert e_plain.value.code == 415
+
+        req_ok = urllib.request.Request(
+            srv.url + "/api/clear", data=b"{}", method="POST",
+            headers={"Content-Type": "application/json", "Origin": f"http://localhost:{srv.port}"},
+        )
+        with urllib.request.urlopen(req_ok, timeout=10) as r_ok:
+            assert r_ok.status == 200
+    finally:
+        srv.shutdown()
+

@@ -80,8 +80,11 @@ class _Take(torch.autograd.Function):
 
 KINDS = {
     "Qwen3MoeSparseMoeBlock": ("qwen3_moe", ("gate_up_proj", "down_proj")),
+    "OlmoeSparseMoeBlock": ("olmoe", ("gate_up_proj", "down_proj")),
+    "Qwen2MoeSparseMoeBlock": ("qwen2_moe", ("gate_up_proj", "down_proj")),
     "NemotronHMoE": ("nemotron_h", ("up_proj", "down_proj")),
 }
+_GATED_EXPERT_KINDS = ("qwen3_moe", "olmoe", "qwen2_moe")
 
 
 class RecordingMoE(nn.Module):
@@ -92,7 +95,15 @@ class RecordingMoE(nn.Module):
             raise ValueError(f"unsupported MoE block {cls}; known: {sorted(KINDS)}")
         self.kind, self.weight_names = KINDS[cls]
         self.gate, self.experts = block.gate, block.experts
-        self.shared = getattr(block, "shared_experts", None) if self.kind == "nemotron_h" else None
+        if self.kind == "nemotron_h":
+            self.shared = getattr(block, "shared_experts", None)
+            self.shared_gate = None
+        elif self.kind == "qwen2_moe":
+            self.shared = getattr(block, "shared_expert", None)
+            self.shared_gate = getattr(block, "shared_expert_gate", None)
+        else:
+            self.shared = None
+            self.shared_gate = None
         if self.kind == "nemotron_h" and not (
             isinstance(block.fc1_latent_proj, nn.Identity) and isinstance(block.fc2_latent_proj, nn.Identity)
         ):
@@ -145,12 +156,22 @@ class RecordingMoE(nn.Module):
             return _PackedLinear.apply(x, w, self.packed[name][e])
         return F.linear(x, w)
 
+    def shared_out(self, x: torch.Tensor) -> torch.Tensor | None:
+        """Exact shared-expert contribution for ``x`` (gated for ``qwen2_moe``, ungated for
+        ``nemotron_h``, ``None`` when the model has no shared expert). Used for Rule-8 subtraction."""
+        if self.shared is None:
+            return None
+        sh = self.shared(x)
+        if self.shared_gate is not None:
+            sh = F.sigmoid(self.shared_gate(x)) * sh
+        return sh
+
     def expert(self, x: torch.Tensor, e: int, w: dict[str, torch.Tensor] | None = None) -> torch.Tensor:
         """Expert ``e``'s own output on ``x`` [N, d] (no router weight); ``w`` = its weights if
         already unpacked."""
         w = w if w is not None else self._weights([e], x.dtype)[0]
         act = self.experts.act_fn
-        if self.kind == "qwen3_moe":
+        if self.kind in _GATED_EXPERT_KINDS:
             gate, up = self._linear(x, "gate_up_proj", e, w["gate_up_proj"]).chunk(2, dim=-1)
             h = act(gate) * up
         else:
@@ -176,7 +197,7 @@ class RecordingMoE(nn.Module):
         xp = x.new_zeros(G * cmax, d).index_copy(0, rows, x).view(G, cmax, d)
         w = self._range_weights(e0, e1, x.dtype)
         act = self.experts.act_fn
-        if self.kind == "qwen3_moe":
+        if self.kind in _GATED_EXPERT_KINDS:
             gate, up = torch.bmm(xp, w["gate_up_proj"].transpose(1, 2)).chunk(2, dim=-1)
             h = act(gate) * up
         else:
@@ -214,7 +235,7 @@ class RecordingMoE(nn.Module):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         shape = hidden_states.shape
         flat = hidden_states.reshape(-1, shape[-1])
-        if self.kind == "qwen3_moe":
+        if self.kind in _GATED_EXPERT_KINDS:
             _, weights, idx = self.gate(flat)
             acc = torch.zeros_like(flat)
         else:  # nemotron accumulates in the router's dtype (float32), as HF does
@@ -235,8 +256,9 @@ class RecordingMoE(nn.Module):
             for j in range(k):
                 acc = acc + contrib[:, j]
             out = acc.to(flat.dtype).reshape(shape)
-            if self.shared is not None:
-                out = out + self.shared(hidden_states)
+            sh = self.shared_out(hidden_states)
+            if sh is not None:
+                out = out + sh
             if self.record:
                 self.last_idx = idx.reshape(*shape[:-1], k)
                 self.last_slots = y.reshape(*shape[:-1], k, shape[-1])
@@ -256,8 +278,9 @@ class RecordingMoE(nn.Module):
                     slots = slots.index_put((tok, slot), y)
                 acc.index_add_(0, tok, (y * weights[tok, slot, None]).to(acc.dtype))
         out = acc.to(flat.dtype).reshape(shape)
-        if self.shared is not None:
-            out = out + self.shared(hidden_states)
+        sh = self.shared_out(hidden_states)
+        if sh is not None:
+            out = out + sh
         if slots is not None:
             self.last_idx = idx.reshape(*shape[:-1], k)
             self.last_slots = slots.reshape(*shape[:-1], k, shape[-1])

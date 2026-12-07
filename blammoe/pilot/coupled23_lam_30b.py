@@ -5,7 +5,7 @@ injection layers!) grouped into the exact 9 disjoint routed-MoE depth bands of `
   - Qwen3-30B 9 disjoint bands:   `(1, 7, 11, 17, 23, 29, 35, 41, 47)` (`24` odd injection layers)
   - Nemotron-30B 9 disjoint bands: `(1, 6, 13, 20, 27, 34, 40, 45, 51)` (`23` MoE injection layers)
 
-ONE shared pure-geometric LaM (`~125k` trainable params, ZERO domain labels!) runs BOTH frozen 30B
+ONE shared pure-geometric LaM (`20,071` trainable params, ZERO domain labels!) runs BOTH frozen 30B
 models simultaneously inside ONE pass under ANY valid block execution schedule:
   - ``lockstep``:     Full 23-stage / 47-layer coupled lockstep (`Q0, N0, Q1, N1, ..., Q8, N8`)
   - ``carryover``:    Hybrid B — 1-pass lockstep + prev-token (`t-1`) deep bands filling future slots

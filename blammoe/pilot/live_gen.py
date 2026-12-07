@@ -337,7 +337,12 @@ def score_continuation_bpc(
         logits = stack.head(h[0, start - 1 : len(full_ids) - 1]).double()
         tgts = x[0, start:len(full_ids)]
         total_bits = float(F.cross_entropy(logits, tgts, reduction="sum")) / LN2
-    return total_bits / max(1, len(continuation_text)), len(continuation_text)
+    scored_chars = len(continuation_text)
+    if hasattr(tok, "decode"):
+        decoded_scored = tok.decode(full_ids[start:], skip_special_tokens=False)
+        if decoded_scored:
+            scored_chars = len(decoded_scored)
+    return total_bits / max(1, scored_chars), scored_chars
 
 
 @torch.no_grad()

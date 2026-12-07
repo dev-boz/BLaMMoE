@@ -106,3 +106,51 @@ def test_arbiter_simplex_flip_and_exact_solo_bridge_parity():
         assert p_n["c_raw"].shape == (1, 3)
         bt = probe.seed_doc_bootstrap(torch.tensor([[1.0, 2.0, 1.5]]), torch.tensor([[1.2, 2.1, 1.7]]), ["d0", "d1", "d2"], n_boot=50)
         assert bt["diff"] < 0 and bt["lo"] <= bt["diff"] <= bt["hi"]
+
+
+def test_arbiter_live_slot_weights_match_bridge_telemetry_collector():
+    """Regression test (Gauntlet C-UI): arbiter_live_step_logits must include slot_geom(gf)
+    in its reported slot attention weights, matching BridgeTelemetryCollector exactly."""
+    from blammoe.chat.telemetry import BridgeTelemetryCollector
+
+    stack_n, stack_q, tok_n, tok_q = tiny_stacks(seed=3, dtype=torch.float64)
+    d_q_layers = [1, 3, 5]
+    d_n_layers = [1, 3, 5, 7]
+    b_nq = _tiny_bridge("nq", stack_n, stack_q, tok_q, d_q_layers, "latent", seed=4, dtype=torch.float64)
+    b_qn = _tiny_bridge("qn", stack_q, stack_n, tok_n, d_n_layers, "router", seed=5, dtype=torch.float64)
+    # Give slot_geom strong non-zero weights so omitting slot_geom would diverge visibly!
+    with torch.no_grad():
+        for p in b_nq.module.slot_geom.parameters():
+            p.normal_(0.0, 3.0)
+        b_nq.module.slot_head.weight.normal_(0.0, 0.5)
+    m_layer = arb.ArbiterBiLaM30B(
+        len(d_q_layers), len(d_n_layers), len(b_nq.layers), len(b_qn.layers),
+        n_depth=6, d_lat=16, n_heads=2, mode="per_layer",
+    ).eval()
+
+    txt = "Arbiter slot parity test"
+    q_ids = tok_q.encode(txt)
+    n_ids = tok_n.encode(txt)
+    _, _, tel = arb.arbiter_live_step_logits(
+        stack_q, stack_n, q_ids, n_ids, b_nq, b_qn, m_layer, inject=True
+    )
+
+    # Compare against BridgeTelemetryCollector on the exact same latent bridge pass (with same H_q / C_q)!
+    from blammoe.pilot import live_gen
+    H_q_raw, C_q_raw = live_gen.donor_live_features(stack_q, q_ids, b_nq.donor_layers, family=b_nq.family, return_conf=True)
+    H_q = (H_q_raw.float() - b_nq.stats.h_mu.float()) / b_nq.stats.h_rms.float()
+    C_q = (C_q_raw.float() - b_nq.stats.conf_mu.float()) / b_nq.stats.conf_sd.float()
+    with torch.no_grad(), BridgeTelemetryCollector(b_nq.module) as bcol:
+        # Step only at the first receiver layer (before mult_qn diverges h downstream from unmodulated pass!)
+        t = torch.tensor([n_ids], dtype=torch.long)
+        h, ctx = stack_n.start(t, torch.ones_like(t, dtype=torch.bool))
+        first_l = sorted(b_nq.layers)[0]
+        for li in range(first_l + 1):
+            h = stack_n.block(li, h, ctx)
+        st = b_nq.module.begin_pass(H_q, conf=C_q, h_donor_raw=H_q_raw)
+        b_nq.module.step_layer(first_l, h[:, -1, :], st)
+    want_first = bcol.slots[first_l]
+    got_first = tel["slots_nq"][str(first_l)]
+    for w_v, g_v in zip(want_first, got_first):
+        assert abs(w_v - g_v) < 1e-3, (want_first, got_first)
+

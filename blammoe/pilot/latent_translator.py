@@ -612,6 +612,104 @@ class LatentDecisionTransformer(nn.Module):
         return x_out, g
 
 
+class GeomScalarGate(nn.Module):
+    """Minimal ~240-parameter linear geometric gate baseline (Gauntlet Opus M3 control).
+
+    Uses the EXACT SAME frozen WP4 ridge buffers (`W_l, b_l, xrms_l`) and 4-dim per-slot geometry
+    `[cos, log_nr, rel_d, log_x]` (+ optional 3-dim donor confidence) as `LatentDecisionTransformer`,
+    with ZERO Transformer blocks, ZERO donor encoder, ZERO vertical state, and ZERO hidden layers:
+      - `s_slots[l, k] = slot_bias[l, k] + gf[k] @ slot_w`
+      - `g[l] = sigmoid(gate_bias[l] + g_mix @ gate_w + conf @ gate_conf)`
+    Total trainable parameters for 23 Nemotron layers × 9 slots: `23*9 + 4 + 23 + 4 + 3 = 241`."""
+
+    accepts_raw = True
+
+    def __init__(
+        self,
+        layers: Sequence[int],
+        d_reader: int,
+        d_donor: int,
+        n_slots: int,
+        W_eff: dict[int, torch.Tensor],
+        b_eff: dict[int, torch.Tensor],
+        *,
+        conf_dim: int = 3,
+        null_bias_init: float = 2.0,
+    ):
+        super().__init__()
+        self.layers = sorted(set(layers))
+        self._layer_idx = {l: i for i, l in enumerate(self.layers)}
+        self._layer_set = set(self.layers)
+        self.d_reader = int(d_reader)
+        self.d_donor = int(d_donor)
+        self.n_slots = int(n_slots)
+        self.conf_dim = int(conf_dim)
+
+        for l in self.layers:
+            self.register_buffer(f"W_{l}", W_eff[l].detach().to(torch.bfloat16).contiguous())
+            self.register_buffer(f"b_{l}", b_eff[l].detach().to(torch.bfloat16).contiguous())
+            self.register_buffer(f"xrms_{l}", torch.tensor(1.0, dtype=torch.float32))
+
+        self.slot_bias = nn.Parameter(torch.zeros(len(self.layers), self.n_slots))
+        self.slot_w = nn.Parameter(torch.zeros(4))
+        self.gate_bias = nn.Parameter(torch.full((len(self.layers),), -float(null_bias_init)))
+        self.gate_w = nn.Parameter(torch.zeros(4))
+        if self.conf_dim > 0:
+            self.gate_conf = nn.Parameter(torch.zeros(self.conf_dim))
+        else:
+            self.gate_conf = None
+
+    @torch.no_grad()
+    def set_x_rms(self, x_fit_by_layer: dict[int, torch.Tensor]) -> None:
+        for l in self.layers:
+            if l in x_fit_by_layer:
+                rms = float(x_fit_by_layer[l].float().norm(dim=-1).mean().clamp_min(1e-6))
+                getattr(self, f"xrms_{l}").fill_(rms)
+
+    def is_layer_active(self, layer: int) -> bool:
+        return layer in self._layer_set
+
+    def begin_pass(
+        self,
+        h_donor: torch.Tensor,
+        conf: torch.Tensor | None = None,
+        h_donor_raw: torch.Tensor | None = None,
+    ) -> dict:
+        return {
+            "h_raw": h_donor if h_donor_raw is None else h_donor_raw,
+            "conf": None if conf is None else conf.float(),
+        }
+
+    def step_layer(
+        self, layer: int, x: torch.Tensor, state: dict
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ri = self._layer_idx[layer]
+        Wl = getattr(self, f"W_{layer}")
+        bl = getattr(self, f"b_{layer}")
+        xrms = getattr(self, f"xrms_{layer}")
+        h_raw = state["h_raw"].to(device=x.device, dtype=Wl.dtype)
+        preds = (torch.einsum("mkd,kdo->mko", h_raw, Wl) + bl[None, :, :]).float()
+        xf = x.float()
+        x_norm = xf.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        p_norm = preds.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        cos = F.cosine_similarity(xf.unsqueeze(1), preds, dim=-1)
+        log_nr = torch.log(p_norm.squeeze(-1) / x_norm)
+        rel_d = (preds - xf.unsqueeze(1)).norm(dim=-1) / x_norm
+        log_x = torch.log(x_norm / xrms.clamp_min(1e-6)).expand_as(cos)
+        gf = torch.stack([cos, log_nr, rel_d, log_x], dim=-1)  # [M, K, 4]
+
+        s_slots = self.slot_bias[ri][None, :] + (gf * self.slot_w).sum(dim=-1)
+        a = F.softmax(s_slots, dim=-1)
+        p_mix = (a.unsqueeze(-1) * preds).sum(dim=1)
+        g_mix = (a.unsqueeze(-1) * gf).sum(dim=1)
+        g_logit = self.gate_bias[ri] + (g_mix * self.gate_w).sum(dim=-1, keepdim=True)
+        if self.gate_conf is not None and state["conf"] is not None:
+            g_logit = g_logit + (state["conf"].to(x.device) * self.gate_conf).sum(dim=-1, keepdim=True)
+        g = torch.sigmoid(g_logit)
+        x_out = x + (g * (p_mix - xf)).to(x.dtype)
+        return x_out, g
+
+
 def propagate_translators_batch(
     stack,
     translators: Sequence[nn.Module],

@@ -159,6 +159,10 @@ def test_domain_summary_and_its_seed_aggregate(tmp_path):
     assert agg["domain/prose/m1_bpc/solo"]["n_seeds"] == 2
 
 
+@pytest.mark.skipif(
+    not any((__import__("pathlib").Path(__file__).resolve().parents[1] / "papers").glob("*.md")),
+    reason="local papers/*.md prose corpus not present",
+)
 def test_bpe_files_one_per_data_mix_fitted_once_in_the_sweep_root(tmp_path, monkeypatch):
     import sys
     from pathlib import Path

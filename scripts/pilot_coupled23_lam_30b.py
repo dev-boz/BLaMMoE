@@ -2,7 +2,7 @@
 
 Uses the exact precomputed 9-band disjoint WP4 ridges (`ridges_moe_band.pt`) for ALL 23 Nemotron
 MoE layers and ALL 24 odd Qwen MoE layers (47 active injection layers!), training ONE unified
-pure-geometric `Coupled23FreeformLaM30B` (`~108k` params, ZERO domain labels!):
+pure-geometric `Coupled23FreeformLaM30B` (`20,071` trainable params, ZERO domain labels!):
   - Phase 1: Trains the 47-layer continuous LaM across random valid interleavings (lockstep,
              Q-leads, N-leads, random zig-zags) + optional `t-1` carryover + wrong-partner safety.
   - Phase 2: Trains `conductor_head` (LaM-in-charge ping-pong scheduler) via exact group-baseline
