@@ -6,6 +6,10 @@ Make the experts inside two different MoE models talk to each other, without ret
 
 Warning: this is not a product, not a new model or harness. It's a mad scientist experiment about tinkering with LLM/MoE ideas.
 
+![Live bidirectional chat visualiser showing routed experts and latent bridges between frozen Qwen3-30B-A3B and Nemotron-3-Nano-30B-A3B](docs/live-visualiser.jpg)
+
+*Live 47-layer bidirectional run: frozen Qwen3-30B-A3B (left, 48x128 routed experts) and Nemotron-3-Nano-30B-A3B (right, 23x128 routed experts) exchanging expert activations through the latent translator in real time.*
+
 ## The idea
 
 A mixture-of-experts (MoE) language model is built from lots of small expert networks. In every layer a router picks a few of them for each token, and the rest sit idle. So a 30B MoE is really thousands of small specialists plus the machinery that decides who gets used.
