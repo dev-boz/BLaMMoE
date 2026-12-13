@@ -84,22 +84,27 @@ Things that didn't work, or that I can't call yet:
 
 ## Related work
 
-The closest recent work is [Sparks of Weight-Space Programming](https://rikiyat.github.io/blog/weight-space-programming/) (Takehi, Teoh, Zhang and Khattab, MIT CSAIL, 2 November 2026). In it a frontier LLM reads a network's raw weights as text and writes new ones. One of their future directions is the problem BLaMMoE goes after:
+The closest recent work on the activation side is [Plato's Key](https://hazyresearch.stanford.edu/blog/2026-11-25-platos-key) (Cheng, Liu, Yau and Ré, Hazy Research / Stanford, 25 November 2026). Across 12 base LLMs from 8 families (1.5B–27B), they fit a closed-form orthogonal Procrustes rotation plus one global scale on under 5,000 shared facts and swap a single donor hidden state (the subject "key") into a frozen recipient. That single-vector swap hits 41% median factual transfer accuracy (retaining 73% of the 55% self-swap ceiling, controls ≤ 2.2%), chains across three models (`A → B → C`) at 99% of direct accuracy, keeps 74% in 256 principal components, and unlocks 18% of "dark memories" (facts stored in the recipient's weights that it fails to recall on its own). Like BLaMMoE, they also find that geometric similarity (mKNN) picks the wrong layers for functional transfer, and in BLaMMoE's own 30B knowledge test a pure Procrustes rotation plus one scalar (`ResProcrustes_L47`) already reaches 9.43% (2.45× chance) on routed expert outputs alone before ridge or nonlinear translators lift it to ~17–21%. The main difference is that Plato's Key swaps a single dense residual-stream key to trigger facts already in the recipient's weights, whereas BLaMMoE streams routed-only expert outputs continuously across mismatched tokenizers and tests facts the recipient does not have in its weights at all.
 
-> True architectural and model merging: Today, merging models relies on averaging weights, which only works for models with identical architectures. An LLM that understands the weight space could instead graft a circuit, such as a reasoning module, from one model into a completely different one, without retraining.
+On the weight-space side, two recent works go after the same broader problem from the opposite direction:
 
-BLaMMoE comes at that from the other side:
+- [Sparks of Weight-Space Programming](https://rikiyat.github.io/blog/weight-space-programming/) (Takehi, Teoh, Zhang and Khattab, MIT CSAIL, 2 November 2026), where a frontier LLM reads a network's raw weights as text and writes new ones. One of their future directions is the problem BLaMMoE goes after:
 
-| | Weight-space programming | BLaMMoE |
-|---|---|---|
-| What gets read | Weights, as text | Routed expert activations, live, a token at a time |
-| Who reads | A frontier LLM, prompted | A small latent translator, trained |
-| The models | One, edited | Two, frozen, run together |
-| How a skill moves | Graft it in (future work) | Each model draws on the other's experts as they run |
+  > True architectural and model merging: Today, merging models relies on averaging weights, which only works for models with identical architectures. An LLM that understands the weight space could instead graft a circuit, such as a reasoning module, from one model into a completely different one, without retraining.
 
-They also found that "editing weights could remove an obstacle that hid an ability, but it could not add an ability the model lacked". That's the gap the knowledge test above is aimed at.
+  They also found that "editing weights could remove an obstacle that hid an ability, but it could not add an ability the model lacked". That's the gap the knowledge test above is aimed at.
+- [Theta: A Foundation Model of Neural Networks](https://weightspacelabs.ai/theta/) (Knyazev et al., Weight Space Labs & University of St. Gallen, 8 December 2026), which tackles Weight-Space Programming's text-token bottleneck by treating weights directly as a data modality. Theta is a 3B transformer variational autoencoder pretrained on 170B weight tokens (256-weight neuron slices with name/shape positional embeddings) from 50,000 curated Hugging Face models. It embeds arbitrary networks into a smooth, differentiable latent space (94% same-domain nearest neighbour), compresses 2× and reconstructs unseen models (ImageNet ResNet-50 reaching 67.4% top-1 after 10 latent refinement steps), and trains small networks via gradient descent in latent space in 2.8× fewer steps than Adam on raw weights.
 
-Earlier prior art (Mixture of Thoughts, Symphony-MoE, GraphMoE, vec2vec and others) is in the [original idea doc](docs/idea-and-prior-art.md). Mixture of Thoughts is the closest at whole-model level, and Symphony-MoE is the closest at expert level. Mixture of Thoughts shares whole hidden states between models, BLaMMoE shares only what the routed experts put out.
+BLaMMoE comes at this from the live-activation side instead of touching weights:
+
+| | Plato's Key | Weight-space programming | Theta | BLaMMoE |
+|---|---|---|---|---|
+| What gets read | One dense hidden state (subject key) | Raw weights, as text | Raw weights, as 256-weight tokens | Routed expert activations, live, a token at a time |
+| Who reads / maps | Closed-form Procrustes rotation + 1 scale | A frontier LLM, prompted | A 3B transformer cVAE on weights | A small latent translator, trained |
+| The models | Two frozen, single-token swap | One, edited | Many embedded; one reconstructed/refined | Two frozen MoEs, run together |
+| How a skill moves | Swap a key to recall stored facts / dark memories | Graft it in (future work) | Latent-space edit / optimization | Each model draws on the other's experts as they run |
+
+Earlier prior art (Mixture of Thoughts, Symphony-MoE, GraphMoE, vec2vec, model stitching like [Bansal et al., 2021](https://arxiv.org/abs/2106.07682), and others) and sceptical review checks from Reddit — swapping in an untrained random translator at matched scale to make sure gates/routers aren't just ignoring foreign experts, and logging how often a router actually picks the other model's experts after training — are in [`docs/idea-and-prior-art.md`](docs/idea-and-prior-art.md). Mixture of Thoughts is the closest at whole-model level, and Symphony-MoE is the closest at expert level. Mixture of Thoughts shares whole hidden states between models; BLaMMoE shares only what the routed experts put out.
 
 ## Try it
 
